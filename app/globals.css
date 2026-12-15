@@ -1,0 +1,27 @@
+:root{--bg:#0b0b0f;--card:#15151c;--line:#262633;--text:#f2f2f5;--muted:#9a9aab;--accent:#e50914;--ok:#2ecc71;--warn:#f5a623}
+*{box-sizing:border-box}
+body{margin:0;background:var(--bg);color:var(--text);font-family:system-ui,-apple-system,Segoe UI,Roboto,sans-serif}
+.wrap{max-width:760px;margin:0 auto;padding:20px 14px 80px}
+.top{display:flex;justify-content:space-between;align-items:center;margin-bottom:18px}
+.logo{font-size:26px;font-weight:800;color:var(--accent);letter-spacing:-.5px}
+.card{background:var(--card);border:1px solid var(--line);border-radius:14px;padding:14px;margin-bottom:14px}
+h2{margin:0 0 12px;font-size:17px}
+input,select{width:100%;padding:13px;border-radius:10px;border:1px solid var(--line);background:#0e0e14;color:var(--text);font-size:16px;margin-bottom:10px}
+button{background:var(--accent);color:#fff;border:0;border-radius:10px;padding:12px 18px;font-size:15px;font-weight:600;cursor:pointer}
+button.ghost{background:transparent;border:1px solid var(--line);color:var(--muted)}
+button:disabled{opacity:.5;cursor:not-allowed}
+.muted{color:var(--muted);font-size:13px}
+.row{display:flex;gap:10px;align-items:center;justify-content:space-between;flex-wrap:wrap}
+.badge{font-size:12px;padding:3px 10px;border-radius:999px;background:#23232f;color:var(--muted)}
+.badge.done{background:#12331f;color:var(--ok)}
+.badge.failed{background:#3a1416;color:#ff6b6b}
+.bar{height:6px;background:#23232f;border-radius:99px;overflow:hidden;margin:10px 0 4px}
+.bar>div{height:100%;background:var(--accent);transition:width .4s}
+.clip{border-top:1px solid var(--line);padding:12px 0}
+.score{font-weight:800;color:var(--warn)}
+.err{color:#ff6b6b;font-size:13px;margin:6px 0;word-break:break-word}
+.warn{color:var(--warn);font-size:13px;margin:6px 0}
+.ok{color:var(--ok);font-size:13px}
+video{width:100%;max-width:260px;border-radius:10px;background:#000;margin-top:8px;display:block}
+a.dl{display:inline-block;margin-top:8px;color:#fff;background:#23232f;border-radius:8px;padding:8px 14px;text-decoration:none;font-size:14px}
+label{display:block;font-size:13px;color:var(--muted);margin:2px 0 6px}
