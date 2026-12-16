@@ -258,10 +258,10 @@ export default function ProjectPage() {
               </div>
             </div>
 
-            {isFetched && (
+            {(isFetched || (project.status === 'done' && project.source_blob_url)) && (
               <div className='card'>
-                <h2 className='section-title' style={{ marginBottom: 4 }}>Ready to generate</h2>
-                <p className='muted' style={{ marginTop: 0 }}>Source is ready. Choose options, then generate clips.</p>
+                <h2 className='section-title' style={{ marginBottom: 4 }}>{isFetched ? 'Ready to generate' : 'Re-run with a new query'}</h2>
+                <p className='muted' style={{ marginTop: 0 }}>{isFetched ? 'Source is ready. Choose options, then generate clips.' : 'Uses the stored source and saved transcript. Only the AI and rendering steps run again.'}</p>
                 <label>AI query (optional)</label>
                 <textarea value={genQuery} onChange={(e) => setGenQuery(e.target.value)} placeholder='Example: Find funny moments about AI mistakes' rows={3} style={{ width: '100%', resize: 'vertical', background: '#111114', color: '#fff', border: '1px solid #2a2a2f', borderRadius: 10, padding: 12, font: 'inherit' }} />
                 <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap', marginTop: 8 }}>
@@ -319,7 +319,7 @@ export default function ProjectPage() {
                   </div>
                 </details>
                 <div style={{ height: 14 }} />
-                <button className='btn block' onClick={() => startStage('generate')} disabled={busy}>{busy ? 'Starting...' : 'Generate clips'}</button>
+                <button className='btn block' onClick={() => startStage('generate')} disabled={busy}>{busy ? 'Starting...' : (isFetched ? 'Generate clips' : 'Re-run with new query')}</button>
               </div>
             )}
 
@@ -572,6 +572,12 @@ function InsightsTab({ project }) {
 
   return (
     <div className='card'>
+      {project?.ai_query && (
+        <div className='insight-block'>
+          <h3>AI query</h3>
+          <p style={{ margin: 0, lineHeight: 1.7, color: '#e5e5ea' }}>{project.ai_query}</p>
+        </div>
+      )}
       <div className='insight-block'>
         <h3>Summary</h3>
         {project?.summary ? <p style={{ margin: 0, lineHeight: 1.7, color: '#e5e5ea' }}>{project.summary}</p> : <p className='muted' style={{ margin: 0 }}>Summary will appear after processing.</p>}
