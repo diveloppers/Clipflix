@@ -398,6 +398,7 @@ export default function ProjectPage() {
                       <option value='15-30'>15-30 sec</option>
                       <option value='30-60'>30-60 sec</option>
                       <option value='60-90'>60-90 sec</option>
+                      <option value='90-180'>90 sec-3 min</option>
                     </select>
                   </div>
                 )}
@@ -424,7 +425,7 @@ export default function ProjectPage() {
                 </div>
                 <div className='field-grid'>
                   <div>
-                    <label>Language</label>
+                    <label>Video language</label>
                     <select value={genLanguage} onChange={(e) => setGenLanguage(e.target.value)}>
                       <option value='auto'>Auto (detect)</option>
                       <option value='en'>English</option>
@@ -444,10 +445,10 @@ export default function ProjectPage() {
                     </select>
                   </div>
                   <div>
-                    <label>Captions language</label>
+                    <label>Caption language</label>
                     <select value={genCaptionLang} onChange={(e) => setGenCaptionLang(e.target.value)}>
                       <option value='original'>Original</option>
-                      <option value='en'>English translation</option>
+                      <option value='en'>English (translated)</option>
                     </select>
                   </div>
                 </div>

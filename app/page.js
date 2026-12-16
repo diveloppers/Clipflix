@@ -571,6 +571,8 @@ function NewProjectTab({ toast, onCreated, onGoLibrary }) {
   const [captionStyle, setCaptionStyle] = useState('bold');
   const [aiQuery, setAiQuery] = useState('');
   const [outputFormats, setOutputFormats] = useState(['9:16']);
+  const [videoLanguage, setVideoLanguage] = useState('auto');
+  const [captionLanguage, setCaptionLanguage] = useState('original');
   const [busy, setBusy] = useState(false);
   const [pct, setPct] = useState(0);
   const [err, setErr] = useState('');
@@ -663,7 +665,7 @@ function NewProjectTab({ toast, onCreated, onGoLibrary }) {
         src = v; title = v; type = ytMatch ? 'youtube' : 'url';
       }
 
-      const options = { jumpCuts, hookOverlay, captionStyle, smartReframe };
+      const options = { jumpCuts, hookOverlay, captionStyle, smartReframe, language: videoLanguage, captionLanguage, copyLanguage: captionLanguage === 'en' ? 'en' : 'same' };
       const { data: { user } } = await supabase.auth.getUser();
       await supabase.from('settings').upsert({ user_id: user.id, max_clips: Number(maxClips) || 5 }, { onConflict: 'user_id' });
 
@@ -797,6 +799,37 @@ function NewProjectTab({ toast, onCreated, onGoLibrary }) {
             <option value='15-30'>15-30 sec</option>
             <option value='30-60'>30-60 sec</option>
             <option value='60-90'>60-90 sec</option>
+            <option value='90-180'>90 sec-3 min</option>
+          </select>
+        </div>
+      </div>
+
+      <div className='field-grid'>
+        <div>
+          <label>Video language</label>
+          <select value={videoLanguage} onChange={(e) => setVideoLanguage(e.target.value)}>
+            <option value='auto'>Auto (detect)</option>
+            <option value='en'>English</option>
+            <option value='ar'>Arabic</option>
+            <option value='sw'>Swahili</option>
+            <option value='fr'>French</option>
+            <option value='es'>Spanish</option>
+            <option value='pt'>Portuguese</option>
+            <option value='hi'>Hindi</option>
+            <option value='tr'>Turkish</option>
+            <option value='ru'>Russian</option>
+            <option value='de'>German</option>
+            <option value='id'>Indonesian</option>
+            <option value='ja'>Japanese</option>
+            <option value='ko'>Korean</option>
+            <option value='zh'>Chinese</option>
+          </select>
+        </div>
+        <div>
+          <label>Caption language</label>
+          <select value={captionLanguage} onChange={(e) => setCaptionLanguage(e.target.value)}>
+            <option value='original'>Original</option>
+            <option value='en'>English (translated)</option>
           </select>
         </div>
       </div>
