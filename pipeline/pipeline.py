@@ -636,13 +636,231 @@ def ts_ass(t):
 def ass_escape(s):
     return str(s or '').replace('{', '').replace('}', '').replace('\\', '').replace('\n', ' ').replace('\r', ' ').strip()
 
-def caption_style_opts(options):
+FONT_DIR = Path('fonts')
+FONT_DIR.mkdir(exist_ok=True)
+
+BUNDLED_FONT_FILES = {
+    'latin': 'NotoSans-Bold.ttf',
+    'arabic': 'NotoSansArabic-Bold.ttf',
+    'latin_display': 'Anton-Regular.ttf',
+}
+# Extra script -> (filename, download_url) for on-demand download
+NOTO_FONT_SOURCES = {
+    'hebrew': ('NotoSansHebrew-Bold.ttf', 'https://raw.githubusercontent.com/notofonts/notofonts.github.io/main/fonts/NotoSansHebrew/hinted/ttf/NotoSansHebrew-Bold.ttf'),
+    'devanagari': ('NotoSansDevanagari-Bold.ttf', 'https://raw.githubusercontent.com/notofonts/notofonts.github.io/main/fonts/NotoSansDevanagari/hinted/ttf/NotoSansDevanagari-Bold.ttf'),
+    'thai': ('NotoSansThai-Bold.ttf', 'https://raw.githubusercontent.com/notofonts/notofonts.github.io/main/fonts/NotoSansThai/hinted/ttf/NotoSansThai-Bold.ttf'),
+    'cyrillic': ('NotoSans-Bold.ttf', None), # covered by NotoSans
+    'greek': ('NotoSans-Bold.ttf', None),
+    'bengali': ('NotoSansBengali-Bold.ttf', 'https://raw.githubusercontent.com/notofonts/notofonts.github.io/main/fonts/NotoSansBengali/hinted/ttf/NotoSansBengali-Bold.ttf'),
+    'ethiopic': ('NotoSansEthiopic-Bold.ttf', 'https://raw.githubusercontent.com/notofonts/notofonts.github.io/main/fonts/NotoSansEthiopic/hinted/ttf/NotoSansEthiopic-Bold.ttf'),
+    'tamil': ('NotoSansTamil-Bold.ttf', 'https://raw.githubusercontent.com/notofonts/notofonts.github.io/main/fonts/NotoSansTamil/hinted/ttf/NotoSansTamil-Bold.ttf'),
+    'khmer': ('NotoSansKhmer-Bold.ttf', 'https://raw.githubusercontent.com/notofonts/notofonts.github.io/main/fonts/NotoSansKhmer/hinted/ttf/NotoSansKhmer-Bold.ttf'),
+    'georgian': ('NotoSansGeorgian-Bold.ttf', 'https://raw.githubusercontent.com/notofonts/notofonts.github.io/main/fonts/NotoSansGeorgian/hinted/ttf/NotoSansGeorgian-Bold.ttf'),
+    'armenian': ('NotoSansArmenian-Bold.ttf', 'https://raw.githubusercontent.com/notofonts/notofonts.github.io/main/fonts/NotoSansArmenian/hinted/ttf/NotoSansArmenian-Bold.ttf'),
+}
+# CJK fallback: try Noto Sans SC/JP/KR (large). We'll attempt download if needed.
+CJK_FONT_SOURCES = {
+    'han': ('NotoSansSC-Bold.ttf', 'https://raw.githubusercontent.com/notofonts/noto-cjk/main/Sans/OTF/SimplifiedChinese/NotoSansSC-Bold.otf'),
+    'hiragana': ('NotoSansJP-Bold.otf', 'https://raw.githubusercontent.com/notofonts/noto-cjk/main/Sans/OTF/Japanese/NotoSansJP-Bold.otf'),
+    'katakana': ('NotoSansJP-Bold.otf', 'https://raw.githubusercontent.com/notofonts/noto-cjk/main/Sans/OTF/Japanese/NotoSansJP-Bold.otf'),
+    'hangul': ('NotoSansKR-Bold.otf', 'https://raw.githubusercontent.com/notofonts/noto-cjk/main/Sans/OTF/Korean/NotoSansKR-Bold.otf'),
+}
+
+_FONT_FAMILY_CACHE = {}
+
+def font_family_name(path):
+    p = str(path)
+    if p in _FONT_FAMILY_CACHE:
+        return _FONT_FAMILY_CACHE[p]
+    name = None
+    try:
+        from fontTools.ttLib import TTFont
+        font = TTFont(p)
+        # prefer Typographic Family (nameID 16) then Family (1), English
+        candidates = []
+        for rec in font['name'].names:
+            if rec.nameID not in (16, 1):
+                continue
+            try:
+                val = rec.toUnicode()
+            except Exception:
+                continue
+            candidates.append((rec.nameID, rec.platformID, rec.langID, val))
+        # prefer nameID 16
+        for nid in (16, 1):
+            for _, plat, lang, val in candidates:
+                if nid == _[0] if False else False:
+                    pass
+        for nid in (16, 1):
+            for rec in font['name'].names:
+                if rec.nameID != nid:
+                    continue
+                try:
+                    val = rec.toUnicode().strip()
+                except Exception:
+                    continue
+                if val:
+                    name = val
+                    # prefer Windows/Unicode English
+                    if rec.platformID == 3 and rec.langID in (0x409, 1033):
+                        _FONT_FAMILY_CACHE[p] = name
+                        font.close()
+                        return name
+        font.close()
+    except Exception as e:
+        log('font family read failed for ' + p + ': ' + safe_msg(e))
+    if not name:
+        # fallback from filename
+        name = Path(p).stem.replace('-Bold', '').replace('-Regular', '').replace('_', ' ')
+    _FONT_FAMILY_CACHE[p] = name
+    return name
+
+def _is_ttf_or_otf(path):
+    try:
+        b = Path(path).read_bytes()[:4]
+        return b in (b'\x00\x01\x00\x00', b'OTTO', b'ttcf', b'true')
+    except Exception:
+        return False
+
+def ensure_font_file(filename, url=None):
+    p = FONT_DIR / filename
+    if p.exists() and p.stat().st_size > 10000 and _is_ttf_or_otf(p):
+        return p
+    if not url:
+        return p if p.exists() else None
+    try:
+        log('downloading font ' + filename)
+        r = requests.get(url, timeout=60)
+        if r.ok and len(r.content) > 10000:
+            p.write_bytes(r.content)
+            if _is_ttf_or_otf(p):
+                return p
+            else:
+                log('downloaded font has bad signature: ' + filename)
+                try: p.unlink()
+                except Exception: pass
+        else:
+            log('font download failed: ' + filename + ' status=' + str(r.status_code))
+    except Exception as e:
+        log('font download error ' + filename + ': ' + safe_msg(e))
+    return None
+
+def detect_script_char(ch):
+    cp = ord(ch)
+    # Latin incl extended
+    if (0x0041 <= cp <= 0x024F) or (0x1E00 <= cp <= 0x1EFF) or (0x2C60 <= cp <= 0x2C7F):
+        return 'latin'
+    if 0x0600 <= cp <= 0x06FF or 0x0750 <= cp <= 0x077F or 0x08A0 <= cp <= 0x08FF or 0xFB50 <= cp <= 0xFDFF or 0xFE70 <= cp <= 0xFEFF:
+        return 'arabic'
+    if 0x0400 <= cp <= 0x04FF or 0x0500 <= cp <= 0x052F or 0x2DE0 <= cp <= 0x2DFF or 0xA640 <= cp <= 0xA69F:
+        return 'cyrillic'
+    if 0x0370 <= cp <= 0x03FF or 0x1F00 <= cp <= 0x1FFF:
+        return 'greek'
+    if 0x0590 <= cp <= 0x05FF or 0xFB1D <= cp <= 0xFB4F:
+        return 'hebrew'
+    if 0x0900 <= cp <= 0x097F:
+        return 'devanagari'
+    if 0x0980 <= cp <= 0x09FF:
+        return 'bengali'
+    if 0x0B80 <= cp <= 0x0BFF:
+        return 'tamil'
+    if 0x0E00 <= cp <= 0x0E7F:
+        return 'thai'
+    if 0x1200 <= cp <= 0x137F:
+        return 'ethiopic'
+    if 0x10A0 <= cp <= 0x10FF or 0x2D00 <= cp <= 0x2D2F:
+        return 'georgian'
+    if 0x0530 <= cp <= 0x058F:
+        return 'armenian'
+    if 0x1780 <= cp <= 0x17FF:
+        return 'khmer'
+    if 0x3040 <= cp <= 0x309F:
+        return 'hiragana'
+    if 0x30A0 <= cp <= 0x30FF:
+        return 'katakana'
+    if 0xAC00 <= cp <= 0xD7AF or 0x1100 <= cp <= 0x11FF:
+        return 'hangul'
+    if 0x4E00 <= cp <= 0x9FFF or 0x3400 <= cp <= 0x4DBF:
+        return 'han'
+    return None
+
+def detect_script(text):
+    counts = {}
+    for ch in str(text or ''):
+        s = detect_script_char(ch)
+        if not s:
+            continue
+        counts[s] = counts.get(s, 0) + 1
+    if not counts:
+        return 'latin'
+    # prefer non-latin if present significantly (mixed captions)
+    non_latin = {k: v for k, v in counts.items() if k != 'latin'}
+    if non_latin:
+        return max(non_latin.items(), key=lambda kv: kv[1])[0]
+    return 'latin'
+
+def script_is_rtl(script):
+    return script in ('arabic', 'hebrew')
+
+def resolve_font_for_script(script, style='bold'):
+    # For Latin in bold viral style, prefer Anton
+    if script == 'latin' and style == 'bold':
+        fname = BUNDLED_FONT_FILES.get('latin_display')
+        p = FONT_DIR / fname if fname else None
+        if p and p.exists() and _is_ttf_or_otf(p):
+            return p, font_family_name(p)
+        # fallback to Noto Sans Bold
+    # bundled / mapped fonts
+    if script in ('latin', 'cyrillic', 'greek'):
+        fname = BUNDLED_FONT_FILES['latin']
+        p = ensure_font_file(fname)
+        if p:
+            return p, font_family_name(p)
+    if script == 'arabic':
+        fname = BUNDLED_FONT_FILES['arabic']
+        p = ensure_font_file(fname)
+        if p:
+            return p, font_family_name(p)
+    # on-demand mapped scripts
+    src = NOTO_FONT_SOURCES.get(script)
+    if src:
+        fname, url = src
+        p = ensure_font_file(fname, url)
+        if p:
+            return p, font_family_name(p)
+    # CJK
+    src = CJK_FONT_SOURCES.get(script)
+    if src:
+        fname, url = src
+        p = ensure_font_file(fname, url)
+        if p:
+            return p, font_family_name(p)
+    return None, None
+
+def caption_font_for_text(text, options):
+    script = detect_script(text)
     style = (options or {}).get('captionStyle') or 'bold'
+    font_path, family = resolve_font_for_script(script, style)
+    # if no font found for non-latin, try Latin Noto as last resort only for latin
+    if not family and script == 'latin':
+        p = ensure_font_file(BUNDLED_FONT_FILES['latin'])
+        if p:
+            font_path, family = p, font_family_name(p)
+    return {'script': script, 'font_path': font_path, 'family': family, 'rtl': script_is_rtl(script)}
+
+def caption_style_opts(options, font_family=None, rtl=False):
+    style = (options or {}).get('captionStyle') or 'bold'
+    # default font families by style (Latin)
     if style == 'minimal':
-        return {'font': 'DejaVu Sans', 'size': 58, 'primary': '&H00FFFFFF&', 'outline': '&H00000000&', 'border': 3, 'shadow': 0, 'bold': 0, 'marginV': 420, 'highlight': None}
-    if style == 'clean':
-        return {'font': 'DejaVu Sans', 'size': 68, 'primary': '&H00FFFFFF&', 'outline': '&H00000000&', 'border': 5, 'shadow': 1, 'bold': -1, 'marginV': 620, 'highlight': None}
-    return {'font': 'Anton', 'size': 84, 'primary': '&H00FFFFFF&', 'outline': '&H00000000&', 'border': 7, 'shadow': 3, 'bold': 0, 'marginV': 640, 'highlight': '&H00D4FF&'}
+        base = {'font': font_family or 'Noto Sans', 'size': 58, 'primary': '&H00FFFFFF&', 'outline': '&H00000000&', 'border': 3, 'shadow': 0, 'bold': 0, 'marginV': 420, 'highlight': None}
+    elif style == 'clean':
+        base = {'font': font_family or 'Noto Sans', 'size': 68, 'primary': '&H00FFFFFF&', 'outline': '&H00000000&', 'border': 5, 'shadow': 1, 'bold': -1, 'marginV': 620, 'highlight': None}
+    else:
+        base = {'font': font_family or 'Anton', 'size': 84, 'primary': '&H00FFFFFF&', 'outline': '&H00000000&', 'border': 7, 'shadow': 3, 'bold': 0, 'marginV': 640, 'highlight': '&H00D4FF&'}
+    # For RTL scripts we keep same size/colors but don't rely on Anton
+    if rtl and not font_family:
+        base['font'] = 'Noto Sans Arabic'
+    return base
 
 FORMAT_SPECS = {
     '9:16': {'w': 1080, 'h': 1920},
@@ -664,8 +882,12 @@ def normalize_formats(v):
             out.append(s)
     return out or ['9:16']
 
-def make_ass(words, off, hook_text, options, out_w=1080, out_h=1920):
-    st = caption_style_opts(options)
+def make_ass(words, off, hook_text, options, out_w=1080, out_h=1920, caption_font_info=None):
+    caption_font_info = caption_font_info or {}
+    script = caption_font_info.get('script') or detect_script(' '.join(str(w.get('w','')) for w in (words or [])[:50]))
+    rtl = bool(caption_font_info.get('rtl') or script_is_rtl(script))
+    font_family = caption_font_info.get('family')
+    st = caption_style_opts(options, font_family=font_family, rtl=rtl)
     hook_on = not ((options or {}).get('hookOverlay') is False)
     scale = out_h / 1920.0
     font_size = max(28, int(round(st['size'] * (scale if out_h >= 1080 else 0.85))))
@@ -677,20 +899,28 @@ def make_ass(words, off, hook_text, options, out_w=1080, out_h=1920):
         margin_v = max(50, int(round(out_h * 0.12)))
         hook_margin_v = max(30, int(round(out_h * 0.08)))
         hook_font = 48
+    # Hook font: use caption font for same-script rendering; fallback to Noto Sans
+    hook_family = font_family or 'Noto Sans'
     head = [
-        '[Script Info]', 'ScriptType: v4.00+', f'PlayResX: {out_w}', f'PlayResY: {out_h}', '',
+        '[Script Info]', 'ScriptType: v4.00+', f'PlayResX: {out_w}', f'PlayResY: {out_h}', 'WrapStyle: 0', 'ScaledBorderAndShadow: yes', '',
         '[V4+ Styles]',
         'Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding',
-        f"Style: Default,{st['font']},{font_size},{st['primary']},{st['primary']},{st['outline']},&H80000000,{st['bold']},0,0,0,100,100,1,0,1,{st['border']},{st['shadow']},2,60,60,{margin_v},1",
-        f"Style: Hook,DejaVu Sans,{hook_font},&H00FFFFFF&,&H00FFFFFF&,&H00000000&,&H64000000,-1,0,0,0,100,100,0,0,3,4,0,8,80,80,{hook_margin_v},1",
+        f"Style: Default,{st['font']},{font_size},{st['primary']},{st['primary']},{st['outline']},&H80000000,{st['bold']},0,0,0,100,100,0,0,1,{st['border']},{st['shadow']},2,60,60,{margin_v},1",
+        f"Style: Hook,{hook_family},{hook_font},&H00FFFFFF&,&H00FFFFFF&,&H00000000&,&H64000000,-1,0,0,0,100,100,0,0,3,4,0,8,80,80,{hook_margin_v},1",
         '', '[Events]',
         'Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text',
     ]
     def clean(x):
-        return ass_escape(x).upper()
+        t = ass_escape(x)
+        # Don't uppercase RTL/complex scripts; uppercase is a Latin styling choice
+        if rtl or script in ('devanagari','bengali','tamil','thai','ethiopic','khmer','georgian','armenian','han','hiragana','katakana','hangul'):
+            return t
+        return t.upper()
     ev = []
     if hook_on and hook_text:
         hook = ass_escape(hook_text)[:90]
+        if not rtl:
+            hook = hook
         ev.append('Dialogue: 1,' + ts_ass(0) + ',' + ts_ass(min(3.0, 3.0)) + ',Hook,,0,0,0,,' + hook)
     for g in range(0, len(words), 3):
         grp = words[g:g+3]
@@ -907,46 +1137,158 @@ def has_subtitles_filter():
     try:
         code, out, err = run_cmd([ffmpeg_bin(), '-hide_banner', '-filters'], capture=True)
         text = (out or '') + (err or '')
-        return 'subtitles' in text.lower()
+        return 'subtitles' in text.lower() or ' ass ' in (' ' + text.lower() + ' ')
     except Exception:
         return False
 
-def verify_subtitles():
-    """Verify subtitles filter actually works by rendering a tiny test."""
-    ok = has_subtitles_filter()
-    if not ok:
-        log('subtitles filter not found in ffmpeg')
-        return False
-    # quick runtime test
+def ffmpeg_buildconf_text():
     try:
-        ensure_dir('fonts')
-        test_ass = 'test.ass'
-        Path(test_ass).write_text("""[Script Info]
+        code, out, err = run_cmd([ffmpeg_bin(), '-hide_banner', '-buildconf'], capture=True)
+        return ((out or '') + '\n' + (err or '')).lower()
+    except Exception:
+        return ''
+
+def ffmpeg_has_libass_shaping():
+    txt = ffmpeg_buildconf_text()
+    if not txt:
+        return None  # unknown
+    has_ass = ('--enable-libass' in txt) or ('libass' in txt)
+    has_hb = ('--enable-libharfbuzz' in txt) or ('harfbuzz' in txt)
+    has_fr = ('--enable-libfribidi' in txt) or ('fribidi' in txt)
+    return bool(has_ass and has_hb and has_fr)
+
+def _download_static_ffmpeg_if_needed():
+    """Try to install a full static ffmpeg with libass+harfbuzz+fribidi on Linux x64."""
+    import platform, tarfile, shutil as _shutil
+    if not (sys.platform.startswith('linux') and platform.machine() in ('x86_64', 'amd64')):
+        return False
+    # If current ffmpeg already has shaping, nothing to do
+    shaped = ffmpeg_has_libass_shaping()
+    if shaped is True:
+        return True
+    url = 'https://johnvansickle.com/ffmpeg/releases/ffmpeg-release-amd64-static.tar.xz'
+    archive = 'ffmpeg-static.tar.xz'
+    try:
+        log('downloading static ffmpeg build for better subtitle shaping')
+        with requests.get(url, stream=True, timeout=300) as r:
+            r.raise_for_status()
+            with open(archive, 'wb') as f:
+                for chunk in r.iter_content(chunk_size=1024 * 256):
+                    if chunk:
+                        f.write(chunk)
+        with tarfile.open(archive, 'r:*') as tf:
+            members = tf.getmembers()
+            ff = None
+            fp = None
+            for m in members:
+                base = os.path.basename(m.name)
+                if base == 'ffmpeg' and m.isfile():
+                    ff = m
+                if base == 'ffprobe' and m.isfile():
+                    fp = m
+            if not ff:
+                log('static ffmpeg archive missing ffmpeg binary')
+                return False
+            ensure_dir('bin')
+            tf.extract(ff, 'bin')
+            ff_path = os.path.join('bin', ff.name)
+            # normalize path
+            target_ff = os.path.join('bin', 'ffmpeg')
+            if ff_path != target_ff:
+                _shutil.move(ff_path, target_ff)
+                ff_path = target_ff
+            os.chmod(ff_path, 0o755)
+            cfg['ffmpegPath'] = os.path.abspath(ff_path)
+            if fp:
+                tf.extract(fp, 'bin')
+                fp_path = os.path.join('bin', fp.name)
+                target_fp = os.path.join('bin', 'ffprobe')
+                if fp_path != target_fp:
+                    _shutil.move(fp_path, target_fp)
+                    fp_path = target_fp
+                os.chmod(fp_path, 0o755)
+                cfg['ffprobePath'] = os.path.abspath(fp_path)
+        try: os.remove(archive)
+        except Exception: pass
+        # cleanup extracted dirs
+        for p in Path('bin').iterdir():
+            if p.is_dir():
+                try: _shutil.rmtree(p)
+                except Exception: pass
+        log('static ffmpeg ready: ' + cfg.get('ffmpegPath', ''))
+        return True
+    except Exception as e:
+        log('static ffmpeg download failed: ' + safe_msg(e))
+        try: os.remove(archive)
+        except Exception: pass
+        return False
+
+def verify_subtitles():
+    """Return (ok, reason). Verifies subtitles filter and Arabic+Latin rendering."""
+    if not has_subtitles_filter():
+        return False, 'ffmpeg subtitles filter (libass) is not available in this runtime'
+    ensure_dir('fonts')
+    # make sure bundled fonts exist (they should be written by start route)
+    latin = ensure_font_file(BUNDLED_FONT_FILES['latin'])
+    arabic = ensure_font_file(BUNDLED_FONT_FILES['arabic'])
+    anton = ensure_font_file(BUNDLED_FONT_FILES['latin_display'])
+    if not latin or not arabic:
+        missing = []
+        if not latin: missing.append('NotoSans-Bold.ttf')
+        if not arabic: missing.append('NotoSansArabic-Bold.ttf')
+        return False, 'Missing caption font files: ' + ', '.join(missing)
+
+    # If shaping support is missing, try better ffmpeg before testing
+    shaped = ffmpeg_has_libass_shaping()
+    if shaped is False:
+        log('ffmpeg build may lack libass+harfbuzz+fribidi; trying static ffmpeg')
+        _download_static_ffmpeg_if_needed()
+
+    latin_family = font_family_name(latin)
+    arabic_family = font_family_name(arabic)
+    test_ass = 'test_caption.ass'
+    ass_text = f"""[Script Info]
 ScriptType: v4.00+
 PlayResX: 1080
 PlayResY: 1920
 [V4+ Styles]
 Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding
-Style: D,DejaVu Sans,50,&H00FFFFFF&,&H00FFFFFF&,&H00000000&,&H00000000,0,0,0,0,100,100,0,0,1,2,0,2,10,10,10,1
+Style: Latin,{latin_family},72,&H00FFFFFF&,&H00FFFFFF&,&H00000000&,&H00000000,0,0,0,0,100,100,0,0,1,4,0,2,60,60,640,1
+Style: Arabic,{arabic_family},72,&H00FFFFFF&,&H00FFFFFF&,&H00000000&,&H00000000,0,0,0,0,100,100,0,0,1,4,0,2,60,60,500,1
 [Events]
 Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
-Dialogue: 0,0:00:00.00,0:00:00.50,D,,0,0,0,,TEST
-""")
-        code, out, err = run_cmd([ffmpeg_bin(), '-y', '-f', 'lavfi', '-i', 'color=size=1080x1920:rate=30:color=black', '-vf', f"subtitles={test_ass}", '-frames:v', '1', 'testsub.mp4'], capture=True)
-        if code == 0 and os.path.exists('testsub.mp4'):
-            log('subtitles filter verified')
-            try: os.remove('testsub.mp4')
-            except Exception: pass
-            try: os.remove(test_ass)
-            except Exception: pass
-            return True
-        log('subtitles filter test failed: ' + safe_msg((err or out)[-400:]))
-        try: os.remove(test_ass)
-        except Exception: pass
-        return False
+Dialogue: 0,0:00:00.00,0:00:01.00,Latin,,0,0,0,,HELLO WORLD
+Dialogue: 0,0:00:00.00,0:00:01.00,Arabic,,0,0,0,,مرحبا بالعالم
+"""
+    Path(test_ass).write_text(ass_text, encoding='utf-8')
+    try:
+        cmd = [ffmpeg_bin(), '-y', '-f', 'lavfi', '-i', 'color=size=1080x1920:rate=30:color=black',
+               '-vf', f"subtitles={escape_filter_path(test_ass)}:fontsdir=fonts", '-t', '1', '-frames:v', '30', 'test_caption.mp4']
+        code, out, err = run_cmd(cmd, capture=True, timeout=60)
+        log_text = ((err or '') + '\n' + (out or ''))
+        low = log_text.lower()
+        if code != 0 or not os.path.exists('test_caption.mp4'):
+            return False, 'Caption self-test render failed: ' + safe_msg(log_text[-500:])
+        bad_markers = ['fontselect:', 'glyph not found', 'no usable font', 'font not found', 'invalid font', 'error opening font']
+        found = [m for m in bad_markers if m in low]
+        # "fontselect" appears sometimes as normal info? better only fail on explicit missing/glyph warnings
+        hard = [m for m in found if m != 'fontselect:']
+        # fontselect line containing "failed" or "not found"
+        if 'fontselect:' in low and ('not found' in low or 'failed' in low):
+            hard.append('fontselect warning')
+        if hard:
+            return False, 'Caption self-test found font/glyph warnings: ' + ', '.join(sorted(set(hard))) + ' | ' + safe_msg(log_text[-400:])
+        # basic sanity: file size
+        if os.path.getsize('test_caption.mp4') < 1000:
+            return False, 'Caption self-test produced an empty output file'
+        log('caption self-test passed (Arabic+Latin)')
+        return True, ''
     except Exception as e:
-        log('subtitles verify error: ' + safe_msg(e))
-        return False
+        return False, 'Caption self-test error: ' + safe_msg(e)
+    finally:
+        for p in ('test_caption.mp4', 'test_caption.ass'):
+            try: os.remove(p)
+            except Exception: pass
 def build_smart_crop(source, cs, ce, use_absolute_time=False, out_w=1080, out_h=1920):
     samples = detect_face_positions(source, cs, ce, step_s=0.5)
     if not samples:
@@ -970,7 +1312,7 @@ def escape_filter_path(p):
     # escape for ffmpeg filter argument
     return p.replace('\\', '\\\\').replace(':', '\\:').replace("'", "\\'")
 
-def render_clip(source, cs, ce, words, hook_text, options, out_name, idx, subs_ok, fmt='9:16'):
+def render_clip(source, cs, ce, words, hook_text, options, out_name, idx, subs_ok, fmt='9:16', caption_state=None):
     spec = FORMAT_SPECS.get(fmt, FORMAT_SPECS['9:16'])
     out_w, out_h = spec['w'], spec['h']
     hook_on = not ((options or {}).get('hookOverlay') is False)
@@ -978,11 +1320,24 @@ def render_clip(source, cs, ce, words, hook_text, options, out_name, idx, subs_o
     smart_reframe = (options or {}).get('smartReframe', True)
     if fmt == '16:9':
         smart_reframe = False
-    use_subs = subs_ok and len(words) > 0
+
+    caption_state = caption_state or {}
+    use_subs = bool(subs_ok) and len(words) > 0
+    caption_font_info = None
+    if use_subs:
+        sample_text = ' '.join(str(w.get('w', '')) for w in words[:80])
+        if hook_text:
+            sample_text = sample_text + ' ' + str(hook_text)
+        caption_font_info = caption_font_for_text(sample_text, options)
+        if not caption_font_info.get('family'):
+            use_subs = False
+            reason = f"Captions disabled for clip {idx+1} ({fmt}): no font available for detected script '{caption_font_info.get('script')}'."
+            log(reason)
+            caption_state.setdefault('warnings', []).append(reason)
 
     def write_ass(ass_words, label=''):
         ass_name = f'clip_{idx}{label}_{fmt.replace(":","x")}.ass'
-        Path(ass_name).write_text(make_ass(ass_words, 0, hook_text, {**(options or {}), 'hookOverlay': hook_on}, out_w=out_w, out_h=out_h), encoding='utf-8')
+        Path(ass_name).write_text(make_ass(ass_words, 0, hook_text, {**(options or {}), 'hookOverlay': hook_on}, out_w=out_w, out_h=out_h, caption_font_info=caption_font_info), encoding='utf-8')
         return ass_name
 
     def blur_bg_filter(prefix='[0:v]'):
@@ -1591,21 +1946,23 @@ def generate_main():
         except Exception as e:
             log('post copy failed: ' + safe_msg(e))
 
-    # Verify subtitles
-    subs_ok = verify_subtitles()
+    # Verify subtitles / caption rendering before real renders
+    subs_ok, caption_reason = verify_subtitles()
+    caption_warnings = []
     if not subs_ok:
-        log('Subtitles unavailable; rendering without burned-in captions')
+        msg = 'Captions unavailable: ' + (caption_reason or 'unknown reason') + '. Clips will be rendered without burned-in captions.'
+        log(msg)
+        caption_warnings.append(msg)
+        try:
+            patch('projects', 'id=eq.' + cfg['projectId'], {'error': msg})
+        except Exception:
+            pass
 
     # Ensure font dir exists for ASS fontsdir arg
     ensure_dir('fonts')
-    try:
-        fr = requests.get('https://github.com/google/fonts/raw/main/ofl/anton/Anton-Regular.ttf', timeout=30)
-        if fr.ok:
-            Path('fonts/Anton-Regular.ttf').write_bytes(fr.content)
-    except Exception:
-        pass
 
     output_formats = normalize_formats(cfg.get('outputFormats') or ['9:16'])
+    caption_state = {'warnings': []}
     for i, c in enumerate(clips):
         try:
             cs = float(c['start_seconds'])
@@ -1618,7 +1975,7 @@ def generate_main():
                 step(pct, f"Rendering clip {i+1} of {len(clips)}, {fmt}", 'rendering')
                 safe_fmt = fmt.replace(':', 'x')
                 out = f'clip_{i}_{safe_fmt}.mp4'
-                render_clip(work_source, cs, ce, cw, c.get('hook') or '', options, out, i, subs_ok, fmt=fmt)
+                render_clip(work_source, cs, ce, cw, c.get('hook') or '', options, out, i, subs_ok, fmt=fmt, caption_state=caption_state)
                 pth = cfg['userId'] + '/' + c['id'] + '_' + safe_fmt + '.mp4'
                 with open(out, 'rb') as f:
                     up = requests.post(
@@ -1684,8 +2041,22 @@ def generate_main():
             except Exception:
                 pass
 
+    warn_msgs = []
+    if trimmed_note:
+        warn_msgs.append(trimmed_note)
+    warn_msgs.extend(caption_warnings)
+    warn_msgs.extend(caption_state.get('warnings') or [])
+    seen = set()
+    merged = []
+    for m in warn_msgs:
+        mm = str(m or '').strip()
+        if mm and mm not in seen:
+            seen.add(mm)
+            merged.append(mm)
+    final_warning = ' | '.join(merged)[:1000] if merged else None
+
     patch('jobs', 'id=eq.' + cfg['jobId'], {'status': 'done', 'progress': 100, 'stage': 'Done'})
-    patch('projects', 'id=eq.' + cfg['projectId'], {'status': 'done', 'error': trimmed_note})
+    patch('projects', 'id=eq.' + cfg['projectId'], {'status': 'done', 'error': final_warning})
 
 def stop_sandbox():
     try:

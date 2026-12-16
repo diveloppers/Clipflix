@@ -86,6 +86,13 @@ export async function POST(req) {
   try {
     const script = fs.readFileSync(path.join(process.cwd(), 'pipeline', 'pipeline.py'), 'utf8');
     const requirements = fs.readFileSync(path.join(process.cwd(), 'pipeline', 'requirements.txt'), 'utf8');
+    const fontsDir = path.join(process.cwd(), 'pipeline', 'fonts');
+    const fontFiles = fs.existsSync(fontsDir)
+      ? fs.readdirSync(fontsDir).filter((n) => /\.(ttf|otf|ttc)$/i.test(n)).map((name) => ({
+          path: 'fonts/' + name,
+          content: fs.readFileSync(path.join(fontsDir, name)),
+        }))
+      : [];
     const snapshotId = (process.env.SANDBOX_SNAPSHOT_ID || '').trim();
 
     const sandboxConfig = {
@@ -133,12 +140,13 @@ export async function POST(req) {
       { path: 'pipeline.py', content: Buffer.from(script) },
       { path: 'requirements.txt', content: Buffer.from(requirements) },
       { path: 'job.json', content: Buffer.from(JSON.stringify(cfg)) },
+      ...fontFiles,
     ]);
 
     const bootstrap = [
       'set -e',
       'export PYTHONUNBUFFERED=1',
-      snapshotId ? 'echo "using snapshot"' : 'python3 -m pip install --upgrade pip >/tmp/pip.log 2>&1 && python3 -m pip install -r requirements.txt >>/tmp/pip.log 2>&1',
+      snapshotId ? 'echo "using snapshot"; python3 -m pip install -q fonttools >>/tmp/pip.log 2>&1 || true' : 'python3 -m pip install --upgrade pip >/tmp/pip.log 2>&1 && python3 -m pip install -r requirements.txt >>/tmp/pip.log 2>&1',
       "python3 - <<'PY'",
       "import imageio_ffmpeg, json, os",
       "p=imageio_ffmpeg.get_ffmpeg_exe()",

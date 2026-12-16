@@ -6,3 +6,4 @@ imageio-ffmpeg>=0.5.1
 opencv-python-headless>=4.10.0.84
 vercel-blob>=0.5.0
 vercel>=0.8.0
+fonttools>=4.54.0
