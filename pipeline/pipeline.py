@@ -6,7 +6,7 @@ import subprocess
 import sys
 import time
 import math
-import mimetypes
+import threading
 from pathlib import Path
 
 import requests
@@ -69,6 +69,19 @@ def step(progress, stage, status):
         patch('projects', 'id=eq.' + cfg['projectId'], {'status': status})
     except Exception as e:
         log('step update failed: ' + safe_msg(e))
+
+TIMINGS = {}
+TIMINGS_LOCK = threading.Lock()
+
+def push_timings():
+    try:
+        with TIMINGS_LOCK:
+            tcopy = dict(TIMINGS)
+            if 'renders' in TIMINGS:
+                tcopy['renders'] = list(TIMINGS.get('renders') or [])
+        patch('jobs', 'id=eq.' + cfg['jobId'], {'timings': tcopy})
+    except Exception as e:
+        log('timings push failed: ' + safe_msg(e))
 
 def ffmpeg_bin():
     return cfg.get('ffmpegPath') or 'ffmpeg'
@@ -202,13 +215,9 @@ def upload_to_blob(file_path, pathname, content_type='video/mp4'):
     log(f'uploading source to blob: {pathname} ({size} bytes)')
     # Try python SDK first (supports multipart for large files)
     try:
-        from vercel.blob import put as blob_put
         from vercel.blob import BlobServiceOptions
         from vercel.api import session as vercel_session
-        import vercel.blob as _vb
-        # Use sync API in this sync context
         from vercel.blob.sync import put_blob
-        # Build credentials from token
         from vercel.blob import BlobCredentials
         options = BlobServiceOptions(credentials_factory=lambda: BlobCredentials(token=token))
         with vercel_session(service_options=[options]):
@@ -1225,7 +1234,6 @@ def detect_face_positions(source, start, end, step_s=0.5):
         log('OpenCV could not open source')
         return []
     fps = cap.get(cv2.CAP_PROP_FPS) or 30.0
-    total = cap.get(cv2.CAP_PROP_FRAME_COUNT) or 0
     src_w = int(cap.get(cv2.CAP_PROP_FRAME_WIDTH) or 0)
     src_h = int(cap.get(cv2.CAP_PROP_FRAME_HEIGHT) or 0)
     if src_w <= 0 or src_h <= 0:
@@ -1457,7 +1465,6 @@ def verify_subtitles():
     # make sure bundled fonts exist (they should be written by start route)
     latin = ensure_font_file(BUNDLED_FONT_FILES['latin'])
     arabic = ensure_font_file(BUNDLED_FONT_FILES['arabic'])
-    anton = ensure_font_file(BUNDLED_FONT_FILES['latin_display'])
     if not latin or not arabic:
         missing = []
         if not latin: missing.append('NotoSans-Bold.ttf')
@@ -1574,7 +1581,6 @@ def render_stitch_clip(source, segments, words, hook_text, options, out_name, id
         out_cursor += dur_s
         if si < len(segs_clean) - 1:
             out_cursor -= fade
-    total_dur = max(1.0, out_cursor)
 
     use_subs = bool(subs_ok) and len(remapped) > 0
     caption_font_info = None
@@ -1647,7 +1653,7 @@ def render_stitch_clip(source, segments, words, hook_text, options, out_name, id
 
     cmd = [ffmpeg_bin(), '-y', '-i', source, '-filter_complex', fc,
            '-map', '[vout]', '-map', cur_a,
-           '-c:v', 'libx264', '-preset', 'veryfast', '-crf', '23', '-maxrate', '3500k', '-bufsize', '7000k', '-pix_fmt', 'yuv420p',
+           '-c:v', 'libx264', '-preset', 'superfast', '-crf', '23', '-maxrate', '3500k', '-bufsize', '7000k', '-pix_fmt', 'yuv420p',
            '-c:a', 'aac', '-b:a', '128k', '-movflags', '+faststart', out_name]
     code, out, err = run_cmd(cmd, capture=True)
     if code != 0:
@@ -1674,7 +1680,7 @@ def render_stitch_clip(source, segments, words, hook_text, options, out_name, id
             fc2 += "[cv]null[vout]"
         cmd2 = [ffmpeg_bin(), '-y', '-i', source, '-filter_complex', fc2,
                '-map', '[vout]', '-map', '[ca]',
-               '-c:v', 'libx264', '-preset', 'veryfast', '-crf', '23', '-maxrate', '3500k', '-bufsize', '7000k', '-pix_fmt', 'yuv420p',
+               '-c:v', 'libx264', '-preset', 'superfast', '-crf', '23', '-maxrate', '3500k', '-bufsize', '7000k', '-pix_fmt', 'yuv420p',
                '-c:a', 'aac', '-b:a', '128k', '-movflags', '+faststart', out_name]
         code2, out2, err2 = run_cmd(cmd2, capture=True)
         if code2 != 0:
@@ -1761,7 +1767,7 @@ def render_clip(source, cs, ce, words, hook_text, options, out_name, idx, subs_o
             fg = base + (sub_filter + '[v]' if sub_filter else '[v]')
             cmd = [ffmpeg_bin(), '-y', '-ss', str(cs), '-t', str(ce - cs), '-i', source,
                    '-filter_complex', fg, '-map', '[v]', '-map', '0:a?',
-                   '-c:v', 'libx264', '-preset', 'veryfast', '-crf', '23', '-maxrate', '4500k', '-bufsize', '9000k', '-pix_fmt', 'yuv420p',
+                   '-c:v', 'libx264', '-preset', 'superfast', '-crf', '23', '-maxrate', '4500k', '-bufsize', '9000k', '-pix_fmt', 'yuv420p',
                    '-c:a', 'aac', '-b:a', '128k', '-movflags', '+faststart', out_name]
             code, out, err = run_cmd(cmd, capture=True)
             if code != 0:
@@ -1798,7 +1804,7 @@ def render_clip(source, cs, ce, words, hook_text, options, out_name, idx, subs_o
             fc += "[cv]null[v]"
         cmd = [ffmpeg_bin(), '-y', '-i', source, '-filter_complex', fc,
                '-map', '[v]', '-map', '[ca]',
-               '-c:v', 'libx264', '-preset', 'veryfast', '-crf', '23', '-maxrate', '4500k', '-bufsize', '9000k', '-pix_fmt', 'yuv420p',
+               '-c:v', 'libx264', '-preset', 'superfast', '-crf', '23', '-maxrate', '4500k', '-bufsize', '9000k', '-pix_fmt', 'yuv420p',
                '-c:a', 'aac', '-b:a', '128k', '-movflags', '+faststart', out_name]
         code, out, err = run_cmd(cmd, capture=True)
         if code != 0:
@@ -1821,7 +1827,6 @@ def render_clip(source, cs, ce, words, hook_text, options, out_name, idx, subs_o
 
 def fetch_main():
     # Stage 1: fetch/check source and store in Blob.
-    options = cfg.get('options') if isinstance(cfg.get('options'), dict) else {}
     source_type = cfg.get('sourceType')
     source_url = cfg.get('sourceUrl') or ''
     project_id = cfg['projectId']
@@ -1898,6 +1903,7 @@ def fetch_main():
 
     if source_type == 'youtube':
         set_fetching(2, 'Preparing YouTube download')
+        t_fetch_dl = time.time()
         try:
             source_file = download_youtube()
         except Exception as e:
@@ -1906,6 +1912,7 @@ def fetch_main():
             err.detail = safe_msg(getattr(e, 'detail', '') or str(e))[:500]
             err.full_detail = safe_msg(getattr(e, 'full_detail', '') or str(e))[:800]
             raise err
+        TIMINGS['fetch_download_ms'] = int((time.time() - t_fetch_dl) * 1000)
         if not source_file or not os.path.exists(source_file):
             picked = pick_source_file()
             if not picked:
@@ -1917,7 +1924,10 @@ def fetch_main():
         ext = Path(source_file).suffix.lstrip('.') or 'mp4'
         ct = 'video/mp4' if ext == 'mp4' else ('video/webm' if ext == 'webm' else 'video/mp4')
         set_fetching(65, 'Storing source video')
+        t_fetch_up = time.time()
         up = upload_to_blob(source_file, f"sources/{cfg['userId']}/{cfg['projectId']}/source.{ext}", ct)
+        TIMINGS['fetch_upload_ms'] = int((time.time() - t_fetch_up) * 1000)
+        push_timings()
         patch_body = {
             'source_blob_url': up['url'],
             'source_size': size,
@@ -1953,6 +1963,7 @@ def generate_main():
 
     # Always need source video for rendering
     step(2, 'Downloading stored source', 'downloading')
+    t_download = time.time()
     source_file = 'source.mp4'
     source_blob_url = cfg.get('sourceBlobUrl') or cfg.get('sourceUrl') or ''
     if source_blob_url:
@@ -2002,7 +2013,7 @@ def generate_main():
                 if os.path.exists(trimmed): os.remove(trimmed)
             except Exception:
                 pass
-            ff(['-y', '-i', source_file, '-t', '3600', '-c:v', 'libx264', '-preset', 'veryfast', '-crf', '23', '-c:a', 'aac', '-b:a', '128k', trimmed], check=True)
+            ff(['-y', '-i', source_file, '-t', '3600', '-c:v', 'libx264', '-preset', 'superfast', '-crf', '23', '-c:a', 'aac', '-b:a', '128k', trimmed], check=True)
             trimmed_ok = os.path.exists(trimmed) and os.path.getsize(trimmed) > 0
         if not trimmed_ok:
             raise RuntimeError('Could not trim video to 60 minutes')
@@ -2018,6 +2029,8 @@ def generate_main():
             patch('projects', 'id=eq.' + cfg['projectId'], {'duration_seconds': dur, 'error': trimmed_note})
         except Exception:
             pass
+    TIMINGS['download_ms'] = int((time.time() - t_download) * 1000)
+    push_timings()
 
     work_source = source_file
     words = []
@@ -2045,7 +2058,11 @@ def generate_main():
         words = norm_words
         if not segs:
             raise RuntimeError('Saved transcript is empty. Please retry fetch/generate.')
+        TIMINGS['transcription_ms'] = 0
+        TIMINGS['transcription_reused'] = True
+        push_timings()
     else:
+        t_transcribe = time.time()
         step(10, 'Extracting audio', 'transcribing')
         ff(['-y', '-i', work_source, '-vn', '-ac', '1', '-ar', '16000', '-b:a', '32k', '-f', 'segment', '-segment_time', '1200', '-reset_timestamps', '1', 'aud_%03d.mp3'], check=True)
         parts = sorted([p.name for p in Path('.').iterdir() if p.name.startswith('aud_') and p.suffix == '.mp3'])
@@ -2094,9 +2111,20 @@ def generate_main():
             else:
                 log('language detection unavailable; transcribing with auto-detect')
 
-        for i, part in enumerate(parts):
-            step(12 + int(23 * i / len(parts)), f'Transcribing ({i+1}/{len(parts)})', 'transcribing')
+        from concurrent.futures import ThreadPoolExecutor, as_completed
+        def transcribe_one(i_part):
+            i, part = i_part
+            step(12 + int(23 * i / max(1, len(parts))), f'Transcribing ({i+1}/{len(parts)})', 'transcribing')
             t_res = groq_transcribe(part, i * 1200, language=transcribe_lang)
+            return i, t_res
+        results_by_i = {}
+        with ThreadPoolExecutor(max_workers=2) as ex:
+            futures = {ex.submit(transcribe_one, (i, part)): i for i, part in enumerate(parts)}
+            for fut in as_completed(futures):
+                i, t_res = fut.result()
+                results_by_i[i] = t_res
+        for i in sorted(results_by_i.keys()):
+            t_res = results_by_i[i]
             words.extend(t_res['words'])
             segs.extend(t_res['segs'])
             if not language:
@@ -2108,6 +2136,8 @@ def generate_main():
         seg_rows = [{'start': s['s'], 'end': s['e'], 'text': s['t'], 's': s['s'], 'e': s['e'], 't': s['t']} for s in segs]
         delete_rows('transcripts', 'project_id=eq.' + cfg['projectId'])
         insert('transcripts', {'project_id': cfg['projectId'], 'language': language, 'words': words, 'segments': seg_rows, 'full_text': full_text})
+        TIMINGS['transcription_ms'] = int((time.time() - t_transcribe) * 1000)
+        push_timings()
 
     # Caption language (for on-video captions/hook). Original by default.
     caption_words, caption_segs, caption_language = maybe_translate_for_captions(parts, segs, words, language, caption_lang)
@@ -2120,6 +2150,7 @@ def generate_main():
     hook_lang_instr = content_language_instruction(copy_lang, language, for_hook=True, caption_lang=caption_lang)
 
     # Insights
+    t_ai_start = time.time()
     step(37, 'Building insights', 'analyzing')
     insights = {'summary': None, 'chapters': [], 'topics': []}
     try:
@@ -2533,6 +2564,8 @@ def generate_main():
             clips[i]['post_copy'] = copy
         except Exception as e:
             log('post copy failed: ' + safe_msg(e))
+    TIMINGS['ai_ms'] = int((time.time() - t_ai_start) * 1000)
+    push_timings()
 
     # Verify subtitles / caption rendering before real renders
     subs_ok, caption_reason = verify_subtitles()
@@ -2549,42 +2582,52 @@ def generate_main():
     # Ensure font dir exists for ASS fontsdir arg
     ensure_dir('fonts')
 
-    # Project thumbnail (generate if missing)
-    if not thumb_public_set.get('done'):
-        try:
-            pthumb_local = 'project_thumb.jpg'
-            pthumb_t = min(2.0, max(0.5, dur * 0.1)) if dur else 1.0
-            code_pt, _, _ = run_cmd([ffmpeg_bin(), '-y', '-ss', str(pthumb_t), '-i', work_source, '-frames:v', '1', '-vf', 'scale=1280:-2', '-q:v', '3', pthumb_local], capture=True)
-            if code_pt == 0 and os.path.exists(pthumb_local) and os.path.getsize(pthumb_local) > 0:
-                pthumb_path = cfg['userId'] + '/project_' + cfg['projectId'] + '.jpg'
-                with open(pthumb_local, 'rb') as tf:
-                    up_pt = requests.post(
-                        cfg['supabaseUrl'] + '/storage/v1/object/clips/' + pthumb_path,
-                        headers={'apikey': cfg['supabaseKey'], 'Authorization': 'Bearer ' + cfg['jwt'], 'Content-Type': 'image/jpeg', 'x-upsert': 'true'},
-                        data=tf, timeout=120,
-                    )
-                if up_pt.ok:
-                    pthumb_url = cfg['supabaseUrl'].rstrip('/') + '/storage/v1/object/public/clips/' + pthumb_path
-                    patch('projects', 'id=eq.' + cfg['projectId'], {'thumbnail_url': pthumb_url})
-                    thumb_public_set['done'] = True
-                    thumb_public_set['url'] = pthumb_url
-                else:
-                    log('project thumbnail upload failed: ' + safe_msg(up_pt.text[:200]))
-            try: os.remove(pthumb_local)
-            except Exception: pass
-        except Exception as pte:
-            log('project thumbnail failed: ' + safe_msg(pte))
-
     output_formats = normalize_formats(cfg.get('outputFormats') or ['9:16'])
     caption_state = {'warnings': []}
-    thumb_public_set = {'done': False}
+    thumb_public_set = {'done': False, 'url': None}
     # check if project already has thumbnail
     try:
         proj_rows = rest('projects?id=eq.' + cfg['projectId'] + '&select=thumbnail_url&limit=1', 'GET')
         if isinstance(proj_rows, list) and proj_rows and proj_rows[0].get('thumbnail_url'):
             thumb_public_set['done'] = True
+            thumb_public_set['url'] = proj_rows[0].get('thumbnail_url')
     except Exception:
         pass
+
+    # Project thumbnail (generate if missing) - best-effort, must never fail the run
+    try:
+        if not thumb_public_set.get('done'):
+            try:
+                pthumb_local = 'project_thumb.jpg'
+                pthumb_t = min(2.0, max(0.5, dur * 0.1)) if dur else 1.0
+                code_pt, _, _ = run_cmd([ffmpeg_bin(), '-y', '-ss', str(pthumb_t), '-i', work_source, '-frames:v', '1', '-vf', 'scale=1280:-2', '-q:v', '3', pthumb_local], capture=True)
+                if code_pt == 0 and os.path.exists(pthumb_local) and os.path.getsize(pthumb_local) > 0:
+                    pthumb_path = cfg['userId'] + '/project_' + cfg['projectId'] + '.jpg'
+                    with open(pthumb_local, 'rb') as tf:
+                        up_pt = requests.post(
+                            cfg['supabaseUrl'] + '/storage/v1/object/clips/' + pthumb_path,
+                            headers={'apikey': cfg['supabaseKey'], 'Authorization': 'Bearer ' + cfg['jwt'], 'Content-Type': 'image/jpeg', 'x-upsert': 'true'},
+                            data=tf, timeout=120,
+                        )
+                    if up_pt.ok:
+                        pthumb_url = cfg['supabaseUrl'].rstrip('/') + '/storage/v1/object/public/clips/' + pthumb_path
+                        try:
+                            patch('projects', 'id=eq.' + cfg['projectId'], {'thumbnail_url': pthumb_url})
+                        except Exception as pte_patch:
+                            log('project thumbnail db update failed (non-fatal): ' + safe_msg(pte_patch))
+                        thumb_public_set['done'] = True
+                        thumb_public_set['url'] = pthumb_url
+                    else:
+                        log('project thumbnail upload failed (non-fatal): ' + safe_msg(up_pt.text[:200]))
+                try:
+                    os.remove(pthumb_local)
+                except Exception:
+                    pass
+            except Exception as pte:
+                log('project thumbnail failed (non-fatal): ' + safe_msg(pte))
+    except Exception as pte_outer:
+        log('project thumbnail block failed (non-fatal): ' + safe_msg(pte_outer))
+    TIMINGS['renders'] = []
     for i, c in enumerate(clips):
         try:
             cs = float(c['start_seconds'])
@@ -2593,19 +2636,24 @@ def generate_main():
             cw_caps = [w for w in caption_words if float(w['s']) >= cs - 0.05 and float(w['e']) <= ce + 0.05]
             outputs = {}
             primary_path = None
+            render_ms_total = 0
+            upload_ms_total = 0
             for fi, fmt in enumerate(output_formats):
                 pct = 65 + int(33 * (i + (fi / max(1, len(output_formats)))) / max(1, len(clips)))
                 step(pct, f"Rendering clip {i+1} of {len(clips)}, {fmt}", 'rendering')
                 safe_fmt = fmt.replace(':', 'x')
                 out = f'clip_{i}_{safe_fmt}.mp4'
                 stitch = stitch_plans.get(i)
+                t_r = time.time()
                 if stitch:
                     render_stitch_clip(work_source, stitch, cw, c.get('hook') or '', options, out, i, subs_ok, fmt=fmt, caption_state=caption_state, caption_words=(cw_caps if cw_caps else cw))
                 else:
                     render_clip(work_source, cs, ce, cw, c.get('hook') or '', options, out, i, subs_ok, fmt=fmt, caption_state=caption_state, caption_words=(cw_caps if cw_caps else cw))
+                render_ms_total += int((time.time() - t_r) * 1000)
                 pth = cfg['userId'] + '/' + c['id'] + '_' + safe_fmt + '.mp4'
                 file_size = os.path.getsize(out) if os.path.exists(out) else 0
                 output_ref = None
+                t_u = time.time()
                 if file_size > 45 * 1024 * 1024:
                     blob = upload_to_blob(out, pth, content_type='video/mp4')
                     output_ref = {'storage': 'blob', 'url': blob.get('url'), 'pathname': blob.get('pathname') or pth, 'size': file_size, 'contentType': 'video/mp4'}
@@ -2624,7 +2672,6 @@ def generate_main():
                             timeout=300,
                         )
                     if not up.ok:
-                        # Fallback to blob if Supabase storage rejects (e.g. size limit)
                         if up.status_code in (400, 413) or 'too large' in (up.text or '').lower() or 'payload' in (up.text or '').lower():
                             log('supabase upload rejected, falling back to blob: ' + safe_msg(up.text[:200]))
                             blob = upload_to_blob(out, pth, content_type='video/mp4')
@@ -2633,6 +2680,7 @@ def generate_main():
                             raise RuntimeError('Upload ' + str(up.status_code) + ': ' + up.text[:200])
                     else:
                         output_ref = {'storage': 'supabase', 'path': pth, 'size': file_size}
+                upload_ms_total += int((time.time() - t_u) * 1000)
                 outputs[fmt] = output_ref
                 if primary_path is None or fmt == '9:16':
                     primary_path = pth if (output_ref and output_ref.get('storage') == 'supabase') else primary_path
@@ -2641,7 +2689,6 @@ def generate_main():
                 except Exception:
                     pass
             if not primary_path and outputs:
-                # prefer any supabase path
                 for _fmt, _ref in outputs.items():
                     if isinstance(_ref, dict) and _ref.get('storage') == 'supabase' and _ref.get('path'):
                         primary_path = _ref['path']
@@ -2660,6 +2707,7 @@ def generate_main():
                 thumb_t = min(cs + 1.0, max(cs, ce - 0.5))
                 code_t, _, err_t = run_cmd([ffmpeg_bin(), '-y', '-ss', str(thumb_t), '-i', work_source, '-frames:v', '1', '-q:v', '3', thumb_local], capture=True)
                 if code_t == 0 and os.path.exists(thumb_local) and os.path.getsize(thumb_local) > 0:
+                    t_ut = time.time()
                     thumb_path = cfg['userId'] + '/' + c['id'] + '.jpg'
                     with open(thumb_local, 'rb') as tf:
                         up_t = requests.post(
@@ -2673,6 +2721,7 @@ def generate_main():
                             data=tf,
                             timeout=120,
                         )
+                    upload_ms_total += int((time.time() - t_ut) * 1000)
                     if not up_t.ok:
                         log('thumbnail upload failed: ' + safe_msg(up_t.text[:200]))
                         thumb_path = None
@@ -2681,15 +2730,16 @@ def generate_main():
             except Exception as te:
                 log('thumbnail failed: ' + safe_msg(te))
                 thumb_path = None
+            with TIMINGS_LOCK:
+                TIMINGS.setdefault('renders', []).append({'clip': i + 1, 'render_ms': render_ms_total, 'upload_ms': upload_ms_total})
+            push_timings()
 
             patch_body = {'status': 'ready', 'output_path': primary_path, 'outputs': outputs}
             if thumb_path:
                 patch_body['thumbnail_path'] = thumb_path
-                # Public URL (works if bucket is public; UI also falls back via signed/public lookup)
                 thumb_public = cfg['supabaseUrl'].rstrip('/') + '/storage/v1/object/public/clips/' + thumb_path
                 patch_body['thumbnail_url'] = thumb_public
             patch('clips', 'id=eq.' + c['id'], patch_body)
-            # Set project thumbnail if missing
             if thumb_path and not thumb_public_set.get('done'):
                 try:
                     patch('projects', 'id=eq.' + cfg['projectId'], {'thumbnail_url': cfg['supabaseUrl'].rstrip('/') + '/storage/v1/object/public/clips/' + thumb_path})
@@ -2757,6 +2807,15 @@ if __name__ == '__main__':
             patch('projects', 'id=eq.' + cfg['projectId'], {'status': 'failed', 'error': full})
         except Exception:
             pass
+        # Never leave clips stuck in "rendering" after a failed run.
+        try:
+            patch(
+                'clips',
+                'project_id=eq.' + cfg['projectId'] + '&status=eq.rendering',
+                {'status': 'failed', 'reason': 'Run failed: ' + full[:300]},
+            )
+        except Exception as clip_err:
+            log('failed to mark stuck clips as failed: ' + safe_msg(clip_err))
     finally:
         stop_sandbox()
         time.sleep(0.5)
