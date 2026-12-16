@@ -12,15 +12,16 @@ Turn long videos into viral vertical shorts. Runs entirely on Vercel + Supabase,
 
 ## How it works
 1. Add a video in the **New** tab (YouTube, Upload, or Link).
-2. `/api/start` launches a Vercel Sandbox (Python runtime) that runs `pipeline/pipeline.py`:
-   - fetch video metadata (YouTube)
-   - download source (yt-dlp Python library for YouTube, direct fetch for links/uploads)
-   - extract audio + transcribe (Groq Whisper)
-   - generate insights (summary/chapters/topics)
-   - pick and score clips with AI
-   - render vertical clips (smart reframe or blurred background) with captions/hook overlay
-   - upload clips to Supabase Storage
-3. The project page shows clips, transcript, insights, and activity in realtime.
+2. **Fetch stage** (`/api/start`, stage `fetch`) downloads/checks the source and stores it in Vercel Blob. YouTube cloud fetch may be blocked; the phone helper is the reliable path.
+3. When the source is ready, choose options and tap **Generate clips**.
+4. **Generate stage** (`/api/start`, stage `generate`) runs in a Vercel Sandbox (Python runtime):
+   - downloads the stored source from Blob
+   - extracts audio + transcribes (Groq Whisper) (reuses saved transcript on re-run)
+   - generates insights (summary/chapters/topics)
+   - picks and scores clips with AI
+   - renders vertical clips (smart reframe or blurred background) with captions/hook overlay
+   - uploads clips to Supabase Storage
+5. The project page shows clips, transcript, insights, and activity in realtime.
 
 ## Stack
 Next.js 15 (App Router), Supabase (Postgres, Auth, Realtime, Storage), Vercel Blob, Vercel Sandbox (Python), FFmpeg (imageio-ffmpeg), yt-dlp, OpenCV, Groq, DeepSeek/OpenRouter.
@@ -41,8 +42,45 @@ Next.js 15 (App Router), Supabase (Postgres, Auth, Realtime, Storage), Vercel Bl
 5. Deploy: push to GitHub and import the repo in Vercel, or run `vercel --prod`.
 6. Open the app and sign up.
 
+## Phone download helper (Termux, recommended for YouTube)
+
+YouTube cloud downloads can be blocked. The reliable path is to download on your phone and upload the source to ClipFlix.
+
+1. Install Termux packages:
+   ```bash
+   pkg install nodejs-lts yt-dlp ffmpeg
+   ```
+2. Clone this repo in Termux and install dependencies:
+   ```bash
+   cd ~
+   git clone <your-repo-url> clipflix-app
+   cd clipflix-app
+   npm install
+   ```
+3. Set your ClipFlix login (used to create the project in your account):
+   ```bash
+   export CLIPFLIX_EMAIL="you@example.com"
+   export CLIPFLIX_PASSWORD="your-password"
+   ```
+4. Download a YouTube video and upload it to ClipFlix:
+   ```bash
+   node ~/clipflix-app/tools/clipflix-dl.mjs "https://www.youtube.com/watch?v=..."
+   ```
+   Optional quality:
+   ```bash
+   node ~/clipflix-app/tools/clipflix-dl.mjs "https://www.youtube.com/watch?v=..." --quality 1080
+   ```
+5. Optional shell alias:
+   ```bash
+   alias cfdl='node ~/clipflix-app/tools/clipflix-dl.mjs'
+   # then:
+   cfdl "https://www.youtube.com/watch?v=..."
+   ```
+
+The script signs in to Supabase, downloads the video locally with yt-dlp, uploads it to Vercel Blob, creates a ready project, and prints the project link. It caches a refresh token in `~/.clipflix.json` (mode 600) so you don't have to retype credentials every time.
+
 ## Notes
-- YouTube downloads can be blocked by YouTube from cloud IPs. If that happens, download the video on your phone and upload the file instead.
+- YouTube downloads can be blocked by YouTube from cloud IPs. If that happens, use the phone download helper above (recommended) or upload the file manually.
 - For YouTube videos longer than 60 minutes, ClipFlix processes only the first 60 minutes.
 - Hobby sandbox limit is 45 minutes.
 - Only process content you own or have permission to use.
