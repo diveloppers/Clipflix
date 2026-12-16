@@ -93,6 +93,9 @@ export async function POST(req) {
           content: fs.readFileSync(path.join(fontsDir, name)),
         }))
       : [];
+    if (!fontFiles.length) {
+      console.warn('[start] No caption font files found in pipeline/fonts - captions will be disabled');
+    }
     const snapshotId = (process.env.SANDBOX_SNAPSHOT_ID || '').trim();
 
     const sandboxConfig = {
@@ -142,6 +145,21 @@ export async function POST(req) {
       { path: 'job.json', content: Buffer.from(JSON.stringify(cfg)) },
       ...fontFiles,
     ]);
+
+    // Confirm the caption fonts actually reached the sandbox. The pipeline's
+    // subtitle self-test uses an absolute fontsdir, so verify the files exist
+    // there before launching; otherwise captions silently get disabled.
+    if (fontFiles.length) {
+      let sandboxFonts = [];
+      try { sandboxFonts = await sandbox.fs.readdir('fonts'); } catch { /* handled below */ }
+      const missing = fontFiles
+        .map((f) => f.path.split('/').pop())
+        .filter((name) => !sandboxFonts.includes(name));
+      if (missing.length) {
+        throw new Error('Caption fonts did not reach the sandbox: ' + missing.join(', '));
+      }
+      console.log('[start] caption fonts in sandbox:', fontFiles.length, sandboxFonts.join(', '));
+    }
 
     const bootstrap = [
       'set -e',

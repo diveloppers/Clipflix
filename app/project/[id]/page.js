@@ -45,6 +45,13 @@ function projectThumb(p) {
   return '';
 }
 
+function Thumb({ src, alt = '' }) {
+  const [bad, setBad] = useState(false);
+  useEffect(() => { setBad(false); }, [src]);
+  if (!src || bad) return <div className='thumb-fallback'>CF</div>;
+  return <img src={src} alt={alt} onError={() => setBad(true)} />;
+}
+
 function fmtEta(job) {
   if (!job) return '';
   const p = Math.max(0, Math.min(100, Number(job.progress) || 0));
@@ -286,7 +293,7 @@ export default function ProjectPage() {
             <div className='card'>
               <div className='page-head'>
                 <div className='thumb'>
-                  {projectThumb(project) ? <img src={projectThumb(project)} alt='' /> : <div className='thumb-fallback'>CF</div>}
+                  <Thumb src={projectThumb(project)} />
                 </div>
                 <div style={{ flex: 1, minWidth: 0 }}>
                   <div style={{ display: 'flex', gap: 8, alignItems: 'center', flexWrap: 'wrap', marginBottom: 8 }}>

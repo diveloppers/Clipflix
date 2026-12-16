@@ -874,6 +874,11 @@ def ass_escape(s):
 FONT_DIR = Path('fonts')
 FONT_DIR.mkdir(exist_ok=True)
 
+def fonts_dir_arg():
+    # libass needs a directory it can actually read; use an absolute path so the
+    # filter works regardless of ffmpeg's working directory in the sandbox.
+    return escape_filter_path(str(FONT_DIR.resolve()))
+
 BUNDLED_FONT_FILES = {
     'latin': 'NotoSans-Bold.ttf',
     'arabic': 'NotoSansArabic-Bold.ttf',
@@ -917,31 +922,23 @@ def font_family_name(path):
             if rec.nameID not in (16, 1):
                 continue
             try:
-                val = rec.toUnicode()
+                val = rec.toUnicode().strip()
             except Exception:
                 continue
-            candidates.append((rec.nameID, rec.platformID, rec.langID, val))
-        # prefer nameID 16
-        for nid in (16, 1):
-            for _, plat, lang, val in candidates:
-                if nid == _[0] if False else False:
-                    pass
-        for nid in (16, 1):
-            for rec in font['name'].names:
-                if rec.nameID != nid:
-                    continue
-                try:
-                    val = rec.toUnicode().strip()
-                except Exception:
-                    continue
-                if val:
-                    name = val
-                    # prefer Windows/Unicode English
-                    if rec.platformID == 3 and rec.langID in (0x409, 1033):
-                        _FONT_FAMILY_CACHE[p] = name
-                        font.close()
-                        return name
+            if not val:
+                continue
+            # Prefer typographic family (16), then family (1); within those prefer
+            # Windows/Unicode English records. This yields the real family name
+            # libass matches (e.g. "Noto Sans Arabic"), not the file name.
+            english = rec.platformID == 3 and rec.langID in (0x409, 1033)
+            candidates.append((0 if rec.nameID == 16 else 1, 0 if english else 1, val))
+        if candidates:
+            candidates.sort(key=lambda c: (c[0], c[1]))
+            name = candidates[0][2]
         font.close()
+        if name:
+            _FONT_FAMILY_CACHE[p] = name
+            return name
     except Exception as e:
         log('font family read failed for ' + p + ': ' + safe_msg(e))
     if not name:
@@ -1462,14 +1459,15 @@ def verify_subtitles():
     if not has_subtitles_filter():
         return False, 'ffmpeg subtitles filter (libass) is not available in this runtime'
     ensure_dir('fonts')
-    # make sure bundled fonts exist (they should be written by start route)
+    # Bundled fonts are written into the sandbox by the /api/start route.
+    # Confirm they actually arrived in the directory we pass as fontsdir.
     latin = ensure_font_file(BUNDLED_FONT_FILES['latin'])
     arabic = ensure_font_file(BUNDLED_FONT_FILES['arabic'])
-    if not latin or not arabic:
+    if not latin or not arabic or not _is_ttf_or_otf(latin or '') or not _is_ttf_or_otf(arabic or ''):
         missing = []
-        if not latin: missing.append('NotoSans-Bold.ttf')
-        if not arabic: missing.append('NotoSansArabic-Bold.ttf')
-        return False, 'Missing caption font files: ' + ', '.join(missing)
+        if not latin or not _is_ttf_or_otf(latin or ''): missing.append(BUNDLED_FONT_FILES['latin'])
+        if not arabic or not _is_ttf_or_otf(arabic or ''): missing.append(BUNDLED_FONT_FILES['arabic'])
+        return False, 'Missing caption font files in sandbox fonts dir: ' + ', '.join(missing)
 
     # If shaping support is missing, try better ffmpeg before testing
     shaped = ffmpeg_has_libass_shaping()
@@ -1477,8 +1475,10 @@ def verify_subtitles():
         log('ffmpeg build may lack libass+harfbuzz+fribidi; trying static ffmpeg')
         _download_static_ffmpeg_if_needed()
 
+    # Use each font's REAL family name from its name table, not the file name.
     latin_family = font_family_name(latin)
     arabic_family = font_family_name(arabic)
+    log(f'caption fonts: {latin.name} -> "{latin_family}", {arabic.name} -> "{arabic_family}" in {FONT_DIR.resolve()}')
     test_ass = 'test_caption.ass'
     ass_text = f"""[Script Info]
 ScriptType: v4.00+
@@ -1495,23 +1495,36 @@ Dialogue: 0,0:00:00.00,0:00:01.00,Arabic,,0,0,0,,مرحبا بالعالم
 """
     Path(test_ass).write_text(ass_text, encoding='utf-8')
     try:
+        fontsdir = fonts_dir_arg()
         cmd = [ffmpeg_bin(), '-y', '-f', 'lavfi', '-i', 'color=size=1080x1920:rate=30:color=black',
-               '-vf', f"subtitles={escape_filter_path(test_ass)}:fontsdir=fonts", '-t', '1', '-frames:v', '30', 'test_caption.mp4']
+               '-vf', f"subtitles={escape_filter_path(test_ass)}:fontsdir={fontsdir}", '-t', '1', '-frames:v', '30', 'test_caption.mp4']
         code, out, err = run_cmd(cmd, capture=True, timeout=60)
         log_text = ((err or '') + '\n' + (out or ''))
-        low = log_text.lower()
         if code != 0 or not os.path.exists('test_caption.mp4'):
             return False, 'Caption self-test render failed: ' + safe_msg(log_text[-500:])
-        bad_markers = ['fontselect:', 'glyph not found', 'no usable font', 'font not found', 'invalid font', 'error opening font']
-        found = [m for m in bad_markers if m in low]
-        # "fontselect" appears sometimes as normal info? better only fail on explicit missing/glyph warnings
-        hard = [m for m in found if m != 'fontselect:']
-        # fontselect line containing "failed" or "not found"
-        if 'fontselect:' in low and ('not found' in low or 'failed' in low):
-            hard.append('fontselect warning')
+        # Only look at libass/subtitle-filter lines. Normal libx264 output (and
+        # generic "failed"/"not found" elsewhere) must not disable captions.
+        font_lines = [ln for ln in log_text.splitlines()
+                      if any(tag in ln.lower() for tag in ('fontselect', 'libass', 'glyph', '[ass]', 'subtitles'))]
+        font_log = '\n'.join(font_lines).lower()
+        hard = []
+        for marker in ('glyph not found', 'no usable font', 'font not found',
+                       'invalid font', 'error opening font', 'failed to load font',
+                       'could not load font'):
+            if marker in font_log:
+                hard.append(marker)
+        # A fontselect line is informational when it maps a font ("-> ...").
+        # It is a failure only when libass explicitly reports a failed selection.
+        for ln in font_lines:
+            low = ln.lower()
+            if 'fontselect' in low and '->' not in low and any(
+                    w in low for w in ('failed', 'not found', 'no usable')):
+                hard.append('fontselect warning')
         if hard:
-            return False, 'Caption self-test found font/glyph warnings: ' + ', '.join(sorted(set(hard))) + ' | ' + safe_msg(log_text[-400:])
-        # basic sanity: file size
+            return False, 'Caption self-test found font/glyph warnings: ' + ', '.join(sorted(set(hard))) + ' | ' + safe_msg('\n'.join(font_lines[-6:]))
+        # Render an actual frame and inspect it when debugging is enabled.
+        if os.environ.get('CAPTION_DEBUG_FRAME'):
+            run_cmd([ffmpeg_bin(), '-y', '-i', 'test_caption.mp4', '-frames:v', '1', 'test_caption.png'], capture=True, timeout=60)
         if os.path.getsize('test_caption.mp4') < 1000:
             return False, 'Caption self-test produced an empty output file'
         log('caption self-test passed (Arabic+Latin)')
@@ -1519,7 +1532,7 @@ Dialogue: 0,0:00:00.00,0:00:01.00,Arabic,,0,0,0,,مرحبا بالعالم
     except Exception as e:
         return False, 'Caption self-test error: ' + safe_msg(e)
     finally:
-        for p in ('test_caption.mp4', 'test_caption.ass'):
+        for p in ('test_caption.mp4', 'test_caption.ass', 'test_caption.png'):
             try: os.remove(p)
             except Exception: pass
 def build_smart_crop(source, cs, ce, use_absolute_time=False, out_w=1080, out_h=1920):
@@ -1595,7 +1608,7 @@ def render_stitch_clip(source, segments, words, hook_text, options, out_name, id
     if use_subs:
         ass_name = f'clip_{idx}_stitch_{fmt.replace(":","x")}.ass'
         Path(ass_name).write_text(make_ass(remapped, 0, hook_text, {**(options or {}), 'hookOverlay': hook_on}, out_w=out_w, out_h=out_h, caption_font_info=caption_font_info), encoding='utf-8')
-    sub_filter = f",subtitles={escape_filter_path(ass_name)}:fontsdir=fonts" if (use_subs and ass_name) else ''
+    sub_filter = f",subtitles={escape_filter_path(ass_name)}:fontsdir={fonts_dir_arg()}" if (use_subs and ass_name) else ''
 
     # If single segment, just render normally
     if len(segs_clean) == 1:
@@ -1756,7 +1769,7 @@ def render_clip(source, cs, ce, words, hook_text, options, out_name, idx, subs_o
             ass_name = write_ass(ass_words, label)
         sub_filter = ''
         if use_subs and ass_name:
-            sub_filter = f",subtitles={escape_filter_path(ass_name)}:fontsdir=fonts"
+            sub_filter = f",subtitles={escape_filter_path(ass_name)}:fontsdir={fonts_dir_arg()}"
 
         if not segs_to_render:
             local_crop = crop_expr_rel
@@ -2628,6 +2641,8 @@ def generate_main():
     except Exception as pte_outer:
         log('project thumbnail block failed (non-fatal): ' + safe_msg(pte_outer))
     TIMINGS['renders'] = []
+    ready_count = 0
+    failed_count = 0
     for i, c in enumerate(clips):
         try:
             cs = float(c['start_seconds'])
@@ -2739,19 +2754,26 @@ def generate_main():
                 patch_body['thumbnail_path'] = thumb_path
                 thumb_public = cfg['supabaseUrl'].rstrip('/') + '/storage/v1/object/public/clips/' + thumb_path
                 patch_body['thumbnail_url'] = thumb_public
-            patch('clips', 'id=eq.' + c['id'], patch_body)
+            mark_clip_ready(c['id'], patch_body)
             if thumb_path and not thumb_public_set.get('done'):
                 try:
                     patch('projects', 'id=eq.' + cfg['projectId'], {'thumbnail_url': cfg['supabaseUrl'].rstrip('/') + '/storage/v1/object/public/clips/' + thumb_path})
                     thumb_public_set['done'] = True
                 except Exception as te2:
                     log('project thumbnail update failed: ' + safe_msg(te2))
+            ready_count += 1
         except Exception as e:
-            log('render failed for clip: ' + safe_msg(e))
+            failed_count += 1
+            err_msg = safe_msg(e)[:500]
+            log('render failed for clip: ' + err_msg)
             try:
-                patch('clips', 'id=eq.' + c['id'], {'status': 'failed', 'reason': str(c.get('reason') or '') + ' [render failed: ' + str(e)[:200] + ']'})
+                patch('clips', 'id=eq.' + c['id'], {'status': 'failed', 'error': err_msg})
             except Exception:
-                pass
+                try:
+                    # fallback for schemas without clips.error
+                    patch('clips', 'id=eq.' + c['id'], {'status': 'failed'})
+                except Exception:
+                    pass
 
     warn_msgs = []
     if trimmed_note:
@@ -2767,6 +2789,37 @@ def generate_main():
             merged.append(mm)
     final_warning = ' | '.join(merged)[:1000] if merged else None
 
+    finalize_run(ready_count, failed_count, final_warning)
+
+def mark_clip_ready(clip_id, patch_body):
+    """Save a ready clip; optional fields (thumbnails etc.) must never fail it."""
+    required = ('status', 'output_path', 'outputs')
+    attempt = dict(patch_body)
+    optional = [k for k in attempt if k not in required]
+    while True:
+        try:
+            patch('clips', 'id=eq.' + str(clip_id), attempt)
+            return
+        except Exception as e:
+            if not optional:
+                raise
+            log('optional clip field(s) failed to save, retrying without them: ' + safe_msg(e))
+            for k in optional:
+                attempt.pop(k, None)
+            optional = []
+
+def finalize_run(ready_count, failed_count, final_warning=None):
+    """A run with zero ready clips is a failure, even if the worker itself finished."""
+    if ready_count <= 0:
+        fail_msg = 'No clips were ready. Please retry.'
+        if final_warning:
+            fail_msg = (fail_msg + ' ' + final_warning)[:1000]
+        patch('jobs', 'id=eq.' + cfg['jobId'], {'status': 'failed', 'progress': 100, 'stage': 'Failed', 'error': fail_msg})
+        patch('projects', 'id=eq.' + cfg['projectId'], {'status': 'failed', 'error': fail_msg})
+        return
+    if failed_count > 0:
+        note = f'{ready_count} clip(s) ready, {failed_count} failed.'
+        final_warning = ((final_warning + ' | ' + note) if final_warning else note)[:1000]
     patch('jobs', 'id=eq.' + cfg['jobId'], {'status': 'done', 'progress': 100, 'stage': 'Done'})
     patch('projects', 'id=eq.' + cfg['projectId'], {'status': 'done', 'error': final_warning})
 
@@ -2808,14 +2861,22 @@ if __name__ == '__main__':
         except Exception:
             pass
         # Never leave clips stuck in "rendering" after a failed run.
+        # Keep raw error text out of the user-facing clip description.
         try:
             patch(
                 'clips',
                 'project_id=eq.' + cfg['projectId'] + '&status=eq.rendering',
-                {'status': 'failed', 'reason': 'Run failed: ' + full[:300]},
+                {'status': 'failed', 'error': full[:500]},
             )
-        except Exception as clip_err:
-            log('failed to mark stuck clips as failed: ' + safe_msg(clip_err))
+        except Exception:
+            try:
+                patch(
+                    'clips',
+                    'project_id=eq.' + cfg['projectId'] + '&status=eq.rendering',
+                    {'status': 'failed'},
+                )
+            except Exception as clip_err:
+                log('failed to mark stuck clips as failed: ' + safe_msg(clip_err))
     finally:
         stop_sandbox()
         time.sleep(0.5)
