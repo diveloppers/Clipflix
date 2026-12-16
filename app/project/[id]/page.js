@@ -28,6 +28,23 @@ function fmtBytes(n) {
   if (v < 1024 * 1024 * 1024) return (v / (1024 * 1024)).toFixed(1) + ' MB';
   return (v / (1024 * 1024 * 1024)).toFixed(2) + ' GB';
 }
+
+function publicClipUrl(path) {
+  if (!path) return '';
+  try {
+    const { data } = supabase.storage.from('clips').getPublicUrl(path);
+    return data?.publicUrl || '';
+  } catch { return ''; }
+}
+function projectThumb(p) {
+  if (p?.thumbnail_url) return p.thumbnail_url;
+  const clips = [...(p?.clips || [])].sort((a,b)=> (b.score||0)-(a.score||0));
+  for (const c of clips) {
+    if (c.thumbnail_path) { const u = publicClipUrl(c.thumbnail_path); if (u) return u; }
+  }
+  return '';
+}
+
 function fmtEta(job) {
   if (!job) return '';
   const p = Math.max(0, Math.min(100, Number(job.progress) || 0));
@@ -269,7 +286,7 @@ export default function ProjectPage() {
             <div className='card'>
               <div className='page-head'>
                 <div className='thumb'>
-                  {project.thumbnail_url ? <img src={project.thumbnail_url} alt='' /> : <div className='thumb-fallback'>CF</div>}
+                  {projectThumb(project) ? <img src={projectThumb(project)} alt='' /> : <div className='thumb-fallback'>CF</div>}
                 </div>
                 <div style={{ flex: 1, minWidth: 0 }}>
                   <div style={{ display: 'flex', gap: 8, alignItems: 'center', flexWrap: 'wrap', marginBottom: 8 }}>

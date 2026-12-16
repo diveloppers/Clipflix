@@ -23,6 +23,28 @@ function fmtBytes(n) {
   return (v / (1024 * 1024 * 1024)).toFixed(2) + ' GB';
 }
 
+function publicClipUrl(path) {
+  if (!path) return '';
+  try {
+    const { data } = supabase.storage.from('clips').getPublicUrl(path);
+    return data?.publicUrl || '';
+  } catch {
+    return '';
+  }
+}
+
+function projectThumb(p) {
+  if (p?.thumbnail_url) return p.thumbnail_url;
+  const clips = [...(p?.clips || [])].sort((a,b)=> (b.score||0)-(a.score||0));
+  for (const c of clips) {
+    if (c.thumbnail_path) {
+      const u = publicClipUrl(c.thumbnail_path);
+      if (u) return u;
+    }
+  }
+  return '';
+}
+
 function friendlyErr(raw) {
   const s = String(raw || '').trim();
   if (!s) return 'Something went wrong. Please try again.';
@@ -344,8 +366,8 @@ function ProjectCard({ p, onDelete, onRetry }) {
     <div className='pcard' style={{ display: 'block' }}>
       <Link href={'/project/' + p.id} style={{ textDecoration: 'none', color: 'inherit', display: 'block' }}>
         <div className='thumb'>
-          {p.thumbnail_url
-            ? <img src={p.thumbnail_url} alt='' loading='lazy' />
+          {projectThumb(p)
+            ? <img src={projectThumb(p)} alt='' loading='lazy' />
             : <div className='thumb-fallback'>CF</div>}
           <span className={'badge ' + (p.status || '')}>{isFetched ? 'Ready' : (p.status || 'queued')}</span>
         </div>

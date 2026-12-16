@@ -2549,8 +2549,42 @@ def generate_main():
     # Ensure font dir exists for ASS fontsdir arg
     ensure_dir('fonts')
 
+    # Project thumbnail (generate if missing)
+    if not thumb_public_set.get('done'):
+        try:
+            pthumb_local = 'project_thumb.jpg'
+            pthumb_t = min(2.0, max(0.5, dur * 0.1)) if dur else 1.0
+            code_pt, _, _ = run_cmd([ffmpeg_bin(), '-y', '-ss', str(pthumb_t), '-i', work_source, '-frames:v', '1', '-vf', 'scale=1280:-2', '-q:v', '3', pthumb_local], capture=True)
+            if code_pt == 0 and os.path.exists(pthumb_local) and os.path.getsize(pthumb_local) > 0:
+                pthumb_path = cfg['userId'] + '/project_' + cfg['projectId'] + '.jpg'
+                with open(pthumb_local, 'rb') as tf:
+                    up_pt = requests.post(
+                        cfg['supabaseUrl'] + '/storage/v1/object/clips/' + pthumb_path,
+                        headers={'apikey': cfg['supabaseKey'], 'Authorization': 'Bearer ' + cfg['jwt'], 'Content-Type': 'image/jpeg', 'x-upsert': 'true'},
+                        data=tf, timeout=120,
+                    )
+                if up_pt.ok:
+                    pthumb_url = cfg['supabaseUrl'].rstrip('/') + '/storage/v1/object/public/clips/' + pthumb_path
+                    patch('projects', 'id=eq.' + cfg['projectId'], {'thumbnail_url': pthumb_url})
+                    thumb_public_set['done'] = True
+                    thumb_public_set['url'] = pthumb_url
+                else:
+                    log('project thumbnail upload failed: ' + safe_msg(up_pt.text[:200]))
+            try: os.remove(pthumb_local)
+            except Exception: pass
+        except Exception as pte:
+            log('project thumbnail failed: ' + safe_msg(pte))
+
     output_formats = normalize_formats(cfg.get('outputFormats') or ['9:16'])
     caption_state = {'warnings': []}
+    thumb_public_set = {'done': False}
+    # check if project already has thumbnail
+    try:
+        proj_rows = rest('projects?id=eq.' + cfg['projectId'] + '&select=thumbnail_url&limit=1', 'GET')
+        if isinstance(proj_rows, list) and proj_rows and proj_rows[0].get('thumbnail_url'):
+            thumb_public_set['done'] = True
+    except Exception:
+        pass
     for i, c in enumerate(clips):
         try:
             cs = float(c['start_seconds'])
@@ -2651,7 +2685,17 @@ def generate_main():
             patch_body = {'status': 'ready', 'output_path': primary_path, 'outputs': outputs}
             if thumb_path:
                 patch_body['thumbnail_path'] = thumb_path
+                # Public URL (works if bucket is public; UI also falls back via signed/public lookup)
+                thumb_public = cfg['supabaseUrl'].rstrip('/') + '/storage/v1/object/public/clips/' + thumb_path
+                patch_body['thumbnail_url'] = thumb_public
             patch('clips', 'id=eq.' + c['id'], patch_body)
+            # Set project thumbnail if missing
+            if thumb_path and not thumb_public_set.get('done'):
+                try:
+                    patch('projects', 'id=eq.' + cfg['projectId'], {'thumbnail_url': cfg['supabaseUrl'].rstrip('/') + '/storage/v1/object/public/clips/' + thumb_path})
+                    thumb_public_set['done'] = True
+                except Exception as te2:
+                    log('project thumbnail update failed: ' + safe_msg(te2))
         except Exception as e:
             log('render failed for clip: ' + safe_msg(e))
             try:
