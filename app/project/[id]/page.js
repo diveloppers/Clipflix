@@ -64,6 +64,9 @@ export default function ProjectPage() {
   const [genHookOverlay, setGenHookOverlay] = useState(true);
   const [genSmartReframe, setGenSmartReframe] = useState(true);
   const [genCaptionStyle, setGenCaptionStyle] = useState('bold');
+  const [genLanguage, setGenLanguage] = useState('auto');
+  const [genCaptionLang, setGenCaptionLang] = useState('original');
+  const [genCopyLang, setGenCopyLang] = useState('same');
 
   const showToast = (msg) => { setToast(msg); setTimeout(() => setToast(''), 2200); };
 
@@ -87,6 +90,9 @@ export default function ProjectPage() {
         if (typeof o.hookOverlay === 'boolean') setGenHookOverlay(o.hookOverlay);
         if (typeof o.smartReframe === 'boolean') setGenSmartReframe(o.smartReframe);
         if (o.captionStyle) setGenCaptionStyle(o.captionStyle);
+        if (o.language) setGenLanguage(o.language);
+        if (o.captionLanguage) setGenCaptionLang(o.captionLanguage);
+        if (o.copyLanguage) setGenCopyLang(o.copyLanguage);
       }
     }
     setLoading(false);
@@ -120,7 +126,7 @@ export default function ProjectPage() {
           quality: String(genQuality),
           ai_query: genQuery.trim() || null,
           output_formats: genFormats,
-          options: { jumpCuts: genJumpCuts, hookOverlay: genHookOverlay, smartReframe: genSmartReframe, captionStyle: genCaptionStyle },
+          options: { jumpCuts: genJumpCuts, hookOverlay: genHookOverlay, smartReframe: genSmartReframe, captionStyle: genCaptionStyle, language: genLanguage, captionLanguage: genCaptionLang, copyLanguage: genCopyLang },
           error: null,
         }).eq('id', project.id);
       } else {
@@ -320,6 +326,42 @@ export default function ProjectPage() {
                     ))}
                   </div>
                   <p className='tiny' style={{ marginTop: 6 }}>More formats take longer to render.</p>
+                </div>
+                <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 10, marginTop: 12 }}>
+                  <div>
+                    <label>Language</label>
+                    <select value={genLanguage} onChange={(e) => setGenLanguage(e.target.value)}>
+                      <option value='auto'>Auto (detect)</option>
+                      <option value='en'>English</option>
+                      <option value='ar'>Arabic</option>
+                      <option value='sw'>Swahili</option>
+                      <option value='fr'>French</option>
+                      <option value='es'>Spanish</option>
+                      <option value='pt'>Portuguese</option>
+                      <option value='hi'>Hindi</option>
+                      <option value='tr'>Turkish</option>
+                      <option value='ru'>Russian</option>
+                      <option value='de'>German</option>
+                      <option value='id'>Indonesian</option>
+                      <option value='ja'>Japanese</option>
+                      <option value='ko'>Korean</option>
+                      <option value='zh'>Chinese</option>
+                    </select>
+                  </div>
+                  <div>
+                    <label>Captions language</label>
+                    <select value={genCaptionLang} onChange={(e) => setGenCaptionLang(e.target.value)}>
+                      <option value='original'>Original</option>
+                      <option value='en'>English translation</option>
+                    </select>
+                  </div>
+                </div>
+                <div style={{ marginTop: 10 }}>
+                  <label>Write titles, hooks, summary & post copy in</label>
+                  <select value={genCopyLang} onChange={(e) => setGenCopyLang(e.target.value)}>
+                    <option value='same'>Same as the video</option>
+                    <option value='en'>English</option>
+                  </select>
                 </div>
                 <details className='advanced' style={{ marginTop: 10 }}>
                   <summary>Advanced options</summary>

@@ -518,19 +518,22 @@ def download_youtube():
     err.detail = short
     err.full_detail = detail
     raise err
-def groq_transcribe(file, offset):
+def groq_transcribe(file, offset, language=None):
     for attempt in range(5):
         try:
+            data = {
+                'model': 'whisper-large-v3-turbo',
+                'response_format': 'verbose_json',
+                'timestamp_granularities[]': ['word', 'segment'],
+            }
+            if language:
+                data['language'] = language
             with open(file, 'rb') as f:
                 r = requests.post(
                     'https://api.groq.com/openai/v1/audio/transcriptions',
                     headers={'Authorization': 'Bearer ' + cfg['groqKey']},
                     files={'file': (os.path.basename(file), f, 'audio/mpeg')},
-                    data={
-                        'model': 'whisper-large-v3-turbo',
-                        'response_format': 'verbose_json',
-                        'timestamp_granularities[]': ['word', 'segment'],
-                    },
+                    data=data,
                     timeout=300,
                 )
             if r.status_code == 429:
@@ -549,6 +552,154 @@ def groq_transcribe(file, offset):
             log('groq attempt failed: ' + safe_msg(e))
             sleep(3)
     raise RuntimeError('Groq rate limit reached, try again in a few minutes')
+def groq_translate(file, offset):
+    # Groq Whisper translation endpoint (audio -> English). Best-effort.
+    for attempt in range(3):
+        try:
+            with open(file, 'rb') as f:
+                r = requests.post(
+                    'https://api.groq.com/openai/v1/audio/translations',
+                    headers={'Authorization': 'Bearer ' + cfg['groqKey']},
+                    files={'file': (os.path.basename(file), f, 'audio/mpeg')},
+                    data={
+                        'model': 'whisper-large-v3',
+                        'response_format': 'verbose_json',
+                        'temperature': '0',
+                    },
+                    timeout=300,
+                )
+            if r.status_code == 429:
+                log('Groq translation rate limited, waiting 20s...')
+                sleep(20)
+                continue
+            if not r.ok:
+                raise RuntimeError('Groq translate ' + str(r.status_code) + ': ' + r.text[:300])
+            j = r.json()
+            segs = []
+            for sg in (j.get('segments') or []):
+                segs.append({'s': float(sg.get('start', 0)) + offset, 'e': float(sg.get('end', 0)) + offset, 't': str(sg.get('text') or '').strip()})
+            text = str(j.get('text') or '').strip()
+            return {'segs': segs, 'text': text}
+        except Exception as e:
+            if attempt >= 2:
+                raise
+            log('groq translate attempt failed: ' + safe_msg(e))
+            sleep(2)
+    raise RuntimeError('Groq translation failed')
+
+def translate_segments_to_english(segs):
+    # Fallback: translate segment texts via LLM, preserve timings.
+    out = []
+    batch = []
+    def flush_batch():
+        if not batch:
+            return
+        src = NL.join([f"[{i}] {t}" for i, t in batch])
+        try:
+            res = llm(
+                'Translate each numbered line to natural English. Return JSON {"lines":[{"i":<number>,"t":"<english translation>"}]}. Keep meaning and tone.' + NL + src,
+                system='You translate subtitles. Reply with ONLY valid JSON.',
+                tag='translate-segments',
+                temperature=0.1,
+                json_mode=True,
+            )
+            items = res.get('lines') if isinstance(res, dict) else None
+            mp = {}
+            if isinstance(items, list):
+                for it in items:
+                    if isinstance(it, dict):
+                        try: mp[int(it.get('i'))] = str(it.get('t') or '').strip()
+                        except Exception: pass
+            for i, t in batch:
+                out.append(mp.get(i, t))
+        except Exception as e:
+            log('segment translation failed: ' + safe_msg(e))
+            for _, t in batch:
+                out.append(t)
+        batch.clear()
+
+    for i, sg in enumerate(segs):
+        batch.append((i, str(sg.get('t') or '')))
+        if len(batch) >= 20:
+            flush_batch()
+    flush_batch()
+    return out
+
+def build_words_from_segments(segs):
+    words = []
+    for sg in segs:
+        txt = str(sg.get('t') or '').strip()
+        if not txt:
+            continue
+        parts = [p for p in re.split(r'\s+', txt) if p]
+        if not parts:
+            continue
+        st = float(sg.get('s') or 0)
+        en = float(sg.get('e') or 0)
+        if en <= st:
+            en = st + max(0.4, 0.25 * len(parts))
+        dur = max(0.2, en - st)
+        stepw = dur / len(parts)
+        for i, w in enumerate(parts):
+            ws = st + i * stepw
+            we = st + (i + 1) * stepw if i < len(parts) - 1 else en
+            words.append({'w': w, 's': ws, 'e': we})
+    return words
+
+def maybe_translate_for_captions(source_parts, segs, words, language, caption_lang):
+    # Return (caption_words, caption_segs, caption_language) for on-video captions.
+    if caption_lang != 'en':
+        return words, segs, (language or '')
+    lang = (language or '').lower()
+    if lang in ('en', 'english'):
+        return words, segs, language
+    log('translating captions to English')
+    # Try Groq audio translation endpoint on audio chunks
+    try:
+        translated_segs = []
+        for i, part in enumerate(source_parts):
+            tr = groq_translate(part, i * 1200)
+            for sg in (tr.get('segs') or []):
+                if str(sg.get('t') or '').strip():
+                    translated_segs.append(sg)
+        if translated_segs:
+            tw = build_words_from_segments(translated_segs)
+            if tw:
+                log('caption translation via Groq translation endpoint')
+                return tw, translated_segs, 'en'
+    except Exception as e:
+        log('Groq translation endpoint unavailable: ' + safe_msg(e))
+    # Fallback: LLM translation of existing segments
+    try:
+        translated_texts = translate_segments_to_english(segs)
+        translated_segs = []
+        for sg, t in zip(segs, translated_texts):
+            translated_segs.append({'s': float(sg.get('s') or 0), 'e': float(sg.get('e') or 0), 't': str(t or '').strip()})
+        tw = build_words_from_segments(translated_segs)
+        if tw:
+            log('caption translation via LLM fallback')
+            return tw, translated_segs, 'en'
+    except Exception as e:
+        log('caption translation fallback failed: ' + safe_msg(e))
+    return words, segs, language
+
+def content_language_instruction(copy_lang, language, for_hook=False, caption_lang='original'):
+    # copy_lang: 'same' or 'en'
+    if for_hook:
+        # Hook overlay must use same language as captions
+        if caption_lang == 'en':
+            return '\nWrite the hook in English.'
+        if copy_lang == 'en':
+            return '\nWrite the hook in English.'
+        if language:
+            return f'\nWrite the hook in the same language as the video (language code: {language}).'
+        return '\nWrite the hook in the same language as the video.'
+    if copy_lang == 'en':
+        return '\nWrite all titles, hooks, summary, chapter titles, topics, reasons, and post copy in English.'
+    if language:
+        return f'\nWrite all titles, hooks, summary, chapter titles, topics, reasons, and post copy in the same language as the video (language code: {language}). Do not translate to English unless the video is in English.'
+    return '\nWrite all titles, hooks, summary, chapter titles, topics, reasons, and post copy in the same language as the video.'
+
 def ai_guidance():
     q = str(cfg.get('aiQuery') or '').strip()
     if not q:
@@ -1312,7 +1463,7 @@ def escape_filter_path(p):
     # escape for ffmpeg filter argument
     return p.replace('\\', '\\\\').replace(':', '\\:').replace("'", "\\'")
 
-def render_clip(source, cs, ce, words, hook_text, options, out_name, idx, subs_ok, fmt='9:16', caption_state=None):
+def render_clip(source, cs, ce, words, hook_text, options, out_name, idx, subs_ok, fmt='9:16', caption_state=None, caption_words=None):
     spec = FORMAT_SPECS.get(fmt, FORMAT_SPECS['9:16'])
     out_w, out_h = spec['w'], spec['h']
     hook_on = not ((options or {}).get('hookOverlay') is False)
@@ -1322,10 +1473,11 @@ def render_clip(source, cs, ce, words, hook_text, options, out_name, idx, subs_o
         smart_reframe = False
 
     caption_state = caption_state or {}
-    use_subs = bool(subs_ok) and len(words) > 0
+    caption_words = caption_words if caption_words is not None else words
+    use_subs = bool(subs_ok) and len(caption_words) > 0
     caption_font_info = None
     if use_subs:
-        sample_text = ' '.join(str(w.get('w', '')) for w in words[:80])
+        sample_text = ' '.join(str(w.get('w', '')) for w in caption_words[:80])
         if hook_text:
             sample_text = sample_text + ' ' + str(hook_text)
         caption_font_info = caption_font_for_text(sample_text, options)
@@ -1438,7 +1590,7 @@ def render_clip(source, cs, ce, words, hook_text, options, out_name, idx, subs_o
     if do_jump_cuts:
         jc_segs = detect_jump_cuts(words, cs, ce)
         if jc_segs and len(jc_segs) > 1:
-            remapped = remap_words_for_segments(words, jc_segs)
+            remapped = remap_words_for_segments(caption_words, jc_segs)
             try:
                 run_render(jc_segs, remapped, '_jc')
                 return
@@ -1447,7 +1599,7 @@ def render_clip(source, cs, ce, words, hook_text, options, out_name, idx, subs_o
                 try: os.remove(out_name)
                 except Exception: pass
 
-    ass_words = [{'w': w['w'], 's': float(w['s']) - cs, 'e': float(w['e']) - cs} for w in words]
+    ass_words = [{'w': w['w'], 's': float(w['s']) - cs, 'e': float(w['e']) - cs} for w in caption_words]
     run_render(None, ass_words, '')
 
 def fetch_main():
@@ -1655,6 +1807,11 @@ def generate_main():
     segs = []
     language = None
     full_text = ''
+    parts = []
+    options = cfg.get('options') if isinstance(cfg.get('options'), dict) else {}
+    requested_lang = str(options.get('language') or 'auto').strip().lower() or 'auto'
+    caption_lang = str(options.get('captionLanguage') or 'original').strip().lower() or 'original'
+    copy_lang = str(options.get('copyLanguage') or 'same').strip().lower() or 'same'
     if existing_transcript:
         step(12, 'Reusing saved transcript', 'transcribing')
         language = existing_transcript.get('language')
@@ -1678,12 +1835,53 @@ def generate_main():
         if not parts:
             raise RuntimeError('This video has no audio track')
 
+        # Decide language for transcription
+        transcribe_lang = None
+        if requested_lang and requested_lang != 'auto':
+            transcribe_lang = requested_lang
+            language = requested_lang
+            log('using requested transcription language: ' + transcribe_lang)
+        else:
+            # Detect majority language across audio chunks, then pass explicitly to every call
+            detect_samples = []
+            if len(parts) <= 3:
+                sample_indexes = list(range(len(parts)))
+            else:
+                sample_indexes = sorted(set([0, len(parts)//2, len(parts)-1]))
+            for si in sample_indexes:
+                part = parts[si]
+                sample = f'detect_{si}.mp3'
+                code_d, _, err_d = run_cmd([ffmpeg_bin(), '-y', '-i', part, '-t', '45', '-ac', '1', '-ar', '16000', '-b:a', '32k', sample], capture=True)
+                probe_file = sample if (code_d == 0 and os.path.exists(sample) and os.path.getsize(sample) > 1000) else part
+                try:
+                    dres = groq_transcribe(probe_file, 0, language=None)
+                    dlang = (dres.get('language') or '').strip().lower()
+                    if dlang:
+                        detect_samples.append(dlang)
+                        log(f'detected language sample from chunk {si+1}: {dlang}')
+                except Exception as de:
+                    log('language detect probe failed: ' + safe_msg(de))
+                finally:
+                    try: os.remove(sample)
+                    except Exception: pass
+            if detect_samples:
+                # majority
+                counts = {}
+                for dl in detect_samples:
+                    counts[dl] = counts.get(dl, 0) + 1
+                transcribe_lang = max(counts.items(), key=lambda kv: (kv[1], -list(counts.keys()).index(kv[0])))[0]
+                language = transcribe_lang
+                log('selected transcription language (majority): ' + transcribe_lang)
+            else:
+                log('language detection unavailable; transcribing with auto-detect')
+
         for i, part in enumerate(parts):
             step(12 + int(23 * i / len(parts)), f'Transcribing ({i+1}/{len(parts)})', 'transcribing')
-            t_res = groq_transcribe(part, i * 1200)
+            t_res = groq_transcribe(part, i * 1200, language=transcribe_lang)
             words.extend(t_res['words'])
             segs.extend(t_res['segs'])
-            language = language or t_res.get('language')
+            if not language:
+                language = t_res.get('language')
         if not segs:
             raise RuntimeError('No speech found in this video')
 
@@ -1691,6 +1889,16 @@ def generate_main():
         seg_rows = [{'start': s['s'], 'end': s['e'], 'text': s['t'], 's': s['s'], 'e': s['e'], 't': s['t']} for s in segs]
         delete_rows('transcripts', 'project_id=eq.' + cfg['projectId'])
         insert('transcripts', {'project_id': cfg['projectId'], 'language': language, 'words': words, 'segments': seg_rows, 'full_text': full_text})
+
+    # Caption language (for on-video captions/hook). Original by default.
+    caption_words, caption_segs, caption_language = maybe_translate_for_captions(parts, segs, words, language, caption_lang)
+    if caption_lang == 'en' and (language or '').lower() not in ('en', 'english') and caption_language == 'en':
+        log('using English translated captions')
+    # If we reused transcript there are no local audio parts; Groq audio-translation may be unavailable.
+    # maybe_translate_for_captions already falls back to LLM translation.
+
+    lang_instr = content_language_instruction(copy_lang, language, caption_lang=caption_lang)
+    hook_lang_instr = content_language_instruction(copy_lang, language, for_hook=True, caption_lang=caption_lang)
 
     # Insights
     step(37, 'Building insights', 'analyzing')
@@ -1708,8 +1916,8 @@ def generate_main():
         for i, w in enumerate(windows):
             step(37 + int(6 * i / max(1, len(windows))), f'Summarizing section {i+1}/{len(windows)}', 'analyzing')
             p = llm(
-                'Summarize this video section. Return JSON: {"summary":"1-2 sentences","chapters":[{"start":<seconds number>,"title":"short title"}],"topics":["topic1","topic2"]}. Keep chapters within this section. Section starts at ' + str(int(w['start'])) + ' seconds.' + ai_guidance() + NL + w['text'],
-                system='You summarize videos. Reply with ONLY valid JSON.' + ai_guidance(),
+                'Summarize this video section. Return JSON: {"summary":"1-2 sentences","chapters":[{"start":<seconds number>,"title":"short title"}],"topics":["topic1","topic2"]}. Keep chapters within this section. Section starts at ' + str(int(w['start'])) + ' seconds.' + ai_guidance() + lang_instr + NL + w['text'],
+                system='You summarize videos. Reply with ONLY valid JSON.' + ai_guidance() + lang_instr,
                 tag='insights-window',
                 json_mode=True,
                 temperature=0.2,
@@ -1720,8 +1928,8 @@ def generate_main():
             combined = None
             try:
                 combined = llm(
-                    'Combine these section summaries into one result. Return JSON: {"summary":"short paragraph (2-4 sentences)","chapters":[{"start":<seconds number>,"title":"short chapter title"}],"topics":["3-8 short topics"]}. Chapters must be chronological and cover the whole video. Use seconds for start.' + ai_guidance() + NL + json.dumps(partials)[:12000],
-                    system='You summarize videos. Reply with ONLY valid JSON.' + ai_guidance(),
+                    'Combine these section summaries into one result. Return JSON: {"summary":"short paragraph (2-4 sentences)","chapters":[{"start":<seconds number>,"title":"short chapter title"}],"topics":["3-8 short topics"]}. Chapters must be chronological and cover the whole video. Use seconds for start.' + ai_guidance() + lang_instr + NL + json.dumps(partials)[:12000],
+                    system='You summarize videos. Reply with ONLY valid JSON.' + ai_guidance() + lang_instr,
                     tag='insights-combine',
                     json_mode=True,
                     temperature=0.2,
@@ -1785,7 +1993,7 @@ def generate_main():
     while t0 < dur:
         lines = NL.join(f"[{int(s['s'])}] {s['t']}" for s in segs if s['e'] > t0 and s['s'] < t0 + win)
         if len(lines) >= 200:
-            out = llm('Find up to 4 clips, each between ' + str(int(min_l)) + ' and ' + str(int(max_l)) + ' seconds long. Times are in seconds from the start of the video.' + ai_guidance() + ' Transcript (each line starts with its start time in seconds):' + NL + lines, tag='candidates', temperature=0.4)
+            out = llm('Find up to 4 clips, each between ' + str(int(min_l)) + ' and ' + str(int(max_l)) + ' seconds long. Times are in seconds from the start of the video.' + ai_guidance() + lang_instr + hook_lang_instr + ' Transcript (each line starts with its start time in seconds):' + NL + lines, tag='candidates', temperature=0.4)
             for c in ((out or {}).get('clips') or []):
                 cands.append(c)
         step(45 + min(10, int(10 * t0 / max(1, dur))), 'Finding viral moments', 'analyzing')
@@ -1837,8 +2045,8 @@ def generate_main():
                     'transcript': transcript_snip,
                 })
             scored = llm(
-                'Score these candidate short-video clips. Return JSON {"clips":[{"i":<index>,"hook":0-100,"emotion":0-100,"completeness":0-100,"shareability":0-100,"title":"short catchy title","hookText":"opening line","reason":"why it works"}]}. Be strict and spread scores.' + ai_guidance() + NL + json.dumps(pack),
-                system='You are an expert short-form video editor judging viral potential. Reply with ONLY valid JSON.' + ai_guidance(),
+                'Score these candidate short-video clips. Return JSON {"clips":[{"i":<index>,"hook":0-100,"emotion":0-100,"completeness":0-100,"shareability":0-100,"title":"short catchy title","hookText":"opening line","reason":"why it works"}]}. Be strict and spread scores.' + ai_guidance() + lang_instr + hook_lang_instr + NL + json.dumps(pack),
+                system='You are an expert short-form video editor judging viral potential. Reply with ONLY valid JSON.' + ai_guidance() + lang_instr,
                 tag='judge',
                 temperature=0.2,
             )
@@ -1936,8 +2144,8 @@ def generate_main():
         try:
             transcript_snip = ' '.join(s['t'] for s in segs if s['e'] > float(c['start_seconds']) and s['s'] < float(c['end_seconds']))[:700]
             copy = llm(
-                f"Create post copy for this short clip. Return JSON {{\"tiktok\":{{\"title\":\"\",\"description\":\"\",\"hashtags\":[\"#...\"]}},\"youtube\":{{\"title\":\"\",\"description\":\"\",\"hashtags\":[\"#...\"]}},\"instagram\":{{\"title\":\"\",\"description\":\"\",\"hashtags\":[\"#...\"]}}}}. Keep titles punchy, descriptions 1-2 sentences, 5-10 relevant hashtags each.\nClip title: {c.get('title')}\nHook: {c.get('hook')}\nTranscript: {transcript_snip}",
-                system='You write viral social media post copy. Reply with ONLY valid JSON.',
+                f"Create post copy for this short clip. Return JSON {{\"tiktok\":{{\"title\":\"\",\"description\":\"\",\"hashtags\":[\"#...\"]}},\"youtube\":{{\"title\":\"\",\"description\":\"\",\"hashtags\":[\"#...\"]}},\"instagram\":{{\"title\":\"\",\"description\":\"\",\"hashtags\":[\"#...\"]}}}}. Keep titles punchy, descriptions 1-2 sentences, 5-10 relevant hashtags each.{lang_instr}\nClip title: {c.get('title')}\nHook: {c.get('hook')}\nTranscript: {transcript_snip}",
+                system='You write viral social media post copy. Reply with ONLY valid JSON.' + lang_instr,
                 tag='post-copy',
                 temperature=0.5,
             )
@@ -1968,6 +2176,7 @@ def generate_main():
             cs = float(c['start_seconds'])
             ce = float(c['end_seconds'])
             cw = [w for w in words if float(w['s']) >= cs - 0.05 and float(w['e']) <= ce + 0.05]
+            cw_caps = [w for w in caption_words if float(w['s']) >= cs - 0.05 and float(w['e']) <= ce + 0.05]
             outputs = {}
             primary_path = None
             for fi, fmt in enumerate(output_formats):
@@ -1975,7 +2184,7 @@ def generate_main():
                 step(pct, f"Rendering clip {i+1} of {len(clips)}, {fmt}", 'rendering')
                 safe_fmt = fmt.replace(':', 'x')
                 out = f'clip_{i}_{safe_fmt}.mp4'
-                render_clip(work_source, cs, ce, cw, c.get('hook') or '', options, out, i, subs_ok, fmt=fmt, caption_state=caption_state)
+                render_clip(work_source, cs, ce, cw, c.get('hook') or '', options, out, i, subs_ok, fmt=fmt, caption_state=caption_state, caption_words=(cw_caps if cw_caps else cw))
                 pth = cfg['userId'] + '/' + c['id'] + '_' + safe_fmt + '.mp4'
                 with open(out, 'rb') as f:
                     up = requests.post(
