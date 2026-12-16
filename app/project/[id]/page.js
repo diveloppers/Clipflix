@@ -436,9 +436,21 @@ function ClipItem({ c, onToast }) {
   const preferred = outputs['9:16'] ? '9:16' : (formats[0] || '9:16');
   const [fmt, setFmt] = useState(preferred);
   const [urls, setUrls] = useState({}); // fmt -> {view, dl}
+  const [poster, setPoster] = useState('');
+  const [sharing, setSharing] = useState(false);
   const activePath = outputs[fmt] || c.output_path || null;
 
   useEffect(() => { setFmt((prev) => (outputs[prev] ? prev : preferred)); }, [c.id, c.outputs, c.output_path]);
+
+  useEffect(() => {
+    if (!c.thumbnail_path) return undefined;
+    let off = false;
+    (async () => {
+      const a = await supabase.storage.from('clips').createSignedUrl(c.thumbnail_path, 3600);
+      if (!off) setPoster(a.data?.signedUrl || '');
+    })();
+    return () => { off = true; };
+  }, [c.thumbnail_path]);
 
   useEffect(() => {
     if (c.status !== 'ready' || !activePath) return undefined;
@@ -451,6 +463,51 @@ function ClipItem({ c, onToast }) {
     })();
     return () => { off = true; };
   }, [c.status, activePath, c.title, fmt]);
+
+  async function shareClip() {
+    const viewUrl = urls[fmt]?.view;
+    if (!viewUrl) { onToast('Clip link not ready yet'); return; }
+    const title = c.title || 'ClipFlix clip';
+    const shareText = c.hook ? `${title} - ${c.hook}` : title;
+    const fileName = (c.title || 'clip').replace(/[^a-z0-9._-]+/gi, '_').slice(0, 60) + '_' + fmt.replace(':', 'x') + '.mp4';
+    setSharing(true);
+    try {
+      if (navigator.share) {
+        // Try sharing the video file when supported
+        try {
+          const resp = await fetch(viewUrl);
+          if (resp.ok) {
+            const blob = await resp.blob();
+            const file = new File([blob], fileName, { type: blob.type || 'video/mp4' });
+            if (navigator.canShare && navigator.canShare({ files: [file] })) {
+              await navigator.share({ title, text: shareText, files: [file] });
+              setSharing(false);
+              return;
+            }
+          }
+        } catch {
+          // fall back to link sharing
+        }
+        await navigator.share({ title, text: shareText, url: viewUrl });
+      } else if (navigator.clipboard?.writeText) {
+        await navigator.clipboard.writeText(viewUrl);
+        onToast('Clip link copied');
+      } else {
+        window.prompt('Copy this clip link:', viewUrl);
+      }
+    } catch (e) {
+      // Ignore user-cancelled share; surface only real errors
+      if (!(e && e.name === 'AbortError')) {
+        try {
+          await navigator.clipboard.writeText(viewUrl);
+          onToast('Clip link copied');
+        } catch {
+          onToast('Could not share this clip');
+        }
+      }
+    }
+    setSharing(false);
+  }
 
   const dur = Math.max(0, Math.round((Number(c.end_seconds) || 0) - (Number(c.start_seconds) || 0)));
   const view = urls[fmt]?.view;
@@ -480,13 +537,14 @@ function ClipItem({ c, onToast }) {
         </div>
       )}
 
-      {view && <video className='clip-video' src={view} controls playsInline preload='metadata' />}
+      {view && <video className='clip-video' src={view} controls playsInline preload='metadata' poster={poster || undefined} />}
 
       <div className='clip-actions'>
         {dl && <a className='btn small' href={dl} style={{ textDecoration: 'none' }}>Download {fmt}</a>}
         {formats.filter((f) => f !== fmt).map((f) => (
           <DownloadFormatLink key={f} clip={c} fmt={f} />
         ))}
+        <button className='btn ghost small' onClick={shareClip} disabled={sharing || !view}>{sharing ? 'Sharing...' : 'Share'}</button>
         <CopyPost clip={c} onToast={onToast} />
       </div>
     </div>

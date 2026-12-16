@@ -1643,7 +1643,40 @@ def generate_main():
                     pass
             if not primary_path and outputs:
                 primary_path = list(outputs.values())[0]
-            patch('clips', 'id=eq.' + c['id'], {'status': 'ready', 'output_path': primary_path, 'outputs': outputs})
+
+            # Thumbnail (frame ~1s in)
+            thumb_path = None
+            try:
+                thumb_local = f'clip_{i}_thumb.jpg'
+                thumb_t = min(cs + 1.0, max(cs, ce - 0.5))
+                code_t, _, err_t = run_cmd([ffmpeg_bin(), '-y', '-ss', str(thumb_t), '-i', work_source, '-frames:v', '1', '-q:v', '3', thumb_local], capture=True)
+                if code_t == 0 and os.path.exists(thumb_local) and os.path.getsize(thumb_local) > 0:
+                    thumb_path = cfg['userId'] + '/' + c['id'] + '.jpg'
+                    with open(thumb_local, 'rb') as tf:
+                        up_t = requests.post(
+                            cfg['supabaseUrl'] + '/storage/v1/object/clips/' + thumb_path,
+                            headers={
+                                'apikey': cfg['supabaseKey'],
+                                'Authorization': 'Bearer ' + cfg['jwt'],
+                                'Content-Type': 'image/jpeg',
+                                'x-upsert': 'true',
+                            },
+                            data=tf,
+                            timeout=120,
+                        )
+                    if not up_t.ok:
+                        log('thumbnail upload failed: ' + safe_msg(up_t.text[:200]))
+                        thumb_path = None
+                try: os.remove(thumb_local)
+                except Exception: pass
+            except Exception as te:
+                log('thumbnail failed: ' + safe_msg(te))
+                thumb_path = None
+
+            patch_body = {'status': 'ready', 'output_path': primary_path, 'outputs': outputs}
+            if thumb_path:
+                patch_body['thumbnail_path'] = thumb_path
+            patch('clips', 'id=eq.' + c['id'], patch_body)
         except Exception as e:
             log('render failed for clip: ' + safe_msg(e))
             try:
