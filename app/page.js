@@ -9,12 +9,36 @@ export default function Home() {
   const [ready, setReady] = useState(false);
 
   useEffect(() => {
+    let done = false;
+    const timer = setTimeout(() => {
+      if (!done) {
+        done = true;
+        setReady(true);
+      }
+    }, 3000);
+
     supabase.auth.getSession().then(({ data }) => {
+      if (done) {
+        setSession(data.session);
+        return;
+      }
+      done = true;
+      clearTimeout(timer);
       setSession(data.session);
       setReady(true);
+    }).catch(() => {
+      if (!done) {
+        done = true;
+        clearTimeout(timer);
+        setReady(true);
+      }
     });
+
     const { data: sub } = supabase.auth.onAuthStateChange((_e, s) => setSession(s));
-    return () => sub.subscription.unsubscribe();
+    return () => {
+      clearTimeout(timer);
+      sub.subscription.unsubscribe();
+    };
   }, []);
 
   if (!ready) return <main className='wrap'><p className='muted'>Loading...</p></main>;
@@ -31,10 +55,19 @@ function Auth() {
   async function submit() {
     setBusy(true);
     setMsg('');
-    const fn = mode === 'signin' ? supabase.auth.signInWithPassword : supabase.auth.signUp;
-    const { error } = await fn.call(supabase.auth, { email, password });
-    if (error) setMsg(error.message);
-    else if (mode === 'signup') setMsg('Account created. If email confirmation is on, check your inbox, then sign in.');
+    try {
+      const fn = mode === 'signin' ? supabase.auth.signInWithPassword : supabase.auth.signUp;
+      const { error } = await fn.call(supabase.auth, { email, password });
+      if (error) {
+        const m = error.message || String(error);
+        setMsg(/failed to fetch/i.test(m) ? 'Cannot reach the server. Wait a minute and try again.' : m);
+      } else if (mode === 'signup') {
+        setMsg('Account created. If email confirmation is on, check your inbox, then sign in.');
+      }
+    } catch (e) {
+      const m = (e && e.message) || String(e);
+      setMsg(/failed to fetch/i.test(m) ? 'Cannot reach the server. Wait a minute and try again.' : m);
+    }
     setBusy(false);
   }
 
@@ -148,6 +181,7 @@ function ClipCard({ c }) {
 function Dashboard() {
   const [projects, setProjects] = useState([]);
   const [file, setFile] = useState(null);
+  const [yt, setYt] = useState('');
   const [link, setLink] = useState('');
   const [len, setLen] = useState('30-60');
   const [busy, setBusy] = useState(false);
@@ -185,9 +219,13 @@ function Dashboard() {
     setErr('');
     try {
       const { data: { session } } = await supabase.auth.getSession();
-      let src = link.trim();
-      let title = src;
+      const ytTrim = yt.trim();
+      const linkTrim = link.trim();
+      const isYt = /^https?:\/\/(www\.)?(youtube\.com\/(watch\?v=|shorts\/|embed\/)|youtu\.be\/)/i.test(ytTrim);
+      let src = '';
+      let title = '';
       let type = 'url';
+
       if (file) {
         const safe = file.name.replace(/[^a-zA-Z0-9._-]/g, '_');
         const blob = await upload('videos/' + safe, file, {
@@ -200,12 +238,23 @@ function Dashboard() {
         src = blob.url;
         title = file.name;
         type = 'upload';
+      } else if (ytTrim) {
+        if (!isYt) throw new Error('Paste a valid YouTube link (youtube.com or youtu.be).');
+        src = ytTrim;
+        title = ytTrim;
+        type = 'youtube';
+      } else {
+        src = linkTrim;
+        title = linkTrim;
+        type = 'url';
       }
+
       const { data: p, error } = await supabase.from('projects').insert({ source_type: type, source_url: src, title, clip_length: len }).select().single();
       if (error) throw error;
       const { data: j, error: e2 } = await supabase.from('jobs').insert({ project_id: p.id }).select().single();
       if (e2) throw e2;
       setFile(null);
+      setYt('');
       setLink('');
       setPct(0);
       await load();
@@ -235,7 +284,10 @@ function Dashboard() {
     load();
   }
 
-  const canGo = !busy && (file || /^https?:[/][/]/.test(link.trim()));
+  const ytTrim = yt.trim();
+  const linkTrim = link.trim();
+  const isYt = /^https?:\/\/(www\.)?(youtube\.com\/(watch\?v=|shorts\/|embed\/)|youtu\.be\/)/i.test(ytTrim);
+  const canGo = !busy && (Boolean(file) || isYt || /^https?:[/][/]/.test(linkTrim));
 
   return (
     <main className='wrap'>
@@ -261,8 +313,10 @@ function Dashboard() {
         <h2>New project</h2>
         <label>Pick a video from your phone</label>
         <input type='file' accept='video/*,audio/*' onChange={(e) => setFile(e.target.files && e.target.files[0] ? e.target.files[0] : null)} />
+        <label>Or paste a YouTube link</label>
+        <input placeholder='https://www.youtube.com/watch?v=...' value={yt} onChange={(e) => setYt(e.target.value)} disabled={!!file || !!linkTrim} />
         <label>Or paste a direct video file link (.mp4)</label>
-        <input placeholder='https://...' value={link} onChange={(e) => setLink(e.target.value)} disabled={!!file} />
+        <input placeholder='https://...' value={link} onChange={(e) => setLink(e.target.value)} disabled={!!file || !!ytTrim} />
         <select value={len} onChange={(e) => setLen(e.target.value)}>
           <option value='15-30'>Clips 15-30 sec</option>
           <option value='30-60'>Clips 30-60 sec</option>
@@ -294,7 +348,7 @@ function Dashboard() {
                 <div className='muted'>{job.stage || job.status} - {job.progress || 0}%</div>
               </>
             )}
-            {p.error && <p className='err'>{p.error}</p>}
+            {p.error && <p className={p.status === 'failed' ? 'err' : 'warn'}>{p.error}</p>}
             <div style={{ marginTop: 8, display: 'flex', gap: 8 }}>
               {job && (p.status === 'failed' || stuck) && <button onClick={() => retry(p, job)}>Retry</button>}
               <button className='ghost' onClick={() => remove(p.id)}>Delete</button>

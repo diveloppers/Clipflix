@@ -44,6 +44,53 @@ async function duration(file) {
   return m ? Number(m[1]) * 3600 + Number(m[2]) * 60 + Number(m[3]) : 0;
 }
 
+function safeMsg(s) {
+  let out = String(s || '');
+  if (cfg.ytdlpProxy) out = out.split(cfg.ytdlpProxy).join('[proxy]');
+  if (cfg.ytCookies) out = out.split(cfg.ytCookies).join('[cookies]');
+  return out;
+}
+
+async function downloadYoutube() {
+  const ytdlpPath = './yt-dlp';
+  const dl = await fetch('https://github.com/yt-dlp/yt-dlp/releases/latest/download/yt-dlp_linux', { redirect: 'follow' });
+  if (!dl.ok) throw new Error('Could not download YouTube downloader (HTTP ' + dl.status + ')');
+  await pipeline(Readable.fromWeb(dl.body), fs.createWriteStream(ytdlpPath));
+  fs.chmodSync(ytdlpPath, 0o755);
+
+  const args = [
+    '--no-playlist',
+    '-f', 'bv*[height<=1080][ext=mp4]+ba[ext=m4a]/b[height<=1080][ext=mp4]/bv*[height<=1080]+ba/b[height<=1080]/best',
+    '--merge-output-format', 'mp4',
+    '--ffmpeg-location', ffmpegPath,
+    '-o', 'source.mp4',
+  ];
+
+  if (cfg.ytdlpProxy) args.push('--proxy', cfg.ytdlpProxy);
+  if (cfg.ytCookies) {
+    fs.writeFileSync('cookies.txt', cfg.ytCookies);
+    args.push('--cookies', 'cookies.txt');
+  }
+  args.push(cfg.sourceUrl);
+
+  await new Promise((res, rej) => {
+    const p = spawn(ytdlpPath, args, { stdio: ['ignore', 'pipe', 'pipe'] });
+    let err = '';
+    const cap = (d) => { err = (err + d.toString()).slice(-8000); };
+    p.stdout.on('data', cap);
+    p.stderr.on('data', cap);
+    p.on('close', (c) => {
+      if (c === 0) return res();
+      const msg = safeMsg(err);
+      if (/sign in to confirm|confirm you.?re not a bot|use --cookies|login required|sign in to continue|bot/i.test(msg)) {
+        rej(new Error('YouTube blocked the download from the cloud. Download the video on your phone and upload the file instead.'));
+      } else {
+        rej(new Error('YouTube download failed: ' + msg.slice(-500)));
+      }
+    });
+  });
+}
+
 async function groq(file, offset) {
   for (let a = 0; a < 5; a++) {
     const fd = new FormData();
@@ -131,16 +178,30 @@ function ass(ws, off) {
 }
 
 async function main() {
+  let trimmedNote = null;
   await del('clips', 'project_id=eq.' + cfg.projectId);
   await del('transcripts', 'project_id=eq.' + cfg.projectId);
 
-  await step(3, 'Downloading video', 'downloading');
-  const r = await fetch(cfg.sourceUrl, { redirect: 'follow' });
-  if (!r.ok) throw new Error('Could not download video: HTTP ' + r.status);
-  await pipeline(Readable.fromWeb(r.body), fs.createWriteStream('source.mp4'));
-  const dur = await duration('source.mp4');
+  await step(3, cfg.sourceType === 'youtube' ? 'Downloading YouTube video' : 'Downloading video', 'downloading');
+  if (cfg.sourceType === 'youtube') {
+    await downloadYoutube();
+  } else {
+    const r = await fetch(cfg.sourceUrl, { redirect: 'follow' });
+    if (!r.ok) throw new Error('Could not download video: HTTP ' + r.status);
+    await pipeline(Readable.fromWeb(r.body), fs.createWriteStream('source.mp4'));
+  }
+
+  let dur = await duration('source.mp4');
   if (!dur) throw new Error('Could not read this video file');
-  await patch('projects', 'id=eq.' + cfg.projectId, { duration_seconds: dur });
+  if (dur > 3600) {
+    await step(5, 'Using first 60 minutes only', 'downloading');
+    await ff(['-y', '-i', 'source.mp4', '-t', '3600', '-c', 'copy', 'trimmed.mp4']);
+    fs.rmSync('source.mp4', { force: true });
+    fs.renameSync('trimmed.mp4', 'source.mp4');
+    dur = 3600;
+    trimmedNote = 'Only the first 60 minutes were processed.';
+  }
+  await patch('projects', 'id=eq.' + cfg.projectId, { duration_seconds: dur, error: trimmedNote });
 
   await step(10, 'Extracting audio', 'transcribing');
   await ff(['-y', '-i', 'source.mp4', '-vn', '-ac', '1', '-ar', '16000', '-b:a', '32k', '-f', 'segment', '-segment_time', '1200', '-reset_timestamps', '1', 'aud_%03d.mp3']);
@@ -247,7 +308,7 @@ async function main() {
   }
 
   await patch('jobs', 'id=eq.' + cfg.jobId, { status: 'done', progress: 100, stage: 'Done' });
-  await patch('projects', 'id=eq.' + cfg.projectId, { status: 'done', error: null });
+  await patch('projects', 'id=eq.' + cfg.projectId, { status: 'done', error: trimmedNote });
 }
 
 async function stop() {

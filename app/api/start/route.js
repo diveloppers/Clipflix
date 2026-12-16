@@ -54,6 +54,7 @@ export async function POST(req) {
       projectId,
       userId: user.id,
       sourceUrl: project.source_url,
+      sourceType: project.source_type,
       clipLen: project.clip_length,
       maxClips: (st && st.max_clips) || 5,
       groqKey,
@@ -61,6 +62,8 @@ export async function POST(req) {
       models,
       appUrl: new URL(req.url).origin,
       sandboxId: sandbox.sandboxId,
+      ytCookies: process.env.YT_COOKIES || '',
+      ytdlpProxy: process.env.YTDLP_PROXY || '',
     };
     await sandbox.writeFiles([
       { path: 'pipeline.mjs', content: Buffer.from(script) },
