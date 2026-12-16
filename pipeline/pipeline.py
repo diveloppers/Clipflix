@@ -1,0 +1,1310 @@
+import json
+import os
+import re
+import shutil
+import subprocess
+import sys
+import time
+import math
+from pathlib import Path
+
+import requests
+
+cfg = json.loads(Path('job.json').read_text())
+BS = chr(92)
+NL = chr(10)
+
+H = {
+    'apikey': cfg['supabaseKey'],
+    'Authorization': 'Bearer ' + cfg['jwt'],
+    'Content-Type': 'application/json',
+}
+
+def log(msg):
+    ts = time.strftime('%H:%M:%S')
+    line = f'[{ts}] {msg}'
+    print(line, flush=True)
+
+def safe_msg(s):
+    out = str(s or '')
+    proxy = cfg.get('ytdlpProxy') or ''
+    cookies = cfg.get('ytCookies') or ''
+    if proxy:
+        out = out.replace(proxy, '[proxy]')
+    if cookies:
+        out = out.replace(cookies, '[cookies]')
+    return out
+
+def sleep(s):
+    time.sleep(s)
+
+def rest(path, method, body=None):
+    r = requests.request(
+        method,
+        cfg['supabaseUrl'] + '/rest/v1/' + path,
+        headers={**H, 'Prefer': 'return=minimal' if method == 'DELETE' else 'return=representation'},
+        json=body,
+        timeout=60,
+    )
+    if not r.ok:
+        raise RuntimeError('db ' + method + ' ' + path + ': ' + r.text[:300])
+    if not r.text:
+        return None
+    return r.json()
+
+def patch(table, filt, body):
+    return rest(table + '?' + filt, 'PATCH', body)
+
+def insert(table, body):
+    return rest(table, 'POST', body)
+
+def delete_rows(table, filt):
+    return rest(table + '?' + filt, 'DELETE')
+
+def step(progress, stage, status):
+    log(f'step {progress}% - {stage} ({status})')
+    try:
+        patch('jobs', 'id=eq.' + cfg['jobId'], {'progress': progress, 'stage': stage, 'status': 'running'})
+        patch('projects', 'id=eq.' + cfg['projectId'], {'status': status})
+    except Exception as e:
+        log('step update failed: ' + safe_msg(e))
+
+def ffmpeg_bin():
+    return cfg.get('ffmpegPath') or 'ffmpeg'
+
+def ffprobe_bin():
+    p = cfg.get('ffprobePath')
+    if p:
+        return p
+    fb = ffmpeg_bin()
+    if fb.endswith('ffmpeg'):
+        cand = fb[:-6] + 'ffprobe'
+        if os.path.exists(cand):
+            return cand
+    return 'ffprobe'
+
+def run_cmd(cmd, capture=True, timeout=None, check=False):
+    log('run: ' + safe_msg(' '.join(cmd[:6])) + (' ...' if len(cmd) > 6 else ''))
+    p = subprocess.run(cmd, stdout=subprocess.PIPE if capture else None, stderr=subprocess.PIPE if capture else None, text=True, timeout=timeout)
+    out = (p.stdout or '') if capture else ''
+    err = (p.stderr or '') if capture else ''
+    if check and p.returncode != 0:
+        raise RuntimeError((err or out)[-800:])
+    return p.returncode, out, err
+
+def ff(args, capture=True, check=True):
+    code, out, err = run_cmd([ffmpeg_bin()] + args, capture=capture)
+    if check and code != 0:
+        raise RuntimeError('ffmpeg failed: ' + (err or out)[-600:])
+    return err if capture else ''
+def get_duration(path):
+    # try ffprobe first
+    try:
+        code, out, err = run_cmd([ffprobe_bin(), '-v', 'error', '-show_entries', 'format=duration', '-of', 'default=noprint_wrappers=1:nokey=1', path])
+        if code == 0:
+            val = (out or '').strip().splitlines()[-1].strip()
+            if val:
+                d = float(val)
+                if d > 0:
+                    return d
+    except Exception:
+        pass
+    err = ff(['-i', path], capture=True, check=False)
+    m = re.search(r'Duration:\s*(\d+):(\d+):(\d+(?:\.\d+)?)', err or '')
+    if m:
+        return int(m.group(1)) * 3600 + int(m.group(2)) * 60 + float(m.group(3))
+    return 0.0
+
+def pick_source_file():
+    files = [p for p in Path('.').iterdir() if p.is_file() and p.name.startswith('source.')]
+    if not files:
+        return None
+    def score(p):
+        if p.suffix == '.mp4': return 0
+        if p.suffix == '.mkv': return 1
+        if p.suffix == '.webm': return 2
+        return 3
+    files.sort(key=lambda p: (score(p), p.name))
+    return str(files[0])
+
+def parse_height(q):
+    try:
+        n = int(str(q or '1080'))
+    except Exception:
+        n = 1080
+    return n if n in (720, 1080, 1440, 2160) else 1080
+
+def clamp_score(v, fallback=50):
+    try:
+        n = float(v)
+        if math.isnan(n):
+            raise ValueError()
+        return max(0, min(100, int(round(n))))
+    except Exception:
+        try:
+            fb = float(fallback)
+            if math.isnan(fb):
+                return 50
+            return max(0, min(100, int(round(fb))))
+        except Exception:
+            return 50
+
+def ensure_dir(p):
+    Path(p).mkdir(parents=True, exist_ok=True)
+def find_deno():
+    p = shutil.which('deno')
+    if p:
+        return p
+    # deno pip package sometimes puts it under python bin
+    cand = Path(sys.executable).parent / 'deno'
+    if cand.exists():
+        return str(cand)
+    # try common locations
+    for c in ['/usr/local/bin/deno', '/usr/bin/deno']:
+        if os.path.exists(c):
+            return c
+    return None
+
+def setup_js_runtime():
+    deno = find_deno()
+    if deno:
+        log('deno found: ' + deno)
+        return {'deno': {'path': deno}}
+    node = shutil.which('node')
+    if node:
+        log('node found: ' + node)
+        return {'node': {'path': node}}
+    log('WARNING: no JS runtime found for yt-dlp')
+    return {}
+
+def ydl_base_opts(height, js_runtimes, strategy=None):
+    strategy = strategy or {}
+    h = parse_height(height)
+    fmt = (
+        f"bv*[height<={h}][ext=mp4]+ba[ext=m4a]/"
+        f"b[height<={h}][ext=mp4]/"
+        f"bv*[height<={h}]+ba/b[height<={h}]/"
+        f"bv*+ba/b"
+    )
+    opts = {
+        'format': fmt,
+        'outtmpl': 'source.%(ext)s',
+        'noplaylist': True,
+        'quiet': False,
+        'no_warnings': False,
+        'retries': 5,
+        'fragment_retries': 5,
+        'extractor_retries': 3,
+        'concurrent_fragment_downloads': 1,
+        'js_runtimes': js_runtimes,
+        'remote_components': ['ejs:github'],
+        'merge_output_format': 'mp4',
+        'ffmpeg_location': ffmpeg_bin(),
+        'socket_timeout': 30,
+    }
+    client = strategy.get('client')
+    if client and client != 'default':
+        opts['extractor_args'] = {'youtube': {'player_client': [client]}}
+    if strategy.get('cookies'):
+        opts['cookiefile'] = 'cookies.txt'
+    if strategy.get('proxy') and cfg.get('ytdlpProxy'):
+        opts['proxy'] = cfg.get('ytdlpProxy')
+    return opts
+
+def fetch_yt_meta(js_runtimes):
+    import yt_dlp
+    opts = {
+        'quiet': True,
+        'no_warnings': True,
+        'noplaylist': True,
+        'skip_download': True,
+        'js_runtimes': js_runtimes,
+        'remote_components': ['ejs:github'],
+        'socket_timeout': 30,
+    }
+    if cfg.get('ytdlpProxy'):
+        # don't use proxy for metadata by default; keep simple
+        pass
+    try:
+        with yt_dlp.YoutubeDL(opts) as ydl:
+            info = ydl.extract_info(cfg['sourceUrl'], download=False)
+            return ydl.sanitize_info(info) if info else None
+    except Exception as e:
+        log('metadata probe failed: ' + safe_msg(e))
+        # try without remote_components
+        try:
+            opts2 = dict(opts)
+            opts2.pop('remote_components', None)
+            with yt_dlp.YoutubeDL(opts2) as ydl:
+                info = ydl.extract_info(cfg['sourceUrl'], download=False)
+                return ydl.sanitize_info(info) if info else None
+        except Exception as e2:
+            log('metadata probe fallback failed: ' + safe_msg(e2))
+            return None
+def cleanup_source_files():
+    for p in Path('.').iterdir():
+        if p.is_file() and p.name.startswith('source.') and not p.name.endswith('.json'):
+            try:
+                p.unlink()
+            except Exception:
+                pass
+
+def remux_if_needed(path):
+    if not path or not os.path.exists(path):
+        return path
+    p = Path(path)
+    if p.suffix == '.mp4':
+        return str(p)
+    # try remux to mp4
+    mp4 = 'source.mp4'
+    code, _, err = run_cmd([ffmpeg_bin(), '-y', '-i', str(p), '-c', 'copy', '-movflags', '+faststart', mp4])
+    if code == 0 and os.path.exists(mp4) and os.path.getsize(mp4) > 0:
+        if mp4 != str(p):
+            try: p.unlink()
+            except Exception: pass
+        return mp4
+    # try mkv
+    mkv = 'source.mkv'
+    code2, _, err2 = run_cmd([ffmpeg_bin(), '-y', '-i', str(p), '-c', 'copy', mkv])
+    if code2 == 0 and os.path.exists(mkv) and os.path.getsize(mkv) > 0:
+        if mkv != str(p):
+            try: p.unlink()
+            except Exception: pass
+        return mkv
+    # keep original
+    return str(p)
+
+def download_youtube():
+    import yt_dlp
+    js_runtimes = setup_js_runtime()
+    step(4, 'Reading video info', 'downloading')
+    meta = fetch_yt_meta(js_runtimes)
+    meta_patch = {}
+    if meta:
+        if meta.get('title'): meta_patch['video_title'] = str(meta.get('title'))[:300]
+        channel = meta.get('channel') or meta.get('uploader')
+        if channel: meta_patch['channel'] = str(channel)[:200]
+        if meta.get('thumbnail'): meta_patch['thumbnail_url'] = str(meta.get('thumbnail'))[:1000]
+        if meta.get('duration'): meta_patch['duration_seconds'] = float(meta.get('duration'))
+        if meta.get('title') and (not cfg.get('projectTitle') or cfg.get('projectTitle') == cfg.get('sourceUrl')):
+            meta_patch['title'] = str(meta.get('title'))[:300]
+    if meta_patch:
+        try:
+            patch('projects', 'id=eq.' + cfg['projectId'], meta_patch)
+        except Exception as e:
+            log('meta patch failed: ' + safe_msg(e))
+
+    meta_dur = float(meta.get('duration') or 0) if meta else 0
+    if meta_dur > 3600:
+        step(5, 'Video is over 60 minutes - will process first 60 minutes', 'downloading')
+
+    strategies = [
+        {'name': 'default', 'client': 'default'},
+        {'name': 'web_safari', 'client': 'web_safari'},
+        {'name': 'mweb', 'client': 'mweb'},
+        {'name': 'tv_embedded', 'client': 'tv_embedded'},
+        {'name': 'android', 'client': 'android'},
+    ]
+    if cfg.get('ytCookies') and str(cfg.get('ytCookies')).strip():
+        Path('cookies.txt').write_text(str(cfg.get('ytCookies')))
+        strategies.append({'name': 'cookies', 'client': 'default', 'cookies': True})
+        strategies.append({'name': 'cookies+tv_embedded', 'client': 'tv_embedded', 'cookies': True})
+    if cfg.get('ytdlpProxy') and str(cfg.get('ytdlpProxy')).strip():
+        strategies.append({'name': 'proxy', 'client': 'default', 'proxy': True})
+        strategies.append({'name': 'proxy+mweb', 'client': 'mweb', 'proxy': True})
+
+    errors = []
+    last_err = ''
+    for i, strat in enumerate(strategies):
+        step(5 + min(10, i), f"Downloading YouTube video (attempt {i+1}/{len(strategies)}: {strat['name']})", 'downloading')
+        cleanup_source_files()
+        opts = ydl_base_opts(cfg.get('quality'), js_runtimes, strat)
+        try:
+            with yt_dlp.YoutubeDL(opts) as ydl:
+                ydl.download([cfg['sourceUrl']])
+            produced = pick_source_file()
+            if produced and os.path.exists(produced) and os.path.getsize(produced) > 0:
+                final_path = remux_if_needed(produced)
+                final_path = pick_source_file() or final_path
+                if final_path and os.path.exists(final_path) and os.path.getsize(final_path) > 0:
+                    log('downloaded: ' + final_path + ' (' + str(os.path.getsize(final_path)) + ' bytes)')
+                    return final_path
+            last_err = 'yt-dlp finished but no source file was produced'
+        except Exception as e:
+            last_err = safe_msg(e)
+            log('yt-dlp attempt failed (' + strat['name'] + '): ' + last_err[-500:])
+        errors.append(f"[{strat['name']}] {last_err[-250:]}")
+
+    short = (last_err or 'unknown error')[-500:]
+    detail = ' | '.join(errors)[-800:]
+    msg = 'YouTube blocked the download from the cloud. Download the video on your phone and upload the file instead.'
+    err = RuntimeError(msg)
+    err.detail = short
+    err.full_detail = detail
+    raise err
+def groq_transcribe(file, offset):
+    for attempt in range(5):
+        try:
+            with open(file, 'rb') as f:
+                r = requests.post(
+                    'https://api.groq.com/openai/v1/audio/transcriptions',
+                    headers={'Authorization': 'Bearer ' + cfg['groqKey']},
+                    files={'file': (os.path.basename(file), f, 'audio/mpeg')},
+                    data={
+                        'model': 'whisper-large-v3-turbo',
+                        'response_format': 'verbose_json',
+                        'timestamp_granularities[]': ['word', 'segment'],
+                    },
+                    timeout=300,
+                )
+            if r.status_code == 429:
+                log('Groq rate limited, waiting 25s...')
+                sleep(25)
+                continue
+            if not r.ok:
+                raise RuntimeError('Groq ' + str(r.status_code) + ': ' + r.text[:300])
+            j = r.json()
+            words = [{'w': w.get('word', ''), 's': float(w.get('start', 0)) + offset, 'e': float(w.get('end', 0)) + offset} for w in (j.get('words') or [])]
+            segs = [{'s': float(s.get('start', 0)) + offset, 'e': float(s.get('end', 0)) + offset, 't': str(s.get('text') or '').strip()} for s in (j.get('segments') or [])]
+            return {'language': j.get('language'), 'words': words, 'segs': segs}
+        except Exception as e:
+            if attempt >= 4:
+                raise
+            log('groq attempt failed: ' + safe_msg(e))
+            sleep(3)
+    raise RuntimeError('Groq rate limit reached, try again in a few minutes')
+SYSTEM = 'You are an expert short-form video editor. From the transcript, pick the moments most likely to go viral on TikTok, Reels and Shorts: strong hooks, emotional peaks, surprising claims, stories with a payoff, quotable lines. Each clip must start at the beginning of a thought and end at the end of one. Reply with ONLY valid JSON, no markdown, in this shape: {"clips":[{"start":<seconds>,"end":<seconds>,"score":<0-100>,"title":"<catchy title>","hook":"<the opening line>","reason":"<why it works>"}]}'
+
+def llm(user, system=SYSTEM, temperature=0.3, json_mode=True, tag='llm'):
+    last = ''
+    chain = []
+    if cfg.get('deepseekKey'):
+        chain.append({'model': cfg.get('deepseekModel') or 'deepseek-chat', 'provider': 'deepseek'})
+    for m in (cfg.get('models') or []):
+        chain.append({'model': m, 'provider': 'openrouter'})
+    if not chain:
+        chain.append({'model': 'deepseek/deepseek-chat-v3-0324:free', 'provider': 'openrouter'})
+
+    for item in chain:
+        t0 = time.time()
+        is_deepseek = item['provider'] == 'deepseek'
+        url = 'https://api.deepseek.com/chat/completions' if is_deepseek else 'https://openrouter.ai/api/v1/chat/completions'
+        headers = {
+            'Content-Type': 'application/json',
+            'Authorization': 'Bearer ' + (cfg.get('deepseekKey') if is_deepseek else cfg.get('openrouterKey') or ''),
+        }
+        if not is_deepseek:
+            headers['HTTP-Referer'] = cfg.get('appUrl', '')
+            headers['X-Title'] = 'ClipFlix'
+        body = {
+            'model': item['model'],
+            'temperature': temperature,
+            'messages': [
+                {'role': 'system', 'content': system},
+                {'role': 'user', 'content': user},
+            ],
+        }
+        if json_mode:
+            body['response_format'] = {'type': 'json_object'}
+        try:
+            r = requests.post(url, headers=headers, json=body, timeout=120)
+            j = r.json() if r.text else {}
+            if not r.ok or j.get('error'):
+                raise RuntimeError(json.dumps(j.get('error') or j)[:300])
+            text = (((j.get('choices') or [{}])[0].get('message') or {}).get('content') or '')
+            text = re.sub(r'<think>[\s\S]*?</think>', '', text).strip()
+            a = text.find('{')
+            b = text.rfind('}')
+            parsed = json.loads(text[a:b+1] if a >= 0 and b > a else text)
+            try:
+                insert('ai_logs', {
+                    'project_id': cfg['projectId'],
+                    'model': ('deepseek/' if is_deepseek else '') + item['model'],
+                    'prompt_tokens': (j.get('usage') or {}).get('prompt_tokens'),
+                    'completion_tokens': (j.get('usage') or {}).get('completion_tokens'),
+                    'latency_ms': int((time.time() - t0) * 1000),
+                    'success': True,
+                    'error': None,
+                })
+            except Exception:
+                pass
+            return parsed
+        except Exception as e:
+            last = item['model'] + ': ' + str(e)
+            log('llm failed (' + item['model'] + '): ' + safe_msg(e)[-300])
+            try:
+                insert('ai_logs', {
+                    'project_id': cfg['projectId'],
+                    'model': ('deepseek/' if is_deepseek else '') + item['model'],
+                    'latency_ms': int((time.time() - t0) * 1000),
+                    'success': False,
+                    'error': str(e)[:300],
+                })
+            except Exception:
+                pass
+            sleep(1.5)
+    raise RuntimeError('All AI models failed. Last: ' + last)
+def ts_ass(t):
+    t = max(0, float(t))
+    h = int(t // 3600)
+    m = int((t % 3600) // 60)
+    s = t % 60
+    return f"{h}:{str(m).zfill(2)}:{s:05.2f}"
+
+def ass_escape(s):
+    return str(s or '').replace('{', '').replace('}', '').replace('\\', '').replace('\n', ' ').replace('\r', ' ').strip()
+
+def caption_style_opts(options):
+    style = (options or {}).get('captionStyle') or 'bold'
+    if style == 'minimal':
+        return {'font': 'DejaVu Sans', 'size': 58, 'primary': '&H00FFFFFF&', 'outline': '&H00000000&', 'border': 3, 'shadow': 0, 'bold': 0, 'marginV': 420, 'highlight': None}
+    if style == 'clean':
+        return {'font': 'DejaVu Sans', 'size': 68, 'primary': '&H00FFFFFF&', 'outline': '&H00000000&', 'border': 5, 'shadow': 1, 'bold': -1, 'marginV': 620, 'highlight': None}
+    return {'font': 'Anton', 'size': 84, 'primary': '&H00FFFFFF&', 'outline': '&H00000000&', 'border': 7, 'shadow': 3, 'bold': 0, 'marginV': 640, 'highlight': '&H00D4FF&'}
+
+def make_ass(words, off, hook_text, options):
+    st = caption_style_opts(options)
+    hook_on = not ((options or {}).get('hookOverlay') is False)
+    head = [
+        '[Script Info]', 'ScriptType: v4.00+', 'PlayResX: 1080', 'PlayResY: 1920', '',
+        '[V4+ Styles]',
+        'Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding',
+        f"Style: Default,{st['font']},{st['size']},{st['primary']},{st['primary']},{st['outline']},&H80000000,{st['bold']},0,0,0,100,100,1,0,1,{st['border']},{st['shadow']},2,60,60,{st['marginV']},1",
+        "Style: Hook,DejaVu Sans,62,&H00FFFFFF&,&H00FFFFFF&,&H00000000&,&H64000000,-1,0,0,0,100,100,0,0,3,4,0,8,80,80,180,1",
+        '', '[Events]',
+        'Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text',
+    ]
+    def clean(x):
+        return ass_escape(x).upper()
+    ev = []
+    if hook_on and hook_text:
+        hook = ass_escape(hook_text)[:90]
+        ev.append('Dialogue: 1,' + ts_ass(0) + ',' + ts_ass(min(3.0, 3.0)) + ',Hook,,0,0,0,,' + hook)
+    for g in range(0, len(words), 3):
+        grp = words[g:g+3]
+        for k, w in enumerate(grp):
+            stt = max(0.0, float(w['s']) - off)
+            if k < len(grp) - 1:
+                ent = max(stt + 0.05, float(grp[k+1]['s']) - off)
+            else:
+                ent = max(stt + 0.05, float(w['e']) - off + 0.25)
+            if st.get('highlight'):
+                txt = ' '.join((r'{\c' + st['highlight'] + '}' + clean(x['w']) + r'{\c' + st['primary'] + '}') if j == k else clean(x['w']) for j, x in enumerate(grp))
+            else:
+                txt = ' '.join(clean(x['w']) for x in grp)
+            ev.append('Dialogue: 0,' + ts_ass(stt) + ',' + ts_ass(ent) + ',Default,,0,0,0,,' + txt)
+    return NL.join(head) + NL + NL.join(ev) + NL
+
+def smart_trim_window(words, start, end):
+    in_win = [w for w in words if float(w['e']) > start - 0.2 and float(w['s']) < end + 0.2]
+    if not in_win:
+        return {'start': start, 'end': end, 'words': []}
+    first = 0
+    while first < len(in_win) - 1 and re.match(r"^(um+|uh+|erm+|hmm+|ah+)$", re.sub(r"[^a-z']", '', str(in_win[first].get('w','')).strip().lower())):
+        first += 1
+    used = in_win[first:]
+    if not used:
+        return {'start': start, 'end': end, 'words': in_win}
+    s = max(0.0, float(used[0]['s']) - 0.15)
+    e = max(s + 1.0, float(used[-1]['e']) + 0.35)
+    return {'start': s, 'end': e, 'words': used}
+
+def detect_jump_cuts(words, start, end):
+    ws = sorted([w for w in words if float(w['s']) >= start - 0.05 and float(w['e']) <= end + 0.05], key=lambda w: float(w['s']))
+    if len(ws) < 2:
+        return None
+    segs = []
+    cur_s = max(start, float(ws[0]['s']) - 0.1)
+    last_e = float(ws[0]['e'])
+    for i in range(1, len(ws)):
+        gap = float(ws[i]['s']) - last_e
+        if gap > 0.8:
+            cut_end = min(end, last_e + 0.2)
+            if cut_end - cur_s > 0.3:
+                segs.append({'s': cur_s, 'e': cut_end})
+            cur_s = max(cur_s, float(ws[i]['s']) - 0.1)
+            last_e = float(ws[i]['e'])
+        else:
+            last_e = max(last_e, float(ws[i]['e']))
+    final_end = min(end, last_e + 0.35)
+    if final_end - cur_s > 0.3:
+        segs.append({'s': cur_s, 'e': final_end})
+    total = sum(s['e'] - s['s'] for s in segs)
+    original = end - start
+    if len(segs) < 2 or total >= original - 0.5:
+        return None
+    return segs
+
+def remap_words_for_segments(words, segs):
+    out = []
+    offset = 0.0
+    for seg in segs:
+        for w in words:
+            if float(w['s']) >= seg['s'] - 0.05 and float(w['e']) <= seg['e'] + 0.05:
+                out.append({'w': w['w'], 's': (float(w['s']) - seg['s']) + offset, 'e': (float(w['e']) - seg['s']) + offset})
+        offset += (seg['e'] - seg['s'])
+    return out
+def detect_face_positions(source, start, end, step_s=0.5):
+    """Return list of (t, center_x, center_y, frame_w, frame_h) for samples where face found."""
+    try:
+        import cv2
+    except Exception as e:
+        log('OpenCV unavailable: ' + safe_msg(e))
+        return []
+
+    cap = cv2.VideoCapture(source)
+    if not cap.isOpened():
+        log('OpenCV could not open source')
+        return []
+    fps = cap.get(cv2.CAP_PROP_FPS) or 30.0
+    total = cap.get(cv2.CAP_PROP_FRAME_COUNT) or 0
+    src_w = int(cap.get(cv2.CAP_PROP_FRAME_WIDTH) or 0)
+    src_h = int(cap.get(cv2.CAP_PROP_FRAME_HEIGHT) or 0)
+    if src_w <= 0 or src_h <= 0:
+        cap.release()
+        return []
+
+    cascade_path = os.path.join(cv2.data.haarcascades, 'haarcascade_frontalface_default.xml')
+    face_cascade = cv2.CascadeClassifier(cascade_path)
+    if face_cascade.empty():
+        log('face cascade not found')
+        cap.release()
+        return []
+
+    samples = []
+    t = float(start)
+    while t < float(end):
+        frame_idx = int(t * fps)
+        cap.set(cv2.CAP_PROP_POS_FRAMES, frame_idx)
+        ok, frame = cap.read()
+        if not ok or frame is None:
+            t += step_s
+            continue
+        # downscale for speed
+        scale = 640.0 / max(src_w, src_h) if max(src_w, src_h) > 640 else 1.0
+        if scale < 1.0:
+            small = cv2.resize(frame, (int(src_w * scale), int(src_h * scale)))
+        else:
+            small = frame
+        gray = cv2.cvtColor(small, cv2.COLOR_BGR2GRAY)
+        faces = face_cascade.detectMultiScale(gray, scaleFactor=1.1, minNeighbors=5, minSize=(30, 30))
+        if len(faces) > 0:
+            # pick largest face
+            x, y, w, h = max(faces, key=lambda f: f[2] * f[3])
+            if scale < 1.0:
+                x, y, w, h = x/scale, y/scale, w/scale, h/scale
+            cx = x + w / 2.0
+            cy = y + h / 2.0
+            samples.append({'t': t - float(start), 'cx': cx, 'cy': cy, 'w': src_w, 'h': src_h})
+        t += step_s
+    cap.release()
+    log(f'face samples: {len(samples)} for {start:.2f}-{end:.2f}')
+    return samples
+
+def smooth_positions(samples, alpha=0.25):
+    if not samples:
+        return []
+    out = []
+    sx = samples[0]['cx']
+    sy = samples[0]['cy']
+    for s in samples:
+        sx = alpha * s['cx'] + (1 - alpha) * sx
+        sy = alpha * s['cy'] + (1 - alpha) * sy
+        out.append({**s, 'cx': sx, 'cy': sy})
+    # second pass back for smoother center
+    if len(out) > 2:
+        bx = out[-1]['cx']
+        by = out[-1]['cy']
+        for i in range(len(out) - 1, -1, -1):
+            bx = alpha * out[i]['cx'] + (1 - alpha) * bx
+            by = alpha * out[i]['cy'] + (1 - alpha) * by
+            out[i] = {**out[i], 'cx': bx, 'cy': by}
+    return out
+
+def build_crop_expr(samples, src_w, src_h, out_w=1080, out_h=1920):
+    """Build ffmpeg crop filter string for 9:16 following face. Returns None for fallback."""
+    if not samples or src_w <= 0 or src_h <= 0:
+        return None
+    # compute crop size (9:16) that fits in source
+    target_ar = out_w / out_h
+    crop_h = src_h
+    crop_w = int(crop_h * target_ar)
+    if crop_w > src_w:
+        crop_w = src_w
+        crop_h = int(crop_w / target_ar)
+    # make even
+    crop_w -= crop_w % 2
+    crop_h -= crop_h % 2
+    if crop_w <= 0 or crop_h <= 0 or crop_w > src_w or crop_h > src_h:
+        return None
+
+    max_x = src_w - crop_w
+    max_y = src_h - crop_h
+
+    # build keyframe points (time -> x)
+    pts = []
+    for s in samples:
+        desired_x = s['cx'] - crop_w / 2.0
+        desired_y = s['cy'] - crop_h * 0.38  # bias slightly above center for face
+        x = max(0, min(max_x, desired_x))
+        y = max(0, min(max_y, desired_y))
+        pts.append((float(s['t']), x, y))
+    if not pts:
+        return None
+
+    # If very little movement or single point, use fixed crop
+    xs = [p[1] for p in pts]
+    ys = [p[2] for p in pts]
+    if len(pts) == 1 or (max(xs) - min(xs) < 10 and max(ys) - min(ys) < 10):
+        x = int(round(sum(xs) / len(xs)))
+        y = int(round(sum(ys) / len(ys)))
+        return f"crop={crop_w}:{crop_h}:{x}:{y}"
+
+    # Piecewise linear expression for x and y using nested if(lt(t,...),...)
+    def piecewise_expr(points, axis_idx):
+        # limit points to avoid huge filter string
+        # sample down to max ~40 points
+        pp = points
+        if len(pp) > 40:
+            step = len(pp) / 40.0
+            pp = [points[int(i * step)] for i in range(40)]
+            if pp[-1] != points[-1]:
+                pp.append(points[-1])
+        # build from end
+        # for t >= last.t use last.x
+        expr = str(int(round(pp[-1][axis_idx])))
+        for i in range(len(pp) - 2, -1, -1):
+            t0, v0 = pp[i][0], pp[i][axis_idx]
+            t1, v1 = pp[i+1][0], pp[i+1][axis_idx]
+            if t1 <= t0:
+                continue
+            # linear interp between t0 and t1
+            # v0 + (v1-v0)*(t-t0)/(t1-t0)
+            slope = (v1 - v0) / (t1 - t0)
+            interp = f"({v0:.2f}+{slope:.4f}*(t-{t0:.3f}))"
+            expr = f"if(lt(t,{t1:.3f}),{interp},{expr})"
+        # before first point
+        expr = f"if(lt(t,{pp[0][0]:.3f}),{int(round(pp[0][axis_idx]))},{expr})"
+        return expr
+
+    x_expr = piecewise_expr(pts, 1)
+    y_expr = piecewise_expr(pts, 2)
+    # clamp
+    x_expr = f"max(0,min({max_x},{x_expr}))"
+    y_expr = f"max(0,min({max_y},{y_expr}))"
+    return f"crop={crop_w}:{crop_h}:'{x_expr}':'{y_expr}'"
+def has_subtitles_filter():
+    try:
+        code, out, err = run_cmd([ffmpeg_bin(), '-hide_banner', '-filters'], capture=True)
+        text = (out or '') + (err or '')
+        return 'subtitles' in text.lower()
+    except Exception:
+        return False
+
+def verify_subtitles():
+    """Verify subtitles filter actually works by rendering a tiny test."""
+    ok = has_subtitles_filter()
+    if not ok:
+        log('subtitles filter not found in ffmpeg')
+        return False
+    # quick runtime test
+    try:
+        ensure_dir('fonts')
+        test_ass = 'test.ass'
+        Path(test_ass).write_text("""[Script Info]
+ScriptType: v4.00+
+PlayResX: 1080
+PlayResY: 1920
+[V4+ Styles]
+Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding
+Style: D,DejaVu Sans,50,&H00FFFFFF&,&H00FFFFFF&,&H00000000&,&H00000000,0,0,0,0,100,100,0,0,1,2,0,2,10,10,10,1
+[Events]
+Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
+Dialogue: 0,0:00:00.00,0:00:00.50,D,,0,0,0,,TEST
+""")
+        code, out, err = run_cmd([ffmpeg_bin(), '-y', '-f', 'lavfi', '-i', 'color=size=1080x1920:rate=30:color=black', '-vf', f"subtitles={test_ass}", '-frames:v', '1', 'testsub.mp4'], capture=True)
+        if code == 0 and os.path.exists('testsub.mp4'):
+            log('subtitles filter verified')
+            try: os.remove('testsub.mp4')
+            except Exception: pass
+            try: os.remove(test_ass)
+            except Exception: pass
+            return True
+        log('subtitles filter test failed: ' + safe_msg((err or out)[-400:]))
+        try: os.remove(test_ass)
+        except Exception: pass
+        return False
+    except Exception as e:
+        log('subtitles verify error: ' + safe_msg(e))
+        return False
+def build_smart_crop(source, cs, ce, use_absolute_time=False):
+    samples = detect_face_positions(source, cs, ce, step_s=0.5)
+    if not samples:
+        return None
+    # need src size
+    import cv2
+    cap = cv2.VideoCapture(source)
+    if not cap.isOpened():
+        return None
+    src_w = int(cap.get(cv2.CAP_PROP_FRAME_WIDTH) or 0)
+    src_h = int(cap.get(cv2.CAP_PROP_FRAME_HEIGHT) or 0)
+    cap.release()
+    if src_w <= 0 or src_h <= 0:
+        return None
+    samples = smooth_positions(samples, alpha=0.25)
+    if use_absolute_time:
+        # shift sample times by clip start so expression matches absolute source time
+        samples = [{**s, 't': s['t'] + cs} for s in samples]
+    crop = build_crop_expr(samples, src_w, src_h, 1080, 1920)
+    return crop
+
+def escape_filter_path(p):
+    # escape for ffmpeg filter argument
+    return p.replace('\\', '\\\\').replace(':', '\\:').replace("'", "\\'")
+
+def render_clip(source, cs, ce, words, hook_text, options, out_name, idx, subs_ok):
+    hook_on = not ((options or {}).get('hookOverlay') is False)
+    do_jump_cuts = bool((options or {}).get('jumpCuts'))
+    smart_reframe = (options or {}).get('smartReframe', True)
+    use_subs = subs_ok and len(words) > 0
+
+    def write_ass(ass_words, label=''):
+        ass_name = f'clip_{idx}{label}.ass'
+        Path(ass_name).write_text(make_ass(ass_words, 0, hook_text, {**(options or {}), 'hookOverlay': hook_on}), encoding='utf-8')
+        return ass_name
+
+    def blur_bg_filter(prefix='[0:v]'):
+        return (
+            f"{prefix}split=2[{idx}a][{idx}b];"
+            f"[{idx}a]scale=216:384:force_original_aspect_ratio=increase,crop=216:384,boxblur=6:2,scale=1080:1920[{idx}bg];"
+            f"[{idx}b]scale=1080:1920:force_original_aspect_ratio=decrease[{idx}fg];"
+            f"[{idx}bg][{idx}fg]overlay=(W-w)/2:(H-h)/2"
+        )
+
+    def smart_filter(prefix='[0:v]', crop_expr=None):
+        if not crop_expr:
+            return blur_bg_filter(prefix)
+        return (
+            f"{prefix}{crop_expr},scale=1080:1920:force_original_aspect_ratio=increase,crop=1080:1920"
+        )
+
+    # determine crop for smart reframe
+    crop_expr_abs = None
+    crop_expr_rel = None
+    if smart_reframe:
+        try:
+            crop_expr_abs = build_smart_crop(source, cs, ce, use_absolute_time=True)
+            crop_expr_rel = build_smart_crop(source, cs, ce, use_absolute_time=False)
+            if crop_expr_abs or crop_expr_rel:
+                log(f'clip {idx}: smart reframe enabled')
+            else:
+                log(f'clip {idx}: no face found, using blurred background')
+        except Exception as e:
+            log(f'clip {idx}: smart reframe failed, fallback: ' + safe_msg(e))
+            crop_expr_abs = None
+            crop_expr_rel = None
+
+    def run_render(segs_to_render, ass_words, label=''):
+        ass_name = None
+        if use_subs:
+            ass_name = write_ass(ass_words, label)
+        sub_filter = ''
+        if use_subs and ass_name:
+            sub_filter = f",subtitles={escape_filter_path(ass_name)}:fontsdir=fonts"
+
+        if not segs_to_render:
+            local_crop = crop_expr_rel
+            base = smart_filter('[0:v]', local_crop) if (smart_reframe and local_crop) else blur_bg_filter('[0:v]')
+            fg = base + (sub_filter + '[v]' if sub_filter else '[v]')
+            cmd = [ffmpeg_bin(), '-y', '-ss', str(cs), '-t', str(ce - cs), '-i', source,
+                   '-filter_complex', fg, '-map', '[v]', '-map', '0:a?',
+                   '-c:v', 'libx264', '-preset', 'veryfast', '-crf', '23', '-pix_fmt', 'yuv420p',
+                   '-c:a', 'aac', '-b:a', '128k', '-movflags', '+faststart', out_name]
+            code, out, err = run_cmd(cmd, capture=True)
+            if code != 0:
+                raise RuntimeError((err or out)[-800:])
+            return
+
+        # jump cuts: no -ss, use trim filters (absolute times)
+        parts_v = []
+        parts_a = []
+        fc = ''
+        for n, seg in enumerate(segs_to_render):
+            ss = f"{seg['s']:.3f}"
+            to = f"{seg['e']:.3f}"
+            if smart_reframe and crop_expr_abs:
+                vchain = f"[0:v]{crop_expr_abs},trim=start={ss}:end={to},setpts=PTS-STARTPTS,scale=1080:1920:force_original_aspect_ratio=increase,crop=1080:1920[{n}v]"
+            else:
+                vchain = (
+                    f"[0:v]trim=start={ss}:end={to},setpts=PTS-STARTPTS,split=2[{n}a][{n}b];"
+                    f"[{n}a]scale=216:384:force_original_aspect_ratio=increase,crop=216:384,boxblur=6:2,scale=1080:1920[{n}bg];"
+                    f"[{n}b]scale=1080:1920:force_original_aspect_ratio=decrease[{n}fg];"
+                    f"[{n}bg][{n}fg]overlay=(W-w)/2:(H-h)/2[{n}v]"
+                )
+            achain = f"[0:a]atrim=start={ss}:end={to},asetpts=PTS-STARTPTS[{n}aout]"
+            fc += vchain + ';' + achain + ';'
+            parts_v.append(f'[{n}v]')
+            parts_a.append(f'[{n}aout]')
+        fc += ''.join(parts_v) + ''.join(parts_a) + f"concat=n={len(segs_to_render)}:v=1:a=1[cv][ca];"
+        if sub_filter:
+            fc += f"[cv]{sub_filter.lstrip(',')}[v]"
+        else:
+            fc += "[cv]null[v]"
+        cmd = [ffmpeg_bin(), '-y', '-i', source, '-filter_complex', fc,
+               '-map', '[v]', '-map', '[ca]',
+               '-c:v', 'libx264', '-preset', 'veryfast', '-crf', '23', '-pix_fmt', 'yuv420p',
+               '-c:a', 'aac', '-b:a', '128k', '-movflags', '+faststart', out_name]
+        code, out, err = run_cmd(cmd, capture=True)
+        if code != 0:
+            raise RuntimeError((err or out)[-800:])
+
+    # Try jump cuts if requested
+    if do_jump_cuts:
+        jc_segs = detect_jump_cuts(words, cs, ce)
+        if jc_segs and len(jc_segs) > 1:
+            remapped = remap_words_for_segments(words, jc_segs)
+            try:
+                run_render(jc_segs, remapped, '_jc')
+                return
+            except Exception as e:
+                log('jump cut render failed, falling back to normal: ' + safe_msg(e))
+                try: os.remove(out_name)
+                except Exception: pass
+
+    ass_words = [{'w': w['w'], 's': float(w['s']) - cs, 'e': float(w['e']) - cs} for w in words]
+    run_render(None, ass_words, '')
+def main():
+    trimmed_note = None
+    options = cfg.get('options') if isinstance(cfg.get('options'), dict) else {}
+
+    delete_rows('clips', 'project_id=eq.' + cfg['projectId'])
+    delete_rows('transcripts', 'project_id=eq.' + cfg['projectId'])
+
+    step(2, 'Preparing download' if cfg.get('sourceType') == 'youtube' else 'Downloading video', 'downloading')
+    source_file = 'source.mp4'
+    if cfg.get('sourceType') == 'youtube':
+        source_file = download_youtube()
+    else:
+        log('downloading source URL')
+        r = requests.get(cfg['sourceUrl'], stream=True, timeout=120)
+        if not r.ok:
+            raise RuntimeError('Could not download video: HTTP ' + str(r.status_code))
+        ct = (r.headers.get('content-type') or '').lower()
+        ext = 'webm' if 'webm' in ct else ('mkv' if 'matroska' in ct or 'mkv' in ct else ('mov' if 'quicktime' in ct else 'mp4'))
+        source_file = 'source.' + ext
+        with open(source_file, 'wb') as f:
+            for chunk in r.iter_content(chunk_size=1024 * 1024):
+                if chunk:
+                    f.write(chunk)
+
+    if not source_file or not os.path.exists(source_file):
+        picked = pick_source_file()
+        if not picked:
+            raise RuntimeError('Downloaded file missing')
+        source_file = picked
+
+    dur = get_duration(source_file)
+    if not dur:
+        raise RuntimeError('Could not read this video file')
+    try:
+        patch('projects', 'id=eq.' + cfg['projectId'], {'duration_seconds': dur})
+    except Exception:
+        pass
+
+    if dur > 3600:
+        step(8, 'Trimming to first 60 minutes', 'downloading')
+        ext = Path(source_file).suffix.lstrip('.') or 'mp4'
+        trimmed = 'trimmed.' + ext
+        trimmed_ok = False
+        try:
+            ff(['-y', '-i', source_file, '-t', '3600', '-c', 'copy', trimmed], check=True)
+            trimmed_ok = os.path.exists(trimmed) and os.path.getsize(trimmed) > 0
+        except Exception as e:
+            log('copy trim failed, re-encoding: ' + safe_msg(e))
+            trimmed_ok = False
+        if not trimmed_ok:
+            try:
+                if os.path.exists(trimmed): os.remove(trimmed)
+            except Exception:
+                pass
+            ff(['-y', '-i', source_file, '-t', '3600', '-c:v', 'libx264', '-preset', 'veryfast', '-crf', '23', '-c:a', 'aac', '-b:a', '128k', trimmed], check=True)
+            trimmed_ok = os.path.exists(trimmed) and os.path.getsize(trimmed) > 0
+        if not trimmed_ok:
+            raise RuntimeError('Could not trim video to 60 minutes')
+        try:
+            os.remove(source_file)
+        except Exception:
+            pass
+        os.rename(trimmed, 'source.' + ext)
+        source_file = pick_source_file() or ('source.' + ext)
+        dur = get_duration(source_file) or 3600.0
+        trimmed_note = 'Only the first 60 minutes were processed.'
+        try:
+            patch('projects', 'id=eq.' + cfg['projectId'], {'duration_seconds': dur, 'error': trimmed_note})
+        except Exception:
+            pass
+
+    step(10, 'Extracting audio', 'transcribing')
+    work_source = source_file
+    ff(['-y', '-i', work_source, '-vn', '-ac', '1', '-ar', '16000', '-b:a', '32k', '-f', 'segment', '-segment_time', '1200', '-reset_timestamps', '1', 'aud_%03d.mp3'], check=True)
+    parts = sorted([p.name for p in Path('.').iterdir() if p.name.startswith('aud_') and p.suffix == '.mp3'])
+    if not parts:
+        raise RuntimeError('This video has no audio track')
+
+    words = []
+    segs = []
+    language = None
+    for i, part in enumerate(parts):
+        step(12 + int(23 * i / len(parts)), f'Transcribing ({i+1}/{len(parts)})', 'transcribing')
+        t = groq_transcribe(part, i * 1200)
+        words.extend(t['words'])
+        segs.extend(t['segs'])
+        language = language or t.get('language')
+    if not segs:
+        raise RuntimeError('No speech found in this video')
+
+    full_text = ' '.join(s['t'] for s in segs)
+    seg_rows = [{'start': s['s'], 'end': s['e'], 'text': s['t'], 's': s['s'], 'e': s['e'], 't': s['t']} for s in segs]
+    insert('transcripts', {'project_id': cfg['projectId'], 'language': language, 'words': words, 'segments': seg_rows, 'full_text': full_text})
+
+    # Insights
+    step(37, 'Building insights', 'analyzing')
+    insights = {'summary': None, 'chapters': [], 'topics': []}
+    try:
+        win_sec = 15 * 60
+        windows = []
+        t0 = 0.0
+        while t0 < dur:
+            chunk = ' '.join(f"[{int(s['s'])}s] {s['t']}" for s in segs if s['s'] >= t0 and s['s'] < t0 + win_sec)
+            if len(chunk.strip()) > 40:
+                windows.append({'start': t0, 'text': chunk[:6000]})
+            t0 += win_sec
+        partials = []
+        for i, w in enumerate(windows):
+            step(37 + int(6 * i / max(1, len(windows))), f'Summarizing section {i+1}/{len(windows)}', 'analyzing')
+            p = llm(
+                'Summarize this video section. Return JSON: {"summary":"1-2 sentences","chapters":[{"start":<seconds number>,"title":"short title"}],"topics":["topic1","topic2"]}. Keep chapters within this section. Section starts at ' + str(int(w['start'])) + ' seconds.' + NL + w['text'],
+                system='You summarize videos. Reply with ONLY valid JSON.',
+                tag='insights-window',
+                json_mode=True,
+                temperature=0.2,
+            )
+            if p:
+                partials.append(p)
+        if partials:
+            combined = None
+            try:
+                combined = llm(
+                    'Combine these section summaries into one result. Return JSON: {"summary":"short paragraph (2-4 sentences)","chapters":[{"start":<seconds number>,"title":"short chapter title"}],"topics":["3-8 short topics"]}. Chapters must be chronological and cover the whole video. Use seconds for start.' + NL + json.dumps(partials)[:12000],
+                    system='You summarize videos. Reply with ONLY valid JSON.',
+                    tag='insights-combine',
+                    json_mode=True,
+                    temperature=0.2,
+                )
+            except Exception:
+                combined = None
+            src_obj = combined or (partials[0] if partials else {})
+            summary = str(src_obj.get('summary') or ' '.join(str(p.get('summary') or '') for p in partials)).strip()
+            insights['summary'] = summary[:2000] or None
+            raw_ch = src_obj.get('chapters') if isinstance(src_obj.get('chapters'), list) else []
+            if not raw_ch:
+                for p in partials:
+                    if isinstance(p.get('chapters'), list):
+                        raw_ch.extend(p['chapters'])
+            seen = set()
+            chapters = []
+            for c in raw_ch:
+                if not isinstance(c, dict):
+                    continue
+                start = max(0, int(float(c.get('start') or 0)))
+                title = str(c.get('title') or '')[:120]
+                key = str(start) + '|' + title
+                if title and key not in seen:
+                    seen.add(key)
+                    chapters.append({'start': start, 'title': title})
+            insights['chapters'] = sorted(chapters, key=lambda x: x['start'])[:40]
+            raw_topics = src_obj.get('topics') if isinstance(src_obj.get('topics'), list) else []
+            if not raw_topics:
+                for p in partials:
+                    if isinstance(p.get('topics'), list):
+                        raw_topics.extend(p['topics'])
+            t_seen = set()
+            topics = []
+            for t in raw_topics:
+                tt = str(t).strip()[:60]
+                k = tt.lower()
+                if tt and k not in t_seen:
+                    t_seen.add(k)
+                    topics.append(tt)
+            insights['topics'] = topics[:12]
+    except Exception as e:
+        log('insights failed: ' + safe_msg(e))
+        try:
+            insert('ai_logs', {'project_id': cfg['projectId'], 'model': 'insights', 'success': False, 'error': str(e)[:300]})
+        except Exception:
+            pass
+    try:
+        patch('projects', 'id=eq.' + cfg['projectId'], {'summary': insights['summary'], 'chapters': insights['chapters'], 'topics': insights['topics']})
+    except Exception as e:
+        log('insights save failed: ' + safe_msg(e))
+
+    # Clip picking
+    step(45, 'Finding viral moments', 'analyzing')
+    lens = str(cfg.get('clipLen') or '30-60').split('-')
+    min_l = float(lens[0]) if len(lens) > 0 else 30
+    max_l = float(lens[1]) if len(lens) > 1 else 60
+    win = 900
+    ov = 60
+    cands = []
+    t0 = 0.0
+    while t0 < dur:
+        lines = NL.join(f"[{int(s['s'])}] {s['t']}" for s in segs if s['e'] > t0 and s['s'] < t0 + win)
+        if len(lines) >= 200:
+            out = llm('Find up to 4 clips, each between ' + str(int(min_l)) + ' and ' + str(int(max_l)) + ' seconds long. Times are in seconds from the start of the video. Transcript (each line starts with its start time in seconds):' + NL + lines, tag='candidates', temperature=0.4)
+            for c in ((out or {}).get('clips') or []):
+                cands.append(c)
+        step(45 + min(10, int(10 * t0 / max(1, dur))), 'Finding viral moments', 'analyzing')
+        t0 += (win - ov)
+
+    def near(x, key):
+        best = None
+        bd = 1e9
+        for s in segs:
+            d = abs(float(s[key]) - x)
+            if d < bd:
+                bd = d
+                best = s
+        return float(best[key]) if best and bd <= 5 else x
+
+    clip_list = []
+    for c in cands:
+        try:
+            start = near(float(c.get('start')), 's')
+            end = near(float(c.get('end')), 'e')
+        except Exception:
+            continue
+        if not (math.isfinite(start) and math.isfinite(end) and end > start):
+            continue
+        if end - start > max_l + 10:
+            end = start + max_l
+        if end - start >= max(8, min_l * 0.6) and end <= dur + 1:
+            clip_list.append({**c, 'start': start, 'end': end})
+
+    judged = []
+    for c in clip_list:
+        sc = clamp_score(c.get('score'), 50)
+        judged.append({**c, 'hookScore': sc, 'emotionScore': sc, 'completenessScore': sc, 'shareabilityScore': sc, 'score': sc})
+
+    # Two-pass judging
+    try:
+        if len(clip_list) > 1:
+            step(56, 'Scoring clips globally', 'analyzing')
+            pack = []
+            for i, c in enumerate(clip_list[:40]):
+                transcript_snip = ' '.join(s['t'] for s in segs if s['e'] > c['start'] and s['s'] < c['end'])[:500]
+                pack.append({
+                    'i': i,
+                    'start': round(c['start'], 1),
+                    'end': round(c['end'], 1),
+                    'title': str(c.get('title') or '')[:100],
+                    'hook': str(c.get('hook') or '')[:180],
+                    'reason': str(c.get('reason') or '')[:200],
+                    'transcript': transcript_snip,
+                })
+            scored = llm(
+                'Score these candidate short-video clips. Return JSON {"clips":[{"i":<index>,"hook":0-100,"emotion":0-100,"completeness":0-100,"shareability":0-100,"title":"short catchy title","hookText":"opening line","reason":"why it works"}]}. Be strict and spread scores.' + NL + json.dumps(pack),
+                system='You are an expert short-form video editor judging viral potential. Reply with ONLY valid JSON.',
+                tag='judge',
+                temperature=0.2,
+            )
+            by_i = {}
+            for s in ((scored or {}).get('clips') or []):
+                try:
+                    by_i[int(s.get('i'))] = s
+                except Exception:
+                    pass
+            judged2 = []
+            for i, c in enumerate(clip_list):
+                s = by_i.get(i, {})
+                hook_score = clamp_score(s.get('hook'), c.get('score'))
+                emotion_score = clamp_score(s.get('emotion'), c.get('score'))
+                completeness_score = clamp_score(s.get('completeness'), c.get('score'))
+                shareability_score = clamp_score(s.get('shareability'), c.get('score'))
+                final = int(round(hook_score * 0.35 + emotion_score * 0.2 + completeness_score * 0.2 + shareability_score * 0.25))
+                judged2.append({
+                    **c,
+                    'hookScore': hook_score,
+                    'emotionScore': emotion_score,
+                    'completenessScore': completeness_score,
+                    'shareabilityScore': shareability_score,
+                    'score': final,
+                    'title': str(s.get('title') or c.get('title') or '')[:120],
+                    'hook': str(s.get('hookText') or c.get('hook') or '')[:300],
+                    'reason': str(s.get('reason') or c.get('reason') or '')[:400],
+                })
+            judged = judged2
+    except Exception as e:
+        log('judge failed: ' + safe_msg(e))
+        try:
+            insert('ai_logs', {'project_id': cfg['projectId'], 'model': 'judge', 'success': False, 'error': str(e)[:300]})
+        except Exception:
+            pass
+
+    # Smart trim
+    trimmed_judged = []
+    for c in judged:
+        tr = smart_trim_window(words, c['start'], c['end'])
+        start = tr['start']
+        end = tr['end']
+        if end - start > max_l + 2:
+            end = start + max_l
+        if end - start < max(8, min_l * 0.6):
+            start, end = c['start'], c['end']
+        trimmed_judged.append({**c, 'start': start, 'end': end})
+    judged = [c for c in trimmed_judged if c['end'] > c['start'] and c['end'] <= dur + 1]
+
+    judged.sort(key=lambda c: float(c.get('score') or 0), reverse=True)
+    picked = []
+    def bucket_count(cand):
+        b = int(((cand['start'] + cand['end']) / 2) // 600)
+        return sum(1 for p in picked if int(((p['start'] + p['end']) / 2) // 600) == b)
+    for c in judged:
+        if len(picked) >= int(cfg.get('maxClips') or 5):
+            break
+        clash = any((min(p['end'], c['end']) - max(p['start'], c['start'])) > 0.3 * min(p['end'] - p['start'], c['end'] - c['start']) for p in picked)
+        if clash:
+            continue
+        if bucket_count(c) >= 2:
+            continue
+        picked.append(c)
+    if len(picked) < min(2, int(cfg.get('maxClips') or 5)):
+        for c in judged:
+            if len(picked) >= int(cfg.get('maxClips') or 5):
+                break
+            if c in picked:
+                continue
+            clash = any((min(p['end'], c['end']) - max(p['start'], c['start'])) > 0.3 * min(p['end'] - p['start'], c['end'] - c['start']) for p in picked)
+            if not clash:
+                picked.append(c)
+    if not picked:
+        raise RuntimeError('The AI found no usable clips in this video')
+    clips = insert('clips', [{
+        'project_id': cfg['projectId'],
+        'start_seconds': c['start'],
+        'end_seconds': c['end'],
+        'score': clamp_score(c.get('score'), 50),
+        'title': str(c.get('title') or '')[:120],
+        'hook': str(c.get('hook') or '')[:300],
+        'reason': str(c.get('reason') or '')[:400],
+        'status': 'rendering',
+        'breakdown': {
+            'hook': clamp_score(c.get('hookScore'), c.get('score')),
+            'emotion': clamp_score(c.get('emotionScore'), c.get('score')),
+            'completeness': clamp_score(c.get('completenessScore'), c.get('score')),
+            'shareability': clamp_score(c.get('shareabilityScore'), c.get('score')),
+        },
+    } for c in picked])
+
+    # Post copy (best-effort)
+    step(60, 'Writing post copy', 'rendering')
+    for i, c in enumerate(clips):
+        try:
+            transcript_snip = ' '.join(s['t'] for s in segs if s['e'] > float(c['start_seconds']) and s['s'] < float(c['end_seconds']))[:700]
+            copy = llm(
+                f"Create post copy for this short clip. Return JSON {{\"tiktok\":{{\"title\":\"\",\"description\":\"\",\"hashtags\":[\"#...\"]}},\"youtube\":{{\"title\":\"\",\"description\":\"\",\"hashtags\":[\"#...\"]}},\"instagram\":{{\"title\":\"\",\"description\":\"\",\"hashtags\":[\"#...\"]}}}}. Keep titles punchy, descriptions 1-2 sentences, 5-10 relevant hashtags each.\nClip title: {c.get('title')}\nHook: {c.get('hook')}\nTranscript: {transcript_snip}",
+                system='You write viral social media post copy. Reply with ONLY valid JSON.',
+                tag='post-copy',
+                temperature=0.5,
+            )
+            patch('clips', 'id=eq.' + c['id'], {'post_copy': copy})
+            clips[i]['post_copy'] = copy
+        except Exception as e:
+            log('post copy failed: ' + safe_msg(e))
+
+    # Verify subtitles
+    subs_ok = verify_subtitles()
+    if not subs_ok:
+        log('Subtitles unavailable; rendering without burned-in captions')
+
+    # Ensure font dir exists for ASS fontsdir arg
+    ensure_dir('fonts')
+    try:
+        fr = requests.get('https://github.com/google/fonts/raw/main/ofl/anton/Anton-Regular.ttf', timeout=30)
+        if fr.ok:
+            Path('fonts/Anton-Regular.ttf').write_bytes(fr.content)
+    except Exception:
+        pass
+
+    for i, c in enumerate(clips):
+        step(65 + int(33 * i / max(1, len(clips))), f"Rendering clip {i+1} of {len(clips)}", 'rendering')
+        try:
+            out = f'clip_{i}.mp4'
+            cs = float(c['start_seconds'])
+            ce = float(c['end_seconds'])
+            cw = [w for w in words if float(w['s']) >= cs - 0.05 and float(w['e']) <= ce + 0.05]
+            render_clip(work_source, cs, ce, cw, c.get('hook') or '', options, out, i, subs_ok)
+
+            # upload
+            pth = cfg['userId'] + '/' + c['id'] + '.mp4'
+            with open(out, 'rb') as f:
+                up = requests.post(
+                    cfg['supabaseUrl'] + '/storage/v1/object/clips/' + pth,
+                    headers={
+                        'apikey': cfg['supabaseKey'],
+                        'Authorization': 'Bearer ' + cfg['jwt'],
+                        'Content-Type': 'video/mp4',
+                        'x-upsert': 'true',
+                    },
+                    data=f,
+                    timeout=300,
+                )
+            if not up.ok:
+                raise RuntimeError('Upload ' + str(up.status_code) + ': ' + up.text[:200])
+            patch('clips', 'id=eq.' + c['id'], {'status': 'ready', 'output_path': pth})
+            try:
+                os.remove(out)
+            except Exception:
+                pass
+        except Exception as e:
+            log('render failed for clip: ' + safe_msg(e))
+            try:
+                patch('clips', 'id=eq.' + c['id'], {'status': 'failed', 'reason': str(c.get('reason') or '') + ' [render failed: ' + str(e)[:200] + ']'})
+            except Exception:
+                pass
+
+    patch('jobs', 'id=eq.' + cfg['jobId'], {'status': 'done', 'progress': 100, 'stage': 'Done'})
+    patch('projects', 'id=eq.' + cfg['projectId'], {'status': 'done', 'error': trimmed_note})
+
+def stop_sandbox():
+    try:
+        requests.post(
+            cfg.get('appUrl', '') + '/api/stop',
+            headers={'Content-Type': 'application/json', 'Authorization': 'Bearer ' + cfg['jwt']},
+            json={'sandboxId': cfg.get('sandboxId')},
+            timeout=15,
+        )
+    except Exception:
+        pass
+
+if __name__ == '__main__':
+    try:
+        log('pipeline start')
+        log('project=' + str(cfg.get('projectId')) + ' job=' + str(cfg.get('jobId')))
+        main()
+        log('pipeline done')
+    except Exception as e:
+        msg = safe_msg(str(e) or repr(e))[:800]
+        detail = safe_msg(getattr(e, 'detail', '') or '')[:500]
+        full = msg + ((' | detail: ' + detail) if detail else '')
+        log('FATAL: ' + full)
+        try:
+            patch('jobs', 'id=eq.' + cfg['jobId'], {'status': 'failed', 'error': full})
+        except Exception:
+            pass
+        try:
+            patch('projects', 'id=eq.' + cfg['projectId'], {'status': 'failed', 'error': full})
+        except Exception:
+            pass
+    finally:
+        stop_sandbox()
+        time.sleep(0.5)

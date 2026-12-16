@@ -46,12 +46,20 @@ export async function POST(req) {
   const options = (project && project.options && typeof project.options === 'object') ? project.options : {};
 
   try {
-    const script = fs.readFileSync(path.join(process.cwd(), 'pipeline', 'pipeline.mjs'), 'utf8');
-    const sandbox = await Sandbox.create({
-      runtime: 'node22',
+    const script = fs.readFileSync(path.join(process.cwd(), 'pipeline', 'pipeline.py'), 'utf8');
+    const requirements = fs.readFileSync(path.join(process.cwd(), 'pipeline', 'requirements.txt'), 'utf8');
+    const snapshotId = (process.env.SANDBOX_SNAPSHOT_ID || '').trim();
+
+    const sandboxConfig = {
+      runtime: 'python3.13',
       timeout: 45 * 60 * 1000,
       resources: { vcpus: 4 },
-    });
+    };
+    if (snapshotId) {
+      sandboxConfig.source = { type: 'snapshot', snapshotId };
+    }
+
+    const sandbox = await Sandbox.create(sandboxConfig);
     const cfg = {
       supabaseUrl: process.env.NEXT_PUBLIC_SUPABASE_URL,
       supabaseKey: process.env.NEXT_PUBLIC_SUPABASE_PUBLISHABLE_KEY,
@@ -76,13 +84,36 @@ export async function POST(req) {
       ytCookies: process.env.YT_COOKIES || '',
       ytdlpProxy: process.env.YTDLP_PROXY || '',
     };
+
     await sandbox.writeFiles([
-      { path: 'pipeline.mjs', content: Buffer.from(script) },
+      { path: 'pipeline.py', content: Buffer.from(script) },
+      { path: 'requirements.txt', content: Buffer.from(requirements) },
       { path: 'job.json', content: Buffer.from(JSON.stringify(cfg)) },
     ]);
+
+    // Install deps (or verify if snapshot) then run pipeline.
+    // If ffmpeg has no subtitles filter, pipeline will fall back to no-captions rendering.
+    const bootstrap = [
+      'set -e',
+      'export PYTHONUNBUFFERED=1',
+      snapshotId ? 'echo "using snapshot"' : 'python3 -m pip install --upgrade pip >/tmp/pip.log 2>&1 && python3 -m pip install -r requirements.txt >>/tmp/pip.log 2>&1',
+      "python3 - <<'PY'",
+      "import imageio_ffmpeg, json, os",
+      "p=imageio_ffmpeg.get_ffmpeg_exe()",
+      "j=json.load(open('job.json'))",
+      "j['ffmpegPath']=p",
+      "# try to locate ffprobe next to ffmpeg or system ffprobe",
+      "fp=p.replace('ffmpeg','ffprobe')",
+      "j['ffprobePath']=fp if os.path.exists(fp) else (os.popen('which ffprobe').read().strip() or 'ffprobe')",
+      "open('job.json','w').write(json.dumps(j))",
+      "print('ffmpeg=',p)",
+      "PY",
+      'python3 pipeline.py >>run.log 2>&1',
+    ].join('\n');
+
     await sandbox.runCommand({
       cmd: 'bash',
-      args: ['-c', 'npm init -y >/dev/null 2>&1; npm i ffmpeg-static >install.log 2>&1; node pipeline.mjs >run.log 2>&1'],
+      args: ['-lc', bootstrap],
       detached: true,
     });
     await sb.from('jobs').update({ status: 'running', stage: 'Starting cloud worker', progress: 1 }).eq('id', jobId);

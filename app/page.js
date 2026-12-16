@@ -328,6 +328,7 @@ function NewProjectTab({ toast, onCreated, onGoLibrary }) {
   const [maxClips, setMaxClips] = useState(5);
   const [jumpCuts, setJumpCuts] = useState(false);
   const [hookOverlay, setHookOverlay] = useState(true);
+  const [smartReframe, setSmartReframe] = useState(true);
   const [captionStyle, setCaptionStyle] = useState('bold');
   const [busy, setBusy] = useState(false);
   const [pct, setPct] = useState(0);
@@ -375,7 +376,7 @@ function NewProjectTab({ toast, onCreated, onGoLibrary }) {
         src = v; title = v; type = ytRe.test(v) ? 'youtube' : 'url';
       }
 
-      const options = { jumpCuts, hookOverlay, captionStyle };
+      const options = { jumpCuts, hookOverlay, captionStyle, smartReframe };
       const { data: { user } } = await supabase.auth.getUser();
       // save settings
       await supabase.from('settings').upsert({ user_id: user.id, max_clips: Number(maxClips) || 5 }, { onConflict: 'user_id' });
@@ -488,6 +489,16 @@ function NewProjectTab({ toast, onCreated, onGoLibrary }) {
             </div>
             <label className='switch'>
               <input type='checkbox' checked={hookOverlay} onChange={(e) => setHookOverlay(e.target.checked)} />
+              <span className='slider' />
+            </label>
+          </div>
+          <div className='toggle-row'>
+            <div>
+              <div className='tlabel'>Smart reframe (face tracking)</div>
+              <div className='tdesc'>Follow the speaker with a 9:16 crop. Falls back to blurred background when no face is found.</div>
+            </div>
+            <label className='switch'>
+              <input type='checkbox' checked={smartReframe} onChange={(e) => setSmartReframe(e.target.checked)} />
               <span className='slider' />
             </label>
           </div>
