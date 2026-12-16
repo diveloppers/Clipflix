@@ -2,11 +2,14 @@ import json
 import os
 import re
 import shutil
+import struct
 import subprocess
 import sys
 import time
 import math
+import hashlib
 import threading
+import urllib.parse
 from pathlib import Path
 
 import requests
@@ -207,75 +210,82 @@ def head_info(url):
         log('HEAD check failed: ' + safe_msg(e))
         return {'content_type': '', 'size': None, 'status': 0}
 
+def blob_api_base():
+    return (os.environ.get('VERCEL_BLOB_API_URL') or 'https://vercel.com/api/blob').rstrip('/')
+
+def blob_headers(token, content_type=None):
+    # The read-write token is vercel_blob_rw_<storeId>_<secret>; the store id is
+    # required by the current Blob API for every control-plane request.
+    parts = str(token or '').split('_')
+    store_id = parts[2] if len(parts) > 2 else ''
+    headers = {
+        'authorization': 'Bearer ' + token,
+        'x-api-version': '13',
+        'x-vercel-blob-access': 'public',
+        'x-api-blob-request-id': store_id + ':' + str(int(time.time() * 1000)) + ':' + str(os.getpid()),
+    }
+    if store_id:
+        headers['x-vercel-blob-store-id'] = store_id
+    if content_type:
+        headers['x-content-type'] = content_type
+    return headers
+
+def blob_result(j, pathname):
+    url = j.get('url') if isinstance(j, dict) else None
+    if not url:
+        raise RuntimeError('Blob upload returned no URL: ' + str(j)[:300])
+    return {'url': url, 'pathname': (j.get('pathname') if isinstance(j, dict) else None) or pathname}
+
 def upload_to_blob(file_path, pathname, content_type='video/mp4'):
     token = cfg.get('blobToken') or os.environ.get('BLOB_READ_WRITE_TOKEN') or ''
     if not token:
-        raise RuntimeError('Missing BLOB_READ_WRITE_TOKEN for source upload')
+        raise RuntimeError('Missing BLOB_READ_WRITE_TOKEN for clip upload')
     size = os.path.getsize(file_path)
-    log(f'uploading source to blob: {pathname} ({size} bytes)')
-    # Try python SDK first (supports multipart for large files)
-    try:
-        from vercel.blob import BlobServiceOptions
-        from vercel.api import session as vercel_session
-        from vercel.blob.sync import put_blob
-        from vercel.blob import BlobCredentials
-        options = BlobServiceOptions(credentials_factory=lambda: BlobCredentials(token=token))
-        with vercel_session(service_options=[options]):
-            with open(file_path, 'rb') as f:
-                result = put_blob(pathname, f, access='public', content_length=size, content_type=content_type, add_random_suffix=True, allow_overwrite=False)
-        url = getattr(result, 'url', None) or (result.get('url') if isinstance(result, dict) else None)
-        if not url:
-            # try attribute access
-            url = result.url
-        log('blob upload complete: ' + str(url)[:120])
-        return {'url': url, 'pathname': getattr(result, 'pathname', pathname)}
-    except Exception as e:
-        log('python blob sdk upload failed, trying REST: ' + safe_msg(e))
-
-    # REST fallback: single PUT (works well up to ~500MB; for larger we chunk via multipart API)
-    # Multipart REST
+    log(f'uploading to blob: {pathname} ({size} bytes)')
+    # Use the documented Blob REST API directly. The Python SDK import used
+    # here previously raised ModuleNotFoundError before the REST fallback ran,
+    # and the fallback used obsolete x-upload-id / x-part-number headers.
     if size > 100 * 1024 * 1024:
         return upload_to_blob_multipart(file_path, pathname, content_type, token)
     return upload_to_blob_simple(file_path, pathname, content_type, token)
 
 def upload_to_blob_simple(file_path, pathname, content_type, token):
-    import urllib.parse
-    url = 'https://blob.vercel-storage.com/' + urllib.parse.quote(pathname, safe='/')
+    url = blob_api_base() + '?' + urllib.parse.urlencode({'pathname': pathname})
     headers = {
-        'authorization': 'Bearer ' + token,
-        'x-api-version': '7',
+        **blob_headers(token, content_type or 'application/octet-stream'),
         'x-add-random-suffix': '1',
-        'content-type': content_type or 'application/octet-stream',
+        'x-allow-overwrite': '0',
     }
     with open(file_path, 'rb') as f:
         r = requests.put(url, headers=headers, data=f, timeout=600)
     if not r.ok:
         raise RuntimeError('Blob upload failed: ' + str(r.status_code) + ' ' + r.text[:300])
-    j = r.json()
-    return {'url': j.get('url'), 'pathname': j.get('pathname') or pathname}
+    return blob_result(r.json(), pathname)
 
 def upload_to_blob_multipart(file_path, pathname, content_type, token):
-    import urllib.parse
-    # Vercel blob multipart: create -> upload parts -> complete
-    base = 'https://blob.vercel-storage.com/mpu'
-    headers = {
-        'authorization': 'Bearer ' + token,
-        'x-api-version': '7',
-        'content-type': content_type or 'application/octet-stream',
+    # Vercel Blob multipart: create -> upload parts -> complete, using the
+    # current x-mpu-* header names and /api/blob/mpu endpoint.
+    query = urllib.parse.urlencode({'pathname': pathname})
+    base = blob_api_base() + '/mpu?' + query
+    headers = blob_headers(token, content_type or 'application/octet-stream')
+    create_headers = {
+        **headers,
+        'x-mpu-action': 'create',
+        'x-add-random-suffix': '1',
+        'x-allow-overwrite': '0',
     }
-    pathname_enc = urllib.parse.quote(pathname, safe='/')
-    # create
-    r = requests.post(base + '/' + pathname_enc, headers={**headers, 'x-mpu-action': 'create', 'x-add-random-suffix': '1'}, timeout=60)
+    r = requests.post(base, headers=create_headers, timeout=60)
     if not r.ok:
-        # fallback to simple
+        # Some projects cannot use multipart; a single PUT still works up to
+        # Vercel's body limit, so keep that as a real fallback.
         log('mpu create failed, falling back to simple put: ' + r.text[:200])
         return upload_to_blob_simple(file_path, pathname, content_type, token)
-    j = r.json()
+    j = r.json() if r.text else {}
     upload_id = j.get('uploadId')
     key = j.get('key') or pathname
     if not upload_id:
         return upload_to_blob_simple(file_path, pathname, content_type, token)
-    part_size = 20 * 1024 * 1024
+    part_size = 8 * 1024 * 1024
     parts = []
     part_number = 1
     with open(file_path, 'rb') as f:
@@ -284,32 +294,41 @@ def upload_to_blob_multipart(file_path, pathname, content_type, token):
             if not chunk:
                 break
             pr = requests.post(
-                base + '/' + pathname_enc,
-                headers={**headers, 'x-mpu-action': 'upload', 'x-upload-id': upload_id, 'x-part-number': str(part_number), 'x-mpu-key': key},
+                base,
+                headers={
+                    **headers,
+                    'x-mpu-action': 'upload',
+                    'x-mpu-upload-id': upload_id,
+                    'x-mpu-part-number': str(part_number),
+                    'x-mpu-key': urllib.parse.quote(str(key), safe=''),
+                },
                 data=chunk,
                 timeout=300,
             )
             if not pr.ok:
-                # abort
-                try:
-                    requests.post(base + '/' + pathname_enc, headers={**headers, 'x-mpu-action': 'cancel', 'x-upload-id': upload_id, 'x-mpu-key': key}, timeout=30)
-                except Exception:
-                    pass
-                raise RuntimeError('Blob multipart upload failed part ' + str(part_number) + ': ' + pr.text[:200])
+                raise RuntimeError('Blob multipart upload failed part ' + str(part_number) + ': ' + pr.text[:300])
             pj = pr.json() if pr.text else {}
-            parts.append({'partNumber': part_number, 'etag': pj.get('etag') or pr.headers.get('etag') or ''})
+            etag = pj.get('etag') or pr.headers.get('etag') or pr.headers.get('ETag')
+            if not etag:
+                raise RuntimeError('Blob multipart upload part ' + str(part_number) + ' returned no etag: ' + pr.text[:200])
+            parts.append({'partNumber': part_number, 'etag': etag})
             log(f'uploaded part {part_number}')
             part_number += 1
     cr = requests.post(
-        base + '/' + pathname_enc,
-        headers={**headers, 'x-mpu-action': 'complete', 'x-upload-id': upload_id, 'x-mpu-key': key},
+        base,
+        headers={
+            **headers,
+            'content-type': 'application/json',
+            'x-mpu-action': 'complete',
+            'x-mpu-upload-id': upload_id,
+            'x-mpu-key': urllib.parse.quote(str(key), safe=''),
+        },
         json={'parts': parts},
         timeout=120,
     )
     if not cr.ok:
         raise RuntimeError('Blob multipart complete failed: ' + cr.text[:300])
-    cj = cr.json()
-    return {'url': cj.get('url'), 'pathname': cj.get('pathname') or key}
+    return blob_result(cr.json() if cr.text else {}, key)
 
 def download_source_to_local(url, out='source.mp4'):
     # if it's a blob url or http url
@@ -906,46 +925,20 @@ CJK_FONT_SOURCES = {
     'hangul': ('NotoSansKR-Bold.otf', 'https://raw.githubusercontent.com/notofonts/noto-cjk/main/Sans/OTF/Korean/NotoSansKR-Bold.otf'),
 }
 
+BUNDLED_FONT_SHA256 = {
+    'Anton-Regular.ttf': 'a4ba3a92350ebb031da0cb47630ac49eb265082ca1bc0450442f4a83ab947cab',
+    'NotoSans-Bold.ttf': '1df075a380fc7cb898acf64c1f7b3b4dd780de3caa860178bf929de35817a913',
+    'NotoSansArabic-Bold.ttf': '4e5462d2e8be880317b9f49b5b2da109ddb6a3563d91cc604b67f3535832a555',
+}
+# The name in the font's name table is what libass matches. Filenames such as
+# NotoSans-Bold.ttf must never be used as the ASS font family.
+BUNDLED_FONT_FAMILIES = {
+    'Anton-Regular.ttf': 'Anton',
+    'NotoSans-Bold.ttf': 'Noto Sans',
+    'NotoSansArabic-Bold.ttf': 'Noto Sans Arabic',
+}
+FONT_SHA256 = {**BUNDLED_FONT_SHA256, **(cfg.get('fontSha256') or {})}
 _FONT_FAMILY_CACHE = {}
-
-def font_family_name(path):
-    p = str(path)
-    if p in _FONT_FAMILY_CACHE:
-        return _FONT_FAMILY_CACHE[p]
-    name = None
-    try:
-        from fontTools.ttLib import TTFont
-        font = TTFont(p)
-        # prefer Typographic Family (nameID 16) then Family (1), English
-        candidates = []
-        for rec in font['name'].names:
-            if rec.nameID not in (16, 1):
-                continue
-            try:
-                val = rec.toUnicode().strip()
-            except Exception:
-                continue
-            if not val:
-                continue
-            # Prefer typographic family (16), then family (1); within those prefer
-            # Windows/Unicode English records. This yields the real family name
-            # libass matches (e.g. "Noto Sans Arabic"), not the file name.
-            english = rec.platformID == 3 and rec.langID in (0x409, 1033)
-            candidates.append((0 if rec.nameID == 16 else 1, 0 if english else 1, val))
-        if candidates:
-            candidates.sort(key=lambda c: (c[0], c[1]))
-            name = candidates[0][2]
-        font.close()
-        if name:
-            _FONT_FAMILY_CACHE[p] = name
-            return name
-    except Exception as e:
-        log('font family read failed for ' + p + ': ' + safe_msg(e))
-    if not name:
-        # fallback from filename
-        name = Path(p).stem.replace('-Bold', '').replace('-Regular', '').replace('_', ' ')
-    _FONT_FAMILY_CACHE[p] = name
-    return name
 
 def _is_ttf_or_otf(path):
     try:
@@ -954,9 +947,97 @@ def _is_ttf_or_otf(path):
     except Exception:
         return False
 
+def _decode_name(raw, platform_id, encoding_id):
+    for enc in ('utf-16-be', 'mac_roman', 'utf-8'):
+        try:
+            s = raw.decode(enc)
+            s = ''.join(ch for ch in s if ch >= ' ').strip()
+            if s:
+                return s
+        except Exception:
+            continue
+    return ''
+
+def _font_name_candidates(path):
+    """Read family names from a TTF/OTF name table without external deps."""
+    data = Path(path).read_bytes()
+    if len(data) < 12 or not _is_ttf_or_otf(path):
+        raise ValueError('not a TrueType/OpenType font')
+    num_tables = struct.unpack('>H', data[4:6])[0]
+    name_offset = None
+    name_length = 0
+    for i in range(num_tables):
+        pos = 12 + 16 * i
+        if pos + 16 > len(data):
+            break
+        tag, _, offset, length = struct.unpack('>4sIII', data[pos:pos + 16])
+        if tag == b'name':
+            name_offset, name_length = offset, length
+            break
+    if name_offset is None or name_offset + 6 > len(data):
+        raise ValueError('font has no name table')
+    fmt, count, string_offset = struct.unpack('>HHH', data[name_offset:name_offset + 6])
+    if fmt not in (0, 1):
+        raise ValueError('unsupported font name table format')
+    table_end = min(len(data), name_offset + max(name_length, 6 + 12 * count))
+    candidates = []
+    for i in range(count):
+        rec = name_offset + 6 + 12 * i
+        if rec + 12 > table_end:
+            break
+        platform_id, encoding_id, lang_id, name_id, length, off = struct.unpack('>HHHHHH', data[rec:rec + 12])
+        if name_id not in (16, 1):
+            continue
+        start = name_offset + string_offset + off
+        end = min(start + length, len(data))
+        if start >= end:
+            continue
+        val = _decode_name(data[start:end], platform_id, encoding_id)
+        if not val:
+            continue
+        # Prefer typographic family (16), then family (1); within those prefer
+        # Windows/Unicode English records. This yields the real family libass
+        # matches (e.g. "Noto Sans Arabic"), not the file name.
+        english = platform_id == 3 and lang_id in (0x409, 1033)
+        candidates.append((0 if name_id == 16 else 1, 0 if english else 1, val))
+    if not candidates:
+        raise ValueError('font name table has no family name')
+    candidates.sort(key=lambda c: (c[0], c[1]))
+    return candidates
+
+def font_family_name(path):
+    p = str(path)
+    if p in _FONT_FAMILY_CACHE:
+        return _FONT_FAMILY_CACHE[p]
+    name = None
+    try:
+        name = _font_name_candidates(p)[0][2]
+    except Exception as e:
+        log('font family read failed for ' + p + ': ' + safe_msg(e))
+    if not name:
+        name = BUNDLED_FONT_FAMILIES.get(Path(p).name) or Path(p).stem.replace('-Bold', '').replace('-Regular', '').replace('_', ' ')
+    _FONT_FAMILY_CACHE[p] = name
+    return name
+
+def font_file_valid(path):
+    p = Path(path)
+    if not p.exists() or p.stat().st_size < 10000 or not _is_ttf_or_otf(p):
+        return False
+    expected = FONT_SHA256.get(p.name)
+    if expected:
+        got = hashlib.sha256(p.read_bytes()).hexdigest()
+        if got != expected:
+            log('font failed checksum: ' + p.name + ' got=' + got[:16] + ' expected=' + expected[:16])
+            return False
+    try:
+        return bool(_font_name_candidates(p))
+    except Exception as e:
+        log('font validation failed for ' + p.name + ': ' + safe_msg(e))
+        return False
+
 def ensure_font_file(filename, url=None):
     p = FONT_DIR / filename
-    if p.exists() and p.stat().st_size > 10000 and _is_ttf_or_otf(p):
+    if font_file_valid(p):
         return p
     if not url:
         return p if p.exists() else None
@@ -965,12 +1046,11 @@ def ensure_font_file(filename, url=None):
         r = requests.get(url, timeout=60)
         if r.ok and len(r.content) > 10000:
             p.write_bytes(r.content)
-            if _is_ttf_or_otf(p):
+            if font_file_valid(p):
                 return p
-            else:
-                log('downloaded font has bad signature: ' + filename)
-                try: p.unlink()
-                except Exception: pass
+            log('downloaded font is not a usable font: ' + filename)
+            try: p.unlink()
+            except Exception: pass
         else:
             log('font download failed: ' + filename + ' status=' + str(r.status_code))
     except Exception as e:
@@ -1039,7 +1119,7 @@ def resolve_font_for_script(script, style='bold'):
     if script == 'latin' and style == 'bold':
         fname = BUNDLED_FONT_FILES.get('latin_display')
         p = FONT_DIR / fname if fname else None
-        if p and p.exists() and _is_ttf_or_otf(p):
+        if p and font_file_valid(p):
             return p, font_family_name(p)
         # fallback to Noto Sans Bold
     # bundled / mapped fonts
@@ -1459,15 +1539,13 @@ def verify_subtitles():
     if not has_subtitles_filter():
         return False, 'ffmpeg subtitles filter (libass) is not available in this runtime'
     ensure_dir('fonts')
-    # Bundled fonts are written into the sandbox by the /api/start route.
-    # Confirm they actually arrived in the directory we pass as fontsdir.
-    latin = ensure_font_file(BUNDLED_FONT_FILES['latin'])
-    arabic = ensure_font_file(BUNDLED_FONT_FILES['arabic'])
-    if not latin or not arabic or not _is_ttf_or_otf(latin or '') or not _is_ttf_or_otf(arabic or ''):
-        missing = []
-        if not latin or not _is_ttf_or_otf(latin or ''): missing.append(BUNDLED_FONT_FILES['latin'])
-        if not arabic or not _is_ttf_or_otf(arabic or ''): missing.append(BUNDLED_FONT_FILES['arabic'])
-        return False, 'Missing caption font files in sandbox fonts dir: ' + ', '.join(missing)
+    # Every bundled font is checked: a downloaded HTML page or corrupted file
+    # must be rejected before libass is asked to use it.
+    for name in BUNDLED_FONT_SHA256:
+        if not font_file_valid(FONT_DIR / name):
+            return False, 'Bundled caption font is missing or invalid: ' + name
+    latin = FONT_DIR / BUNDLED_FONT_FILES['latin']
+    arabic = FONT_DIR / BUNDLED_FONT_FILES['arabic']
 
     # If shaping support is missing, try better ffmpeg before testing
     shaped = ffmpeg_has_libass_shaping()
@@ -1496,12 +1574,14 @@ Dialogue: 0,0:00:00.00,0:00:01.00,Arabic,,0,0,0,,مرحبا بالعالم
     Path(test_ass).write_text(ass_text, encoding='utf-8')
     try:
         fontsdir = fonts_dir_arg()
-        cmd = [ffmpeg_bin(), '-y', '-f', 'lavfi', '-i', 'color=size=1080x1920:rate=30:color=black',
-               '-vf', f"subtitles={escape_filter_path(test_ass)}:fontsdir={fontsdir}", '-t', '1', '-frames:v', '30', 'test_caption.mp4']
+        cmd = [ffmpeg_bin(), '-hide_banner', '-loglevel', 'verbose', '-y',
+               '-f', 'lavfi', '-i', 'color=size=1080x1920:rate=30:color=black',
+               '-vf', f"subtitles={escape_filter_path(test_ass)}:fontsdir={fontsdir}",
+               '-t', '1', '-frames:v', '30', 'test_caption.mp4']
         code, out, err = run_cmd(cmd, capture=True, timeout=60)
         log_text = ((err or '') + '\n' + (out or ''))
         if code != 0 or not os.path.exists('test_caption.mp4'):
-            return False, 'Caption self-test render failed: ' + safe_msg(log_text[-500:])
+            return False, 'Caption self-test render failed: ' + safe_msg(log_text[-600:])
         # Only look at libass/subtitle-filter lines. Normal libx264 output (and
         # generic "failed"/"not found" elsewhere) must not disable captions.
         font_lines = [ln for ln in log_text.splitlines()
@@ -1513,21 +1593,21 @@ Dialogue: 0,0:00:00.00,0:00:01.00,Arabic,,0,0,0,,مرحبا بالعالم
                        'could not load font'):
             if marker in font_log:
                 hard.append(marker)
-        # A fontselect line is informational when it maps a font ("-> ...").
-        # It is a failure only when libass explicitly reports a failed selection.
-        for ln in font_lines:
-            low = ln.lower()
-            if 'fontselect' in low and '->' not in low and any(
-                    w in low for w in ('failed', 'not found', 'no usable')):
-                hard.append('fontselect warning')
+        select_lines = [ln.lower() for ln in font_lines if 'fontselect' in ln.lower()]
+        if select_lines:
+            for family in (latin_family, arabic_family):
+                key = '(' + family.lower() + ','
+                matched = [ln for ln in select_lines if key in ln and '->' in ln]
+                if not matched or any('dejavu' in ln or 'not found' in ln for ln in matched):
+                    hard.append(f'{family} did not resolve to its bundled font')
         if hard:
-            return False, 'Caption self-test found font/glyph warnings: ' + ', '.join(sorted(set(hard))) + ' | ' + safe_msg('\n'.join(font_lines[-6:]))
+            return False, 'Caption self-test found font/glyph warnings: ' + ', '.join(sorted(set(hard))) + ' | ' + safe_msg('\n'.join(font_lines[-8:]))
         # Render an actual frame and inspect it when debugging is enabled.
         if os.environ.get('CAPTION_DEBUG_FRAME'):
             run_cmd([ffmpeg_bin(), '-y', '-i', 'test_caption.mp4', '-frames:v', '1', 'test_caption.png'], capture=True, timeout=60)
         if os.path.getsize('test_caption.mp4') < 1000:
             return False, 'Caption self-test produced an empty output file'
-        log('caption self-test passed (Arabic+Latin)')
+        log(f'caption self-test passed (Arabic+Latin), fontsdir={fontsdir}')
         return True, ''
     except Exception as e:
         return False, 'Caption self-test error: ' + safe_msg(e)
@@ -1558,7 +1638,7 @@ def escape_filter_path(p):
     # escape for ffmpeg filter argument
     return p.replace('\\', '\\\\').replace(':', '\\:').replace("'", "\\'")
 
-def render_stitch_clip(source, segments, words, hook_text, options, out_name, idx, subs_ok, fmt='9:16', caption_state=None, caption_words=None):
+def render_stitch_clip(source, segments, words, hook_text, options, out_name, idx, subs_ok, fmt='9:16', caption_state=None, caption_words=None, _retry_no_subs=False):
     # segments: [{s,e}, ...] in source timeline
     spec = FORMAT_SPECS.get(fmt, FORMAT_SPECS['9:16'])
     out_w, out_h = spec['w'], spec['h']
@@ -1568,6 +1648,9 @@ def render_stitch_clip(source, segments, words, hook_text, options, out_name, id
         smart_reframe = False
     caption_state = caption_state or {}
     caption_words = caption_words if caption_words is not None else words
+    _subs_requested = bool(subs_ok)
+    if _retry_no_subs:
+        subs_ok = False
     segs_clean = []
     for sg in segments:
         ss = float(sg.get('s', 0)); ee = float(sg.get('e', 0))
@@ -1764,62 +1847,68 @@ def render_clip(source, cs, ce, words, hook_text, options, out_name, idx, subs_o
             crop_expr_rel = None
 
     def run_render(segs_to_render, ass_words, label=''):
-        ass_name = None
-        if use_subs:
-            ass_name = write_ass(ass_words, label)
-        sub_filter = ''
-        if use_subs and ass_name:
-            sub_filter = f",subtitles={escape_filter_path(ass_name)}:fontsdir={fonts_dir_arg()}"
+        def _build_and_run(with_subs):
+            ass_name = None
+            sub_filter = ''
+            if with_subs and use_subs:
+                ass_name = write_ass(ass_words, label)
+                sub_filter = f",subtitles={escape_filter_path(ass_name)}:fontsdir={fonts_dir_arg()}"
 
-        if not segs_to_render:
-            local_crop = crop_expr_rel
-            if fmt == '16:9':
-                base = plain_landscape_filter('[0:v]')
+            if not segs_to_render:
+                local_crop = crop_expr_rel
+                if fmt == '16:9':
+                    base = plain_landscape_filter('[0:v]')
+                else:
+                    base = smart_filter('[0:v]', local_crop) if (smart_reframe and local_crop) else blur_bg_filter('[0:v]')
+                fg = base + (sub_filter + '[v]' if sub_filter else '[v]')
+                cmd = [ffmpeg_bin(), '-y', '-ss', str(cs), '-t', str(ce - cs), '-i', source,
+                       '-filter_complex', fg, '-map', '[v]', '-map', '0:a?',
+                       '-c:v', 'libx264', '-preset', 'superfast', '-crf', '23', '-maxrate', '4500k', '-bufsize', '9000k', '-pix_fmt', 'yuv420p',
+                       '-c:a', 'aac', '-b:a', '128k', '-movflags', '+faststart', out_name]
+                return run_cmd(cmd, capture=True)
+
+            parts_v = []
+            parts_a = []
+            fc = ''
+            for n, seg in enumerate(segs_to_render):
+                ss = f"{seg['s']:.3f}"
+                to = f"{seg['e']:.3f}"
+                if fmt == '16:9':
+                    vchain = f"[0:v]trim=start={ss}:end={to},setpts=PTS-STARTPTS,scale={out_w}:{out_h}:force_original_aspect_ratio=increase,crop={out_w}:{out_h}[{n}v]"
+                elif smart_reframe and crop_expr_abs:
+                    vchain = f"[0:v]{crop_expr_abs},trim=start={ss}:end={to},setpts=PTS-STARTPTS,scale={out_w}:{out_h}:force_original_aspect_ratio=increase,crop={out_w}:{out_h}[{n}v]"
+                else:
+                    small_w = max(2, int(out_w * 0.2) // 2 * 2)
+                    small_h = max(2, int(out_h * 0.2) // 2 * 2)
+                    vchain = (
+                        f"[0:v]trim=start={ss}:end={to},setpts=PTS-STARTPTS,split=2[{n}a][{n}b];"
+                        f"[{n}a]scale={small_w}:{small_h}:force_original_aspect_ratio=increase,crop={small_w}:{small_h},boxblur=6:2,scale={out_w}:{out_h}[{n}bg];"
+                        f"[{n}b]scale={out_w}:{out_h}:force_original_aspect_ratio=decrease[{n}fg];"
+                        f"[{n}bg][{n}fg]overlay=(W-w)/2:(H-h)/2[{n}v]"
+                    )
+                achain = f"[0:a]atrim=start={ss}:end={to},asetpts=PTS-STARTPTS[{n}aout]"
+                fc += vchain + ';' + achain + ';'
+                parts_v.append(f'[{n}v]')
+                parts_a.append(f'[{n}aout]')
+            fc += ''.join(parts_v) + ''.join(parts_a) + f"concat=n={len(segs_to_render)}:v=1:a=1[cv][ca];"
+            if sub_filter:
+                fc += f"[cv]{sub_filter.lstrip(',')}[v]"
             else:
-                base = smart_filter('[0:v]', local_crop) if (smart_reframe and local_crop) else blur_bg_filter('[0:v]')
-            fg = base + (sub_filter + '[v]' if sub_filter else '[v]')
-            cmd = [ffmpeg_bin(), '-y', '-ss', str(cs), '-t', str(ce - cs), '-i', source,
-                   '-filter_complex', fg, '-map', '[v]', '-map', '0:a?',
+                fc += "[cv]null[v]"
+            cmd = [ffmpeg_bin(), '-y', '-i', source, '-filter_complex', fc,
+                   '-map', '[v]', '-map', '[ca]',
                    '-c:v', 'libx264', '-preset', 'superfast', '-crf', '23', '-maxrate', '4500k', '-bufsize', '9000k', '-pix_fmt', 'yuv420p',
                    '-c:a', 'aac', '-b:a', '128k', '-movflags', '+faststart', out_name]
-            code, out, err = run_cmd(cmd, capture=True)
-            if code != 0:
-                raise RuntimeError((err or out)[-800:])
-            return
+            return run_cmd(cmd, capture=True)
 
-        parts_v = []
-        parts_a = []
-        fc = ''
-        for n, seg in enumerate(segs_to_render):
-            ss = f"{seg['s']:.3f}"
-            to = f"{seg['e']:.3f}"
-            if fmt == '16:9':
-                vchain = f"[0:v]trim=start={ss}:end={to},setpts=PTS-STARTPTS,scale={out_w}:{out_h}:force_original_aspect_ratio=increase,crop={out_w}:{out_h}[{n}v]"
-            elif smart_reframe and crop_expr_abs:
-                vchain = f"[0:v]{crop_expr_abs},trim=start={ss}:end={to},setpts=PTS-STARTPTS,scale={out_w}:{out_h}:force_original_aspect_ratio=increase,crop={out_w}:{out_h}[{n}v]"
-            else:
-                small_w = max(2, int(out_w * 0.2) // 2 * 2)
-                small_h = max(2, int(out_h * 0.2) // 2 * 2)
-                vchain = (
-                    f"[0:v]trim=start={ss}:end={to},setpts=PTS-STARTPTS,split=2[{n}a][{n}b];"
-                    f"[{n}a]scale={small_w}:{small_h}:force_original_aspect_ratio=increase,crop={small_w}:{small_h},boxblur=6:2,scale={out_w}:{out_h}[{n}bg];"
-                    f"[{n}b]scale={out_w}:{out_h}:force_original_aspect_ratio=decrease[{n}fg];"
-                    f"[{n}bg][{n}fg]overlay=(W-w)/2:(H-h)/2[{n}v]"
-                )
-            achain = f"[0:a]atrim=start={ss}:end={to},asetpts=PTS-STARTPTS[{n}aout]"
-            fc += vchain + ';' + achain + ';'
-            parts_v.append(f'[{n}v]')
-            parts_a.append(f'[{n}aout]')
-        fc += ''.join(parts_v) + ''.join(parts_a) + f"concat=n={len(segs_to_render)}:v=1:a=1[cv][ca];"
-        if sub_filter:
-            fc += f"[cv]{sub_filter.lstrip(',')}[v]"
-        else:
-            fc += "[cv]null[v]"
-        cmd = [ffmpeg_bin(), '-y', '-i', source, '-filter_complex', fc,
-               '-map', '[v]', '-map', '[ca]',
-               '-c:v', 'libx264', '-preset', 'superfast', '-crf', '23', '-maxrate', '4500k', '-bufsize', '9000k', '-pix_fmt', 'yuv420p',
-               '-c:a', 'aac', '-b:a', '128k', '-movflags', '+faststart', out_name]
-        code, out, err = run_cmd(cmd, capture=True)
+        code, out, err = _build_and_run(True)
+        if code != 0 and use_subs:
+            warn = f"Caption render failed for clip {idx+1} ({fmt}); retrying without captions: {safe_msg((err or out)[-300:])}"
+            log(warn)
+            caption_state.setdefault('warnings', []).append(warn[:500])
+            try: os.remove(out_name)
+            except Exception: pass
+            code, out, err = _build_and_run(False)
         if code != 0:
             raise RuntimeError((err or out)[-800:])
 
@@ -2255,13 +2344,18 @@ def generate_main():
     long_min_l, long_max_l = 600.0, 900.0
     try:
         parts_ll = [float(x) for x in long_length.split('-') if x.strip()]
-        if len(parts_ll) == 2:
+        if len(parts_ll) == 2 and parts_ll[1] >= parts_ll[0] > 0:
             long_min_l, long_max_l = parts_ll[0] * 60, parts_ll[1] * 60
     except Exception:
         long_min_l, long_max_l = 600.0, 900.0
     if output_type == 'long_cut':
-        # For long cut we still gather candidates (used by highlights mode) but selection differs.
-        pass
+        if dur + 1 < long_min_l:
+            raise RuntimeError(
+                f'Long form needs at least {int(long_min_l // 60)} minutes of source video '
+                f'(this source is {int(dur // 60)} minutes).'
+            )
+        # Long cuts are landscape only. This also protects older saved projects.
+        cfg['outputFormats'] = ['16:9']
     win = 900
     ov = 60
     cands = []
@@ -2421,17 +2515,31 @@ def generate_main():
                     enn = near(float(c.get('end')), 'e')
                 except Exception:
                     continue
-                if enn - stt > long_max_l + 30:
-                    enn = stt + long_max_l
-                if enn - stt < long_min_l * 0.7:
-                    continue
                 if stt < 0: stt = 0.0
                 if enn > dur: enn = dur
-                if enn - stt < 60:
+                if enn <= stt:
                     continue
+                if enn - stt > long_max_l:
+                    enn = stt + long_max_l
+                # A long cut must be at least the selected minimum (10 minutes
+                # by default); never render a short clip in long-form mode.
+                if enn - stt < long_min_l:
+                    enn = min(dur, stt + long_min_l)
+                    if enn - stt < long_min_l:
+                        stt = max(0.0, enn - long_min_l)
+                    if enn - stt < long_min_l:
+                        continue
                 # snap boundaries to sentence-ish ends using nearby segment boundaries
                 stt = near(stt, 's')
                 enn = near(enn, 'e')
+                if enn - stt > long_max_l:
+                    enn = stt + long_max_l
+                if enn - stt < long_min_l:
+                    enn = min(dur, stt + long_min_l)
+                    if enn - stt < long_min_l:
+                        stt = max(0.0, enn - long_min_l)
+                if enn - stt < long_min_l or enn - stt > long_max_l:
+                    continue
                 cand_long.append({**c, 'start': stt, 'end': enn})
             # pass 2 judging
             if cand_long:
@@ -2461,13 +2569,12 @@ def generate_main():
         except Exception as e:
             log('long cut selection failed: ' + safe_msg(e))
         if not picked:
-            # fallback: use full middle segment
-            stt = max(0.0, dur * 0.1)
-            enn = min(dur, stt + long_max_l)
-            if enn - stt < 60 and dur > 60:
+            # fallback: one continuous window inside the chosen 10-15 min range
+            enn = min(dur, long_max_l)
+            stt = max(0.0, enn - long_min_l)
+            if enn - stt < long_min_l:
                 stt, enn = 0.0, min(dur, long_max_l)
-            if enn - stt >= 30:
-                picked = [{'start': stt, 'end': enn, 'score': 60, 'hookScore':60,'emotionScore':60,'completenessScore':60,'shareabilityScore':60,'title':'Best segment','hook':'','reason':'Fallback best segment'}]
+            picked = [{'start': stt, 'end': enn, 'score': 60, 'hookScore':60,'emotionScore':60,'completenessScore':60,'shareabilityScore':60,'title':'Best segment','hook':'','reason':'Fallback best segment'}]
 
     elif output_type == 'long_cut' and long_mode == 'highlights_reel':
         step(58, 'Building highlights reel', 'analyzing')
@@ -2478,35 +2585,49 @@ def generate_main():
         source_candidates = sorted(source_candidates, key=lambda c: c['start'])
         reel = []
         total = 0.0
-        target = long_max_l
-        min_target = long_min_l
-        for c in source_candidates:
-            dur_c = max(0, c['end'] - c['start'])
+        # Target the shortest allowed long cut so a 10-15 min choice stays
+        # inside the range and doesn't render an unnecessary 15 min file.
+        target = long_min_l
+
+        def add_reel_candidate(c, check_overlap=True):
+            nonlocal total, reel
+            dur_c = max(0.0, float(c['end']) - float(c['start']))
             if dur_c < 3:
-                continue
-            # avoid overlap
-            if reel and c['start'] < reel[-1]['end'] - 1:
-                continue
-            reel.append(c)
-            total += dur_c
-            if total >= target:
+                return False
+            if check_overlap and reel and float(c['start']) < float(reel[-1]['end']) - 1:
+                return False
+            remaining = long_max_l - total
+            if remaining <= 0:
+                return False
+            use = min(dur_c, remaining)
+            if use < 1:
+                return False
+            reel.append({**c, 'start': float(c['start']), 'end': float(c['start']) + use})
+            total += use
+            return True
+
+        for c in source_candidates:
+            if add_reel_candidate(c) and total >= target:
                 break
         # if too short, relax overlap rule
-        if total < min_target:
+        if total < long_min_l:
             reel = []
             total = 0.0
             for c in source_candidates:
-                dur_c = max(0, c['end'] - c['start'])
-                if dur_c < 3:
-                    continue
-                reel.append(c)
-                total += dur_c
-                if total >= target:
+                if add_reel_candidate(c, check_overlap=False) and total >= target:
                     break
-        if not reel:
-            # fallback: single window
-            stt = 0.0; enn = min(dur, long_max_l)
-            reel = [{'start': stt, 'end': enn, 'score': 60, 'hookScore':60,'emotionScore':60,'completenessScore':60,'shareabilityScore':60,'title':'Highlights reel','hook':'','reason':'Fallback highlights reel'}]
+        if total < long_min_l or not reel:
+            # fallback: one continuous window in the selected range
+            reel = []
+            total = 0.0
+            enn = min(dur, long_max_l)
+            stt = max(0.0, enn - long_min_l)
+            if enn - stt < long_min_l:
+                stt, enn = 0.0, min(dur, long_max_l)
+            add_reel_candidate({'start': stt, 'end': enn, 'score': 60, 'hookScore':60,
+                                'emotionScore':60, 'completenessScore':60,
+                                'shareabilityScore':60, 'title':'Highlights reel',
+                                'hook':'', 'reason':'Fallback highlights reel'}, check_overlap=False)
         # Represent as one clip with stitch plan
         best_title = 'Highlights reel'
         best_hook = ''
@@ -2643,6 +2764,7 @@ def generate_main():
     TIMINGS['renders'] = []
     ready_count = 0
     failed_count = 0
+    failed_errors = []
     for i, c in enumerate(clips):
         try:
             cs = float(c['start_seconds'])
@@ -2660,10 +2782,25 @@ def generate_main():
                 out = f'clip_{i}_{safe_fmt}.mp4'
                 stitch = stitch_plans.get(i)
                 t_r = time.time()
-                if stitch:
-                    render_stitch_clip(work_source, stitch, cw, c.get('hook') or '', options, out, i, subs_ok, fmt=fmt, caption_state=caption_state, caption_words=(cw_caps if cw_caps else cw))
-                else:
-                    render_clip(work_source, cs, ce, cw, c.get('hook') or '', options, out, i, subs_ok, fmt=fmt, caption_state=caption_state, caption_words=(cw_caps if cw_caps else cw))
+                render_words = cw_caps if cw_caps else cw
+                try:
+                    if stitch:
+                        render_stitch_clip(work_source, stitch, cw, c.get('hook') or '', options, out, i, subs_ok, fmt=fmt, caption_state=caption_state, caption_words=render_words)
+                    else:
+                        render_clip(work_source, cs, ce, cw, c.get('hook') or '', options, out, i, subs_ok, fmt=fmt, caption_state=caption_state, caption_words=render_words)
+                except Exception as render_err:
+                    # Captions are decoration: a caption failure must never fail the clip.
+                    if not subs_ok:
+                        raise
+                    warn = f"Caption render failed for clip {i+1} ({fmt}); retrying without captions: {safe_msg(render_err)[:300]}"
+                    log(warn)
+                    caption_state.setdefault('warnings', []).append(warn[:500])
+                    try: os.remove(out)
+                    except Exception: pass
+                    if stitch:
+                        render_stitch_clip(work_source, stitch, cw, c.get('hook') or '', options, out, i, False, fmt=fmt, caption_state=caption_state, caption_words=render_words)
+                    else:
+                        render_clip(work_source, cs, ce, cw, c.get('hook') or '', options, out, i, False, fmt=fmt, caption_state=caption_state, caption_words=render_words)
                 render_ms_total += int((time.time() - t_r) * 1000)
                 pth = cfg['userId'] + '/' + c['id'] + '_' + safe_fmt + '.mp4'
                 file_size = os.path.getsize(out) if os.path.exists(out) else 0
@@ -2764,7 +2901,8 @@ def generate_main():
             ready_count += 1
         except Exception as e:
             failed_count += 1
-            err_msg = safe_msg(e)[:500]
+            err_msg = safe_msg(e)[:800]
+            failed_errors.append('Clip ' + str(i + 1) + ' (' + ', '.join(output_formats) + '): ' + err_msg)
             log('render failed for clip: ' + err_msg)
             try:
                 patch('clips', 'id=eq.' + c['id'], {'status': 'failed', 'error': err_msg})
@@ -2789,7 +2927,7 @@ def generate_main():
             merged.append(mm)
     final_warning = ' | '.join(merged)[:1000] if merged else None
 
-    finalize_run(ready_count, failed_count, final_warning)
+    finalize_run(ready_count, failed_count, final_warning, failed_errors)
 
 def mark_clip_ready(clip_id, patch_body):
     """Save a ready clip; optional fields (thumbnails etc.) must never fail it."""
@@ -2808,18 +2946,27 @@ def mark_clip_ready(clip_id, patch_body):
                 attempt.pop(k, None)
             optional = []
 
-def finalize_run(ready_count, failed_count, final_warning=None):
+def finalize_run(ready_count, failed_count, final_warning=None, failed_errors=None):
     """A run with zero ready clips is a failure, even if the worker itself finished."""
+    failed_errors = [str(x or '').strip() for x in (failed_errors or []) if str(x or '').strip()]
     if ready_count <= 0:
-        fail_msg = 'No clips were ready. Please retry.'
+        if failed_errors:
+            fail_msg = failed_errors[0][:500]
+            if len(failed_errors) > 1:
+                fail_msg += ' | detail: ' + ' || '.join(failed_errors)[:1500]
+        else:
+            fail_msg = 'No clips were ready. Please retry.'
         if final_warning:
-            fail_msg = (fail_msg + ' ' + final_warning)[:1000]
+            fail_msg = (fail_msg + ' | detail: ' + final_warning)[:2000]
         patch('jobs', 'id=eq.' + cfg['jobId'], {'status': 'failed', 'progress': 100, 'stage': 'Failed', 'error': fail_msg})
         patch('projects', 'id=eq.' + cfg['projectId'], {'status': 'failed', 'error': fail_msg})
         return
     if failed_count > 0:
         note = f'{ready_count} clip(s) ready, {failed_count} failed.'
-        final_warning = ((final_warning + ' | ' + note) if final_warning else note)[:1000]
+        final_warning = ((final_warning + ' | ' + note) if final_warning else note)
+        if failed_errors:
+            final_warning += ' | detail: ' + ' || '.join(failed_errors)
+        final_warning = final_warning[:2000]
     patch('jobs', 'id=eq.' + cfg['jobId'], {'status': 'done', 'progress': 100, 'stage': 'Done'})
     patch('projects', 'id=eq.' + cfg['projectId'], {'status': 'done', 'error': final_warning})
 
