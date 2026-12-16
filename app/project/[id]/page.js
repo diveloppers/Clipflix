@@ -45,6 +45,25 @@ function fmtEta(job) {
   return 'About ' + mins + ' min left';
 }
 
+function friendlyErr(raw) {
+  const s = String(raw || '').trim();
+  if (!s) return 'Something went wrong. Please try again.';
+  const lower = s.toLowerCase();
+  if (lower.includes('unsupported language') || lower.includes('invalid language')) return 'The selected language was not supported. Please retry.';
+  if (lower.includes('groq') && lower.includes('429')) return 'Transcription is busy right now. Please retry in a moment.';
+  if (lower.includes('groq') && lower.includes('401')) return 'Transcription key is invalid. Check GROQ_API_KEY in Vercel.';
+  if (lower.includes('youtube blocked')) return 'YouTube blocked the cloud download. Use “Download on my phone” on the New project screen.';
+  if (lower.includes('not signed in')) return 'Your session expired. Please sign in again.';
+  if (lower.includes('another job is already running')) return 'Another job is already running. Wait for it to finish, then retry.';
+  if (lower.includes('missing groq_api_key')) return 'Missing GROQ_API_KEY in Vercel settings.';
+  if (lower.includes('missing openrouter') || lower.includes('deepseek_api_key')) return 'Missing AI key in Vercel settings.';
+  if (lower.includes('no speech found')) return 'No speech was detected in this video.';
+  if (lower.includes('could not start cloud worker')) return 'Could not start the cloud worker. Please retry.';
+  const main = s.split(' | detail:')[0].trim();
+  if ((main.startsWith('{') || main.startsWith('[')) && main.length > 140) return 'Something went wrong while processing this project.';
+  return main.length > 200 ? main.slice(0, 197) + '...' : main;
+}
+
 export default function ProjectPage() {
   const params = useParams();
   const id = params?.id;
@@ -284,16 +303,14 @@ export default function ProjectPage() {
               )}
               {project.error && (
                 <div className={project.status === 'failed' ? 'err' : 'warn'} style={{ marginTop: 10 }}>
-                  <div>{String(project.error).split(' | detail:')[0]}</div>
-                  {String(project.error).includes(' | detail:') && (
-                    <details style={{ marginTop: 4 }}>
-                      <summary style={{ cursor: 'pointer' }}>Details</summary>
-                      <div style={{ whiteSpace: 'pre-wrap', marginTop: 4, fontSize: 12, opacity: 0.9 }}>{String(project.error).split(' | detail:').slice(1).join(' | detail:')}</div>
-                    </details>
-                  )}
+                  <div>{friendlyErr(project.error)}</div>
+                  <details style={{ marginTop: 6 }}>
+                    <summary style={{ cursor: 'pointer', color: '#cfcfd6' }}>Show details</summary>
+                    <div style={{ whiteSpace: 'pre-wrap', marginTop: 6, fontSize: 12, opacity: 0.9, wordBreak: 'break-word' }}>{String(project.error)}</div>
+                  </details>
                 </div>
               )}
-              {err && <p className='err'>{err}</p>}
+              {err && <div className='err'><div>{friendlyErr(err)}</div><details style={{ marginTop: 6 }}><summary style={{ cursor: 'pointer', color: '#cfcfd6' }}>Show details</summary><div style={{ whiteSpace: 'pre-wrap', marginTop: 6, fontSize: 12, opacity: 0.9, wordBreak: 'break-word' }}>{String(err)}</div></details></div>}
               <div style={{ marginTop: 12, display: 'flex', gap: 8, flexWrap: 'wrap' }}>
                 {(project.status === 'failed' || stuck) && <button className='btn small' onClick={retry} disabled={busy}>{busy ? 'Working...' : ((job && job.type === 'fetch') || !project.source_blob_url ? 'Retry fetch' : 'Retry')}</button>}
                 {project.status === 'failed' && !project.source_blob_url && project.source_type === 'youtube' && (

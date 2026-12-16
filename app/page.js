@@ -240,6 +240,11 @@ function Dashboard() {
           await authedPost('/api/delete', { projectId: p.id, action: 'free_space' });
         }
         toast(`Freed source storage for ${targets.length} project(s)`, 'success');
+      } else if (confirm.type === 'sign_out') {
+        await supabase.auth.signOut();
+        setConfirm(null);
+        setBusyAction(false);
+        return;
       }
       setConfirm(null);
       await load();
@@ -258,7 +263,9 @@ function Dashboard() {
         </div>
         <div className='top-actions'>
           <button className='btn ghost small hidden-mobile' onClick={() => setTab('new')}>+ New project</button>
-          <button className='btn ghost small' onClick={() => supabase.auth.signOut()}>Sign out</button>
+          <button className='btn ghost small' aria-label='Account' title='Account' onClick={() => setTab('account')} style={{ minWidth: 44, padding: '9px 10px' }}>
+            <svg width='20' height='20' viewBox='0 0 24 24' fill='none' aria-hidden='true'><path d='M20 21a8 8 0 0 0-16 0' stroke='currentColor' strokeWidth='1.8' strokeLinecap='round'/><circle cx='12' cy='8' r='4' stroke='currentColor' strokeWidth='1.8'/></svg>
+          </button>
         </div>
       </div>
 
@@ -277,6 +284,7 @@ function Dashboard() {
         {tab === 'home' && <HomeTab projects={recent} all={projects} loading={loading} onNew={() => setTab('new')} onSeeAll={() => setTab('library')} onDelete={(p) => setConfirm({ type: 'delete_project', project: p })} onRetry={retryProject} />}
         {tab === 'new' && <NewProjectTab toast={toast} onCreated={() => { setTab('library'); load(); }} onGoLibrary={() => setTab('library')} />}
         {tab === 'library' && <LibraryTab projects={projects} loading={loading} onNew={() => setTab('new')} onDelete={(p) => setConfirm({ type: 'delete_project', project: p })} onDeleteFailed={() => setConfirm({ type: 'delete_failed' })} onFreeSpace={() => setConfirm({ type: 'free_space' })} storageBytes={storageBytes} onRetry={retryProject} />}
+        {tab === 'account' && <AccountTab projects={projects} storageBytes={storageBytes} onSignOut={() => setConfirm({ type: 'sign_out' })} />}
 
       </main>
 
@@ -288,6 +296,9 @@ function Dashboard() {
       )}
       {confirm && confirm.type === 'free_space' && (
         <ConfirmSheet title='Free stored source videos?' body='This will delete stored source videos from Blob for your projects (keeps generated clips). You will need to fetch/upload again to re-generate.' confirmLabel='Free space' busy={busyAction} onConfirm={doConfirm} onCancel={() => !busyAction && setConfirm(null)} />
+      )}
+      {confirm && confirm.type === 'sign_out' && (
+        <ConfirmSheet title='Sign out?' body='You will need to sign in again to access your projects.' confirmLabel='Sign out' busy={busyAction} onConfirm={doConfirm} onCancel={() => !busyAction && setConfirm(null)} />
       )}
 
       <nav className='bottom-nav'>
@@ -470,6 +481,59 @@ function LibraryTab({ projects, loading, onNew, onDelete, onDeleteFailed, onFree
     </>
   );
 }
+function AccountTab({ projects, storageBytes, onSignOut }) {
+  const [email, setEmail] = useState('');
+  useEffect(() => {
+    supabase.auth.getUser().then(({ data }) => setEmail(data?.user?.email || ''));
+  }, []);
+  const totalProjects = projects.length;
+  const totalClips = projects.reduce((n, p) => n + (p.clips || []).filter((c) => c.status === 'ready').length, 0);
+  const done = projects.filter((p) => p.status === 'done').length;
+  const failed = projects.filter((p) => p.status === 'failed').length;
+  return (
+    <>
+      <div className='card'>
+        <div style={{ color: 'var(--muted)', fontSize: 13, fontWeight: 700, marginBottom: 6 }}>ACCOUNT</div>
+        <h2 className='section-title' style={{ marginBottom: 4 }}>Your account</h2>
+        <p className='muted' style={{ marginTop: 0 }}>Manage your account and see your usage.</p>
+        <div style={{ marginTop: 14, padding: 14, background: '#101014', border: '1px solid var(--line)', borderRadius: 12 }}>
+          <div className='tiny' style={{ marginBottom: 4 }}>Email</div>
+          <div style={{ fontSize: 15, fontWeight: 700, wordBreak: 'break-word' }}>{email || '—'}</div>
+        </div>
+      </div>
+
+      <div className='card'>
+        <h3 className='section-title' style={{ marginBottom: 12 }}>Usage</h3>
+        <div style={{ display: 'grid', gridTemplateColumns: 'repeat(2, minmax(0,1fr))', gap: 10 }}>
+          <div style={{ padding: 14, background: '#101014', border: '1px solid var(--line)', borderRadius: 12 }}>
+            <div className='tiny'>Projects</div>
+            <div style={{ fontSize: 24, fontWeight: 900, marginTop: 4 }}>{totalProjects}</div>
+          </div>
+          <div style={{ padding: 14, background: '#101014', border: '1px solid var(--line)', borderRadius: 12 }}>
+            <div className='tiny'>Clips ready</div>
+            <div style={{ fontSize: 24, fontWeight: 900, marginTop: 4 }}>{totalClips}</div>
+          </div>
+          <div style={{ padding: 14, background: '#101014', border: '1px solid var(--line)', borderRadius: 12 }}>
+            <div className='tiny'>Completed</div>
+            <div style={{ fontSize: 24, fontWeight: 900, marginTop: 4 }}>{done}</div>
+          </div>
+          <div style={{ padding: 14, background: '#101014', border: '1px solid var(--line)', borderRadius: 12 }}>
+            <div className='tiny'>Storage used</div>
+            <div style={{ fontSize: 24, fontWeight: 900, marginTop: 4 }}>{fmtBytes(storageBytes) || '0 MB'}</div>
+          </div>
+        </div>
+        {failed > 0 && <p className='warn' style={{ marginTop: 12, marginBottom: 0 }}>{failed} failed project{failed === 1 ? '' : 's'} — you can retry them from the Library.</p>}
+      </div>
+
+      <div className='card'>
+        <h3 className='section-title' style={{ marginBottom: 8 }}>Session</h3>
+        <p className='muted' style={{ marginTop: 0 }}>Sign out of ClipFlix on this device.</p>
+        <button className='btn danger' onClick={onSignOut}>Sign out</button>
+      </div>
+    </>
+  );
+}
+
 function NewProjectTab({ toast, onCreated, onGoLibrary }) {
   const [sourceTab, setSourceTab] = useState('youtube');
   const [ytMode, setYtMode] = useState('cloud'); // cloud | phone
