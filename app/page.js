@@ -15,6 +15,13 @@ function fmtDur(s) {
 }
 function fmtDate(s) { try { return new Date(s).toLocaleString(); } catch { return ''; } }
 function qLabel(q) { return String(q) === '2160' ? '4K' : (q ? q + 'p' : '1080p'); }
+function fmtBytes(n) {
+  const v = Number(n);
+  if (!v || v <= 0) return '';
+  if (v < 1024 * 1024) return (v / 1024).toFixed(1) + ' KB';
+  if (v < 1024 * 1024 * 1024) return (v / (1024 * 1024)).toFixed(1) + ' MB';
+  return (v / (1024 * 1024 * 1024)).toFixed(2) + ' GB';
+}
 
 function Toasts({ items }) {
   return (
@@ -118,15 +125,16 @@ function Auth() {
   );
 }
 
-async function startJob(projectId, jobId) {
+async function startJob(projectId, jobId, stage) {
   const { data: { session } } = await supabase.auth.getSession();
   const r = await fetch('/api/start', {
     method: 'POST',
     headers: { 'Content-Type': 'application/json', Authorization: 'Bearer ' + session.access_token },
-    body: JSON.stringify({ projectId, jobId }),
+    body: JSON.stringify({ projectId, jobId, stage }),
   });
   const j = await r.json().catch(() => ({}));
   if (!r.ok) throw new Error(j.error || 'Start failed (' + r.status + ')');
+  return j;
 }
 function Dashboard() {
   const [tab, setTab] = useState('home');
@@ -211,21 +219,25 @@ function ProjectCard({ p }) {
   const ready = clips.filter((c) => c.status === 'ready').length;
   const job = [...(p.jobs || [])].sort((a, b) => (a.created_at < b.created_at ? 1 : -1))[0];
   const prog = job ? (job.progress || 0) : 0;
-  const active = !['done', 'failed'].includes(p.status);
+  const active = !['done', 'failed', 'fetched'].includes(p.status);
+  const isFetched = p.status === 'fetched';
+  const resolution = (p.source_width && p.source_height) ? `${p.source_width}x${p.source_height}` : '';
   return (
     <Link href={'/project/' + p.id} className='pcard' style={{ textDecoration: 'none', color: 'inherit', display: 'block' }}>
       <div className='thumb'>
         {p.thumbnail_url
           ? <img src={p.thumbnail_url} alt='' loading='lazy' />
           : <div className='thumb-fallback'>CF</div>}
-        <span className={'badge ' + (p.status || '')}>{p.status || 'queued'}</span>
+        <span className={'badge ' + (p.status || '')}>{isFetched ? 'Ready' : (p.status || 'queued')}</span>
       </div>
       <div className='pcard-body'>
         <div className='pcard-title'>{p.video_title || p.title || 'Untitled project'}</div>
         <div className='pcard-meta'>
           {p.channel && <span>{p.channel}</span>}
           {p.duration_seconds ? <span>{fmtDur(p.duration_seconds)}</span> : null}
-          <span>{qLabel(p.quality)}</span>
+          {resolution && <span>{resolution}</span>}
+          {p.source_size ? <span>{fmtBytes(p.source_size)}</span> : null}
+          {!isFetched && <span>{qLabel(p.quality)}</span>}
         </div>
         <div className='pcard-footer'>
           <div className='mini-stats'>
@@ -239,6 +251,14 @@ function ProjectCard({ p }) {
           )}
         </div>
         {active && <div className='bar'><div style={{ width: prog + '%' }} /></div>}
+        {isFetched && (
+          <div style={{ marginTop: 10 }}>
+            <span className='btn small' style={{ display: 'inline-block' }}>Generate clips</span>
+          </div>
+        )}
+        {p.status === 'failed' && p.error && /Download on my phone/i.test(String(p.error)) && (
+          <p className='tiny' style={{ marginTop: 8, color: '#f6c36a' }}>Cloud download blocked. Open project for the phone download command.</p>
+        )}
       </div>
     </Link>
   );
@@ -320,6 +340,7 @@ function LibraryTab({ projects, loading, onNew }) {
 }
 function NewProjectTab({ toast, onCreated, onGoLibrary }) {
   const [sourceTab, setSourceTab] = useState('youtube');
+  const [ytMode, setYtMode] = useState('cloud'); // cloud | phone
   const [file, setFile] = useState(null);
   const [yt, setYt] = useState('');
   const [link, setLink] = useState('');
@@ -330,9 +351,12 @@ function NewProjectTab({ toast, onCreated, onGoLibrary }) {
   const [hookOverlay, setHookOverlay] = useState(true);
   const [smartReframe, setSmartReframe] = useState(true);
   const [captionStyle, setCaptionStyle] = useState('bold');
+  const [aiQuery, setAiQuery] = useState('');
+  const [outputFormats, setOutputFormats] = useState(['9:16']);
   const [busy, setBusy] = useState(false);
   const [pct, setPct] = useState(0);
   const [err, setErr] = useState('');
+  const [copied, setCopied] = useState(false);
 
   useEffect(() => {
     (async () => {
@@ -340,6 +364,32 @@ function NewProjectTab({ toast, onCreated, onGoLibrary }) {
       if (data && data.max_clips) setMaxClips(data.max_clips);
     })();
   }, []);
+
+  function toggleFormat(f) {
+    setOutputFormats((cur) => {
+      if (cur.includes(f)) {
+        const next = cur.filter((x) => x !== f);
+        return next.length ? next : cur; // keep at least one
+      }
+      return [...cur, f];
+    });
+  }
+
+  const ytUrlTrimmed = yt.trim();
+  const phoneCmd = `node ~/clipflix-app/tools/clipflix-dl.mjs "${ytUrlTrimmed || 'https://www.youtube.com/watch?v=...'}"${quality && quality !== '1080' ? ` --quality ${quality}` : ''}`;
+
+  async function copyCmd() {
+    try {
+      await navigator.clipboard.writeText(phoneCmd);
+      setCopied(true);
+      setTimeout(() => setCopied(false), 1500);
+      toast('Command copied', 'success');
+    } catch {
+      const ta = document.createElement('textarea');
+      ta.value = phoneCmd; document.body.appendChild(ta); ta.select(); document.execCommand('copy'); document.body.removeChild(ta);
+      setCopied(true); setTimeout(() => setCopied(false), 1500);
+    }
+  }
 
   async function create() {
     setBusy(true);
@@ -369,16 +419,34 @@ function NewProjectTab({ toast, onCreated, onGoLibrary }) {
       } else if (sourceTab === 'youtube') {
         const v = yt.trim();
         if (!ytRe.test(v)) throw new Error('Paste a valid YouTube link (youtube.com or youtu.be).');
+        // Prevent duplicate YouTube URL for same user
+        const { data: { user } } = await supabase.auth.getUser();
+        const { data: existing } = await supabase.from('projects').select('id,title,video_title,status').eq('user_id', user.id).eq('source_url', v).order('created_at', { ascending: false }).limit(1);
+        if (existing && existing.length > 0) {
+          const ex = existing[0];
+          const go = confirm(`You already added this YouTube video (${ex.video_title || ex.title || 'project'}). Open the existing project instead?`);
+          if (go) { window.location.href = '/project/' + ex.id; return; }
+        }
         src = v; title = v; type = 'youtube';
       } else {
         const v = link.trim();
         if (!/^https?:\/\//i.test(v)) throw new Error('Paste a valid video link.');
-        src = v; title = v; type = ytRe.test(v) ? 'youtube' : 'url';
+        // duplicate check for youtube links pasted in Link tab
+        const ytMatch = ytRe.test(v);
+        if (ytMatch) {
+          const { data: { user } } = await supabase.auth.getUser();
+          const { data: existing } = await supabase.from('projects').select('id,title,video_title,status').eq('user_id', user.id).eq('source_url', v).order('created_at', { ascending: false }).limit(1);
+          if (existing && existing.length > 0) {
+            const ex = existing[0];
+            const go = confirm(`You already added this YouTube video (${ex.video_title || ex.title || 'project'}). Open the existing project instead?`);
+            if (go) { window.location.href = '/project/' + ex.id; return; }
+          }
+        }
+        src = v; title = v; type = ytMatch ? 'youtube' : 'url';
       }
 
       const options = { jumpCuts, hookOverlay, captionStyle, smartReframe };
       const { data: { user } } = await supabase.auth.getUser();
-      // save settings
       await supabase.from('settings').upsert({ user_id: user.id, max_clips: Number(maxClips) || 5 }, { onConflict: 'user_id' });
 
       const { data: p, error } = await supabase.from('projects').insert({
@@ -388,15 +456,17 @@ function NewProjectTab({ toast, onCreated, onGoLibrary }) {
         clip_length: len,
         quality: String(quality),
         options,
+        ai_query: aiQuery.trim() || null,
+        output_formats: outputFormats,
       }).select().single();
       if (error) throw error;
-      const { data: j, error: e2 } = await supabase.from('jobs').insert({ project_id: p.id }).select().single();
+      const { data: j, error: e2 } = await supabase.from('jobs').insert({ project_id: p.id, type: 'fetch' }).select().single();
       if (e2) throw e2;
 
       setFile(null); setYt(''); setLink(''); setPct(0);
-      toast('Project created. Processing started.', 'success');
+      toast('Project created. Fetching the video...', 'success');
       onCreated && onCreated(p);
-      await startJob(p.id, j.id);
+      await startJob(p.id, j.id, 'fetch');
     } catch (e) {
       const m = (e && e.message) || String(e);
       setErr(m);
@@ -407,14 +477,22 @@ function NewProjectTab({ toast, onCreated, onGoLibrary }) {
 
   const canGo = !busy && (
     (sourceTab === 'upload' && !!file) ||
-    (sourceTab === 'youtube' && /^https?:\/\/(www\.)?(youtube\.com\/(watch\?v=|shorts\/|embed\/)|youtu\.be\/)/i.test(yt.trim())) ||
+    (sourceTab === 'youtube' && ytMode === 'cloud' && /^https?:\/\/(www\.)?(youtube\.com\/(watch\?v=|shorts\/|embed\/)|youtu\.be\/)/i.test(yt.trim())) ||
     (sourceTab === 'link' && /^https?:\/\//i.test(link.trim()))
   );
+
+  const chips = ['Funny moments', 'Key lessons', 'Emotional stories', 'Controversial takes', 'Best quotes', 'Beginner tips'];
+  const formatOptions = [
+    ['9:16', '9:16 Vertical'],
+    ['1:1', '1:1 Square'],
+    ['4:5', '4:5 Portrait'],
+    ['16:9', '16:9 Landscape'],
+  ];
 
   return (
     <div className='card'>
       <h2 className='section-title' style={{ marginBottom: 4 }}>New project</h2>
-      <p className='muted' style={{ marginTop: 0, marginBottom: 14 }}>Add a long video and ClipFlix will find the best shorts.</p>
+      <p className='muted' style={{ marginTop: 0, marginBottom: 14 }}>Add a long video. ClipFlix fetches it first, then you choose how to generate clips.</p>
 
       <div className='seg'>
         <button className={sourceTab === 'youtube' ? 'active' : ''} onClick={() => setSourceTab('youtube')}>YouTube</button>
@@ -426,7 +504,32 @@ function NewProjectTab({ toast, onCreated, onGoLibrary }) {
         <div>
           <label>YouTube link</label>
           <input placeholder='https://www.youtube.com/watch?v=...' value={yt} onChange={(e) => setYt(e.target.value)} inputMode='url' />
-          <p className='tiny' style={{ marginTop: 6 }}>Supports youtube.com and youtu.be links.</p>
+          <div style={{ display: 'grid', gap: 10, marginTop: 12 }}>
+            <label className='pick-row' style={{ display: 'flex', gap: 10, alignItems: 'flex-start', padding: 12, border: '1px solid #2a2a2f', borderRadius: 10, cursor: 'pointer', background: ytMode === 'cloud' ? '#17171a' : 'transparent' }}>
+              <input type='radio' name='ytmode' checked={ytMode === 'cloud'} onChange={() => setYtMode('cloud')} style={{ marginTop: 3 }} />
+              <div>
+                <div style={{ fontWeight: 700 }}>Try cloud download</div>
+                <div className='tiny'>Runs on Vercel. May fail on some YouTube videos due to bot checks.</div>
+              </div>
+            </label>
+            <label className='pick-row' style={{ display: 'flex', gap: 10, alignItems: 'flex-start', padding: 12, border: '1px solid #2a2a2f', borderRadius: 10, cursor: 'pointer', background: ytMode === 'phone' ? '#17171a' : 'transparent' }}>
+              <input type='radio' name='ytmode' checked={ytMode === 'phone'} onChange={() => setYtMode('phone')} style={{ marginTop: 3 }} />
+              <div style={{ minWidth: 0, flex: 1 }}>
+                <div style={{ fontWeight: 700 }}>Download on my phone (recommended)</div>
+                <div className='tiny'>Most reliable. Runs yt-dlp on your phone (Termux) and uploads the video to ClipFlix.</div>
+              </div>
+            </label>
+          </div>
+          {ytMode === 'phone' && (
+            <div style={{ marginTop: 12, padding: 12, background: '#111114', border: '1px solid #2a2a2f', borderRadius: 10 }}>
+              <div className='tiny' style={{ marginBottom: 8 }}>Run this in Termux:</div>
+              <div style={{ display: 'flex', gap: 8, alignItems: 'stretch' }}>
+                <code style={{ display: 'block', flex: 1, padding: 10, background: '#0a0a0c', borderRadius: 8, fontSize: 12, overflowX: 'auto', whiteSpace: 'pre-wrap', wordBreak: 'break-all' }}>{phoneCmd}</code>
+                <button className='btn ghost small' type='button' onClick={copyCmd}>{copied ? 'Copied' : 'Copy'}</button>
+              </div>
+              <p className='tiny' style={{ marginTop: 8, marginBottom: 0 }}>After it finishes, open the printed project link to generate clips.</p>
+            </div>
+          )}
         </div>
       )}
       {sourceTab === 'upload' && (
@@ -439,12 +542,19 @@ function NewProjectTab({ toast, onCreated, onGoLibrary }) {
       {sourceTab === 'link' && (
         <div>
           <label>Direct video link</label>
-          <input placeholder='https://... (direct .mp4 or YouTube link)' value={link} onChange={(e) => setLink(e.target.value)} inputMode='url' />
+          <input placeholder='https://... (direct .mp4 or video URL)' value={link} onChange={(e) => setLink(e.target.value)} inputMode='url' />
           <p className='tiny' style={{ marginTop: 6 }}>Direct file links work best. YouTube links are also accepted here.</p>
         </div>
       )}
 
-      <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 10 }}>
+      <div style={{ height: 12 }} />
+      <label>AI query (optional)</label>
+      <textarea value={aiQuery} onChange={(e) => setAiQuery(e.target.value)} placeholder='Example: Find funny moments about AI mistakes' rows={3} style={{ width: '100%', resize: 'vertical', background: '#111114', color: '#fff', border: '1px solid #2a2a2f', borderRadius: 10, padding: 12, font: 'inherit' }} />
+      <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap', marginTop: 8 }}>
+        {chips.map((c) => <button key={c} type='button' className='btn ghost small' onClick={() => setAiQuery(c)}>{c}</button>)}
+      </div>
+
+      <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 10, marginTop: 12 }}>
         <div>
           <label>Quality</label>
           <select value={quality} onChange={(e) => setQuality(e.target.value)}>
@@ -469,7 +579,20 @@ function NewProjectTab({ toast, onCreated, onGoLibrary }) {
         {[3, 5, 8, 10].map((n) => <option key={n} value={n}>{n} clips</option>)}
       </select>
 
-      <details className='advanced'>
+      <div style={{ marginTop: 10 }}>
+        <label>Output formats</label>
+        <div style={{ display: 'flex', gap: 10, flexWrap: 'wrap' }}>
+          {formatOptions.map(([val, label]) => (
+            <label key={val} style={{ display: 'flex', gap: 6, alignItems: 'center', fontSize: 14 }}>
+              <input type='checkbox' checked={outputFormats.includes(val)} onChange={() => toggleFormat(val)} />
+              <span>{label}</span>
+            </label>
+          ))}
+        </div>
+        <p className='tiny' style={{ marginTop: 6 }}>More formats take longer to render.</p>
+      </div>
+
+      <details className='advanced' style={{ marginTop: 10 }}>
         <summary>Advanced options</summary>
         <div className='advanced-body'>
           <div className='toggle-row'>
@@ -514,9 +637,13 @@ function NewProjectTab({ toast, onCreated, onGoLibrary }) {
       </details>
 
       <div style={{ height: 14 }} />
-      <button className='btn block' onClick={create} disabled={!canGo}>
-        {busy ? (pct > 0 && pct < 100 ? `Uploading ${pct}%` : 'Starting...') : 'Generate shorts'}
-      </button>
+      {sourceTab === 'youtube' && ytMode === 'phone' ? (
+        <p className='muted' style={{ margin: 0 }}>Copy the command above and run it on your phone. No cloud fetch needed.</p>
+      ) : (
+        <button className='btn block' onClick={create} disabled={!canGo}>
+          {busy ? (pct > 0 && pct < 100 ? `Uploading ${pct}%` : 'Fetching video...') : 'Fetch video'}
+        </button>
+      )}
       {busy && pct > 0 && pct < 100 && <div className='bar'><div style={{ width: pct + '%' }} /></div>}
       {err && <p className='err' style={{ marginTop: 10 }}>{err}</p>}
     </div>

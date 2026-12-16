@@ -9,32 +9,56 @@ export const maxDuration = 300;
 export async function POST(req) {
   const token = bearer(req);
   if (!token) return Response.json({ error: 'Not signed in' }, { status: 401 });
-  const { projectId, jobId } = await req.json();
+  const body = await req.json().catch(() => ({}));
+  const { projectId, jobId, stage } = body || {};
+  if (!projectId) return Response.json({ error: 'Missing projectId' }, { status: 400 });
+
   const sb = userClient(token);
-
-  async function fail(message) {
-    await sb.from('jobs').update({ status: 'failed', error: message }).eq('id', jobId);
-    await sb.from('projects').update({ status: 'failed', error: message }).eq('id', projectId);
-    return Response.json({ error: message }, { status: 400 });
-  }
-
   const { data: ud, error: ue } = await sb.auth.getUser(token);
   if (ue || !ud.user) return Response.json({ error: 'Not signed in' }, { status: 401 });
   const user = ud.user;
 
-  const { data: project } = await sb.from('projects').select('*').eq('id', projectId).maybeSingle();
+  let { data: project } = await sb.from('projects').select('*').eq('id', projectId).maybeSingle();
   if (!project) return Response.json({ error: 'Project not found' }, { status: 404 });
+
+  const requestedStage = stage === 'generate' ? 'generate' : (stage === 'fetch' ? 'fetch' : (project.source_blob_url ? 'generate' : 'fetch'));
+  const jobType = requestedStage === 'fetch' ? 'fetch' : 'process_video';
+
+  // Only one running job per user at a time
+  const { data: runningJobs } = await sb
+    .from('jobs')
+    .select('id,project_id,status,stage,type')
+    .eq('user_id', user.id)
+    .eq('status', 'running')
+    .limit(5);
+  const otherRunning = (runningJobs || []).find((j) => j.id !== jobId);
+  if (otherRunning) {
+    return Response.json({ error: 'Another job is already running. Wait for it to finish, then try again.' }, { status: 409 });
+  }
+
+  async function fail(message, status = 400) {
+    if (jobId) await sb.from('jobs').update({ status: 'failed', error: message }).eq('id', jobId);
+    await sb.from('projects').update({ status: 'failed', error: message }).eq('id', projectId);
+    return Response.json({ error: message }, { status });
+  }
+
+  if (requestedStage === 'generate') {
+    if (!project.source_blob_url && !project.source_url) {
+      return fail('Fetch the video first before generating clips.');
+    }
+  }
+
   const { data: st } = await sb.from('settings').select('*').eq('user_id', user.id).maybeSingle();
 
   const groqKey = process.env.GROQ_API_KEY || (st && st.groq_key) || '';
   const openrouterKey = process.env.OPENROUTER_API_KEY || (st && st.openrouter_key) || '';
   const deepseekKey = process.env.DEEPSEEK_API_KEY || '';
-  if (!groqKey) {
-    return fail('Missing GROQ_API_KEY in Vercel environment variables.');
+  // For fetch of uploads/urls we may not need AI keys, but keep simple: require for generate only.
+  if (requestedStage === 'generate') {
+    if (!groqKey) return fail('Missing GROQ_API_KEY in Vercel environment variables.');
+    if (!openrouterKey && !deepseekKey) return fail('Missing OPENROUTER_API_KEY or DEEPSEEK_API_KEY in Vercel environment variables.');
   }
-  if (!openrouterKey && !deepseekKey) {
-    return fail('Missing OPENROUTER_API_KEY or DEEPSEEK_API_KEY in Vercel environment variables.');
-  }
+  // For YouTube fetch we don't need AI keys either.
 
   let models;
   if (process.env.OPENROUTER_MODELS && process.env.OPENROUTER_MODELS.trim()) {
@@ -43,7 +67,21 @@ export async function POST(req) {
     models = (st && st.model_chain) || [];
   }
 
+  // Re-read project to pick up any updates (ai_query/options/formats) saved just before start
+  const { data: freshProject } = await sb.from('projects').select('*').eq('id', projectId).maybeSingle();
+  if (freshProject) project = freshProject;
+
   const options = (project && project.options && typeof project.options === 'object') ? project.options : {};
+
+  // Ensure job exists / is marked running
+  const jobRowId = jobId || null;
+  if (jobRowId) {
+    await sb.from('jobs').update({ status: 'running', stage: requestedStage === 'fetch' ? 'Fetching source' : 'Starting cloud worker', progress: 1, type: jobType, error: null }).eq('id', jobRowId);
+  }
+  await sb.from('projects').update({
+    status: requestedStage === 'fetch' ? 'fetching' : 'downloading',
+    error: null,
+  }).eq('id', projectId);
 
   try {
     const script = fs.readFileSync(path.join(process.cwd(), 'pipeline', 'pipeline.py'), 'utf8');
@@ -64,10 +102,11 @@ export async function POST(req) {
       supabaseUrl: process.env.NEXT_PUBLIC_SUPABASE_URL,
       supabaseKey: process.env.NEXT_PUBLIC_SUPABASE_PUBLISHABLE_KEY,
       jwt: token,
-      jobId,
+      jobId: jobRowId,
       projectId,
       userId: user.id,
       sourceUrl: project.source_url,
+      sourceBlobUrl: project.source_blob_url || '',
       sourceType: project.source_type,
       projectTitle: project.title || project.source_url || '',
       clipLen: project.clip_length || '30-60',
@@ -83,6 +122,11 @@ export async function POST(req) {
       sandboxId: sandbox.sandboxId,
       ytCookies: process.env.YT_COOKIES || '',
       ytdlpProxy: process.env.YTDLP_PROXY || '',
+      blobToken: process.env.BLOB_READ_WRITE_TOKEN || '',
+      jobType,
+      stage: requestedStage,
+      aiQuery: project.ai_query || '',
+      outputFormats: Array.isArray(project.output_formats) && project.output_formats.length ? project.output_formats : ['9:16'],
     };
 
     await sandbox.writeFiles([
@@ -91,8 +135,6 @@ export async function POST(req) {
       { path: 'job.json', content: Buffer.from(JSON.stringify(cfg)) },
     ]);
 
-    // Install deps (or verify if snapshot) then run pipeline.
-    // If ffmpeg has no subtitles filter, pipeline will fall back to no-captions rendering.
     const bootstrap = [
       'set -e',
       'export PYTHONUNBUFFERED=1',
@@ -102,7 +144,6 @@ export async function POST(req) {
       "p=imageio_ffmpeg.get_ffmpeg_exe()",
       "j=json.load(open('job.json'))",
       "j['ffmpegPath']=p",
-      "# try to locate ffprobe next to ffmpeg or system ffprobe",
       "fp=p.replace('ffmpeg','ffprobe')",
       "j['ffprobePath']=fp if os.path.exists(fp) else (os.popen('which ffprobe').read().strip() or 'ffprobe')",
       "open('job.json','w').write(json.dumps(j))",
@@ -116,8 +157,7 @@ export async function POST(req) {
       args: ['-lc', bootstrap],
       detached: true,
     });
-    await sb.from('jobs').update({ status: 'running', stage: 'Starting cloud worker', progress: 1 }).eq('id', jobId);
-    return Response.json({ ok: true, sandboxId: sandbox.sandboxId });
+    return Response.json({ ok: true, sandboxId: sandbox.sandboxId, stage: requestedStage });
   } catch (e) {
     return fail('Could not start cloud worker: ' + (e && e.message ? e.message : String(e)));
   }

@@ -6,6 +6,7 @@ import subprocess
 import sys
 import time
 import math
+import mimetypes
 from pathlib import Path
 
 import requests
@@ -151,6 +152,181 @@ def clamp_score(v, fallback=50):
 
 def ensure_dir(p):
     Path(p).mkdir(parents=True, exist_ok=True)
+def probe_video(path):
+    dur = get_duration(path)
+    width = None
+    height = None
+    try:
+        code, out, err = run_cmd([ffprobe_bin(), '-v', 'error', '-select_streams', 'v:0', '-show_entries', 'stream=width,height', '-of', 'json', path])
+        if code == 0 and out:
+            j = json.loads(out)
+            streams = j.get('streams') or []
+            if streams:
+                w = streams[0].get('width')
+                h = streams[0].get('height')
+                if w: width = int(w)
+                if h: height = int(h)
+    except Exception as e:
+        log('probe width/height failed: ' + safe_msg(e))
+    return {'duration': dur, 'width': width, 'height': height}
+
+def head_info(url):
+    try:
+        r = requests.head(url, allow_redirects=True, timeout=30)
+        ct = (r.headers.get('content-type') or '').lower()
+        cl = r.headers.get('content-length')
+        size = int(cl) if cl and str(cl).isdigit() else None
+        # some endpoints don't support HEAD well
+        if r.status_code >= 400 or (size is None and not ct):
+            g = requests.get(url, stream=True, timeout=30, headers={'Range': 'bytes=0-0'})
+            ct = (g.headers.get('content-type') or ct or '').lower()
+            cr = g.headers.get('content-range') or ''
+            m = re.search(r'/(\d+)$', cr)
+            if m:
+                size = int(m.group(1))
+            elif g.headers.get('content-length') and str(g.headers.get('content-length')).isdigit():
+                # only 1 byte range; ignore
+                pass
+            try: g.close()
+            except Exception: pass
+        return {'content_type': ct, 'size': size, 'status': r.status_code}
+    except Exception as e:
+        log('HEAD check failed: ' + safe_msg(e))
+        return {'content_type': '', 'size': None, 'status': 0}
+
+def upload_to_blob(file_path, pathname, content_type='video/mp4'):
+    token = cfg.get('blobToken') or os.environ.get('BLOB_READ_WRITE_TOKEN') or ''
+    if not token:
+        raise RuntimeError('Missing BLOB_READ_WRITE_TOKEN for source upload')
+    size = os.path.getsize(file_path)
+    log(f'uploading source to blob: {pathname} ({size} bytes)')
+    # Try python SDK first (supports multipart for large files)
+    try:
+        from vercel.blob import put as blob_put
+        from vercel.blob import BlobServiceOptions
+        from vercel.api import session as vercel_session
+        import vercel.blob as _vb
+        # Use sync API in this sync context
+        from vercel.blob.sync import put_blob
+        # Build credentials from token
+        from vercel.blob import BlobCredentials
+        options = BlobServiceOptions(credentials_factory=lambda: BlobCredentials(token=token))
+        with vercel_session(service_options=[options]):
+            with open(file_path, 'rb') as f:
+                result = put_blob(pathname, f, access='public', content_length=size, content_type=content_type, add_random_suffix=True, allow_overwrite=False)
+        url = getattr(result, 'url', None) or (result.get('url') if isinstance(result, dict) else None)
+        if not url:
+            # try attribute access
+            url = result.url
+        log('blob upload complete: ' + str(url)[:120])
+        return {'url': url, 'pathname': getattr(result, 'pathname', pathname)}
+    except Exception as e:
+        log('python blob sdk upload failed, trying REST: ' + safe_msg(e))
+
+    # REST fallback: single PUT (works well up to ~500MB; for larger we chunk via multipart API)
+    # Multipart REST
+    if size > 100 * 1024 * 1024:
+        return upload_to_blob_multipart(file_path, pathname, content_type, token)
+    return upload_to_blob_simple(file_path, pathname, content_type, token)
+
+def upload_to_blob_simple(file_path, pathname, content_type, token):
+    import urllib.parse
+    url = 'https://blob.vercel-storage.com/' + urllib.parse.quote(pathname, safe='/')
+    headers = {
+        'authorization': 'Bearer ' + token,
+        'x-api-version': '7',
+        'x-add-random-suffix': '1',
+        'content-type': content_type or 'application/octet-stream',
+    }
+    with open(file_path, 'rb') as f:
+        r = requests.put(url, headers=headers, data=f, timeout=600)
+    if not r.ok:
+        raise RuntimeError('Blob upload failed: ' + str(r.status_code) + ' ' + r.text[:300])
+    j = r.json()
+    return {'url': j.get('url'), 'pathname': j.get('pathname') or pathname}
+
+def upload_to_blob_multipart(file_path, pathname, content_type, token):
+    import urllib.parse
+    # Vercel blob multipart: create -> upload parts -> complete
+    base = 'https://blob.vercel-storage.com/mpu'
+    headers = {
+        'authorization': 'Bearer ' + token,
+        'x-api-version': '7',
+        'content-type': content_type or 'application/octet-stream',
+    }
+    pathname_enc = urllib.parse.quote(pathname, safe='/')
+    # create
+    r = requests.post(base + '/' + pathname_enc, headers={**headers, 'x-mpu-action': 'create', 'x-add-random-suffix': '1'}, timeout=60)
+    if not r.ok:
+        # fallback to simple
+        log('mpu create failed, falling back to simple put: ' + r.text[:200])
+        return upload_to_blob_simple(file_path, pathname, content_type, token)
+    j = r.json()
+    upload_id = j.get('uploadId')
+    key = j.get('key') or pathname
+    if not upload_id:
+        return upload_to_blob_simple(file_path, pathname, content_type, token)
+    part_size = 20 * 1024 * 1024
+    parts = []
+    part_number = 1
+    with open(file_path, 'rb') as f:
+        while True:
+            chunk = f.read(part_size)
+            if not chunk:
+                break
+            pr = requests.post(
+                base + '/' + pathname_enc,
+                headers={**headers, 'x-mpu-action': 'upload', 'x-upload-id': upload_id, 'x-part-number': str(part_number), 'x-mpu-key': key},
+                data=chunk,
+                timeout=300,
+            )
+            if not pr.ok:
+                # abort
+                try:
+                    requests.post(base + '/' + pathname_enc, headers={**headers, 'x-mpu-action': 'cancel', 'x-upload-id': upload_id, 'x-mpu-key': key}, timeout=30)
+                except Exception:
+                    pass
+                raise RuntimeError('Blob multipart upload failed part ' + str(part_number) + ': ' + pr.text[:200])
+            pj = pr.json() if pr.text else {}
+            parts.append({'partNumber': part_number, 'etag': pj.get('etag') or pr.headers.get('etag') or ''})
+            log(f'uploaded part {part_number}')
+            part_number += 1
+    cr = requests.post(
+        base + '/' + pathname_enc,
+        headers={**headers, 'x-mpu-action': 'complete', 'x-upload-id': upload_id, 'x-mpu-key': key},
+        json={'parts': parts},
+        timeout=120,
+    )
+    if not cr.ok:
+        raise RuntimeError('Blob multipart complete failed: ' + cr.text[:300])
+    cj = cr.json()
+    return {'url': cj.get('url'), 'pathname': cj.get('pathname') or key}
+
+def download_source_to_local(url, out='source.mp4'):
+    # if it's a blob url or http url
+    log('downloading source from storage')
+    r = requests.get(url, stream=True, timeout=120)
+    if not r.ok:
+        raise RuntimeError('Could not download stored source: HTTP ' + str(r.status_code))
+    ct = (r.headers.get('content-type') or '').lower()
+    ext = 'mp4'
+    if 'webm' in ct: ext = 'webm'
+    elif 'matroska' in ct or 'mkv' in ct: ext = 'mkv'
+    elif 'quicktime' in ct or 'mov' in ct: ext = 'mov'
+    elif 'mp4' in ct or 'mpeg' in ct: ext = 'mp4'
+    # prefer url extension
+    m = re.search(r'\.([a-zA-Z0-9]{2,5})(?:\?|$)', url)
+    if m:
+        e = m.group(1).lower()
+        if e in ('mp4','webm','mkv','mov','m4v'):
+            ext = e
+    out = 'source.' + ext
+    with open(out, 'wb') as f:
+        for chunk in r.iter_content(chunk_size=1024 * 1024):
+            if chunk:
+                f.write(chunk)
+    return out
+
 def find_deno():
     p = shutil.which('deno')
     if p:
@@ -373,6 +549,12 @@ def groq_transcribe(file, offset):
             log('groq attempt failed: ' + safe_msg(e))
             sleep(3)
     raise RuntimeError('Groq rate limit reached, try again in a few minutes')
+def ai_guidance():
+    q = str(cfg.get('aiQuery') or '').strip()
+    if not q:
+        return ''
+    return "\n\nHIGH PRIORITY USER REQUEST: The user asked for clips matching this: " + q + "\nOnly pick clips that clearly match this request. If a moment does not match, skip it. Prefer moments that best satisfy this request."
+
 SYSTEM = 'You are an expert short-form video editor. From the transcript, pick the moments most likely to go viral on TikTok, Reels and Shorts: strong hooks, emotional peaks, surprising claims, stories with a payoff, quotable lines. Each clip must start at the beginning of a thought and end at the end of one. Reply with ONLY valid JSON, no markdown, in this shape: {"clips":[{"start":<seconds>,"end":<seconds>,"score":<0-100>,"title":"<catchy title>","hook":"<the opening line>","reason":"<why it works>"}]}'
 
 def llm(user, system=SYSTEM, temperature=0.3, json_mode=True, tag='llm'):
@@ -873,29 +1055,158 @@ def render_clip(source, cs, ce, words, hook_text, options, out_name, idx, subs_o
 
     ass_words = [{'w': w['w'], 's': float(w['s']) - cs, 'e': float(w['e']) - cs} for w in words]
     run_render(None, ass_words, '')
-def main():
+def fetch_main():
+    # Stage 1: fetch/check source and store in Blob.
+    options = cfg.get('options') if isinstance(cfg.get('options'), dict) else {}
+    source_type = cfg.get('sourceType')
+    source_url = cfg.get('sourceUrl') or ''
+    project_id = cfg['projectId']
+
+    def set_fetching(progress, stage):
+        log(f'step {progress}% - {stage} (fetching)')
+        try:
+            patch('jobs', 'id=eq.' + cfg['jobId'], {'progress': progress, 'stage': stage, 'status': 'running'})
+            patch('projects', 'id=eq.' + project_id, {'status': 'fetching'})
+        except Exception as e:
+            log('step update failed: ' + safe_msg(e))
+
+    def mark_fetched(patch_body):
+        body = {'status': 'fetched', 'error': None}
+        body.update(patch_body or {})
+        patch('projects', 'id=eq.' + project_id, body)
+        patch('jobs', 'id=eq.' + cfg['jobId'], {'status': 'done', 'progress': 100, 'stage': 'Ready'})
+
+    if source_type == 'upload':
+        set_fetching(10, 'Checking uploaded file')
+        info = head_info(source_url)
+        size = info.get('size')
+        meta = {'duration': None, 'width': None, 'height': None}
+        try:
+            set_fetching(40, 'Reading video info')
+            code, out, err = run_cmd([ffprobe_bin(), '-v', 'error', '-show_entries', 'format=duration:stream=width,height', '-of', 'json', source_url], timeout=60)
+            if code == 0 and out:
+                j = json.loads(out)
+                fmt = j.get('format') or {}
+                if fmt.get('duration'):
+                    meta['duration'] = float(fmt['duration'])
+                for st in (j.get('streams') or []):
+                    if st.get('width') and st.get('height'):
+                        meta['width'] = int(st['width'])
+                        meta['height'] = int(st['height'])
+                        break
+        except Exception as e:
+            log('remote probe failed: ' + safe_msg(e))
+        patch_body = {'source_blob_url': source_url, 'source_size': size}
+        if meta.get('duration'): patch_body['duration_seconds'] = meta['duration']
+        if meta.get('width'): patch_body['source_width'] = meta['width']
+        if meta.get('height'): patch_body['source_height'] = meta['height']
+        set_fetching(90, 'Ready')
+        mark_fetched(patch_body)
+        return
+
+    if source_type == 'url':
+        set_fetching(5, 'Downloading video link')
+        source_file = download_source_to_local(source_url, 'source.mp4')
+        if not source_file or not os.path.exists(source_file):
+            picked = pick_source_file()
+            if not picked:
+                raise RuntimeError('Could not download the video link')
+            source_file = picked
+        set_fetching(35, 'Reading video info')
+        meta = probe_video(source_file)
+        size = os.path.getsize(source_file)
+        ext = Path(source_file).suffix.lstrip('.') or 'mp4'
+        ct = 'video/mp4' if ext == 'mp4' else ('video/webm' if ext == 'webm' else 'video/quicktime' if ext in ('mov', 'm4v') else 'video/mp4')
+        set_fetching(50, 'Storing source video')
+        up = upload_to_blob(source_file, f"sources/{cfg['userId']}/{cfg['projectId']}/source.{ext}", ct)
+        patch_body = {
+            'source_blob_url': up['url'],
+            'source_size': size,
+            'duration_seconds': meta.get('duration') or None,
+            'source_width': meta.get('width'),
+            'source_height': meta.get('height'),
+        }
+        set_fetching(95, 'Ready')
+        mark_fetched(patch_body)
+        try: os.remove(source_file)
+        except Exception: pass
+        return
+
+    if source_type == 'youtube':
+        set_fetching(2, 'Preparing YouTube download')
+        try:
+            source_file = download_youtube()
+        except Exception as e:
+            msg = 'Could not download this YouTube video in the cloud. Use "Download on my phone" below, then open the project from the link the script prints.'
+            err = RuntimeError(msg)
+            err.detail = safe_msg(getattr(e, 'detail', '') or str(e))[:500]
+            err.full_detail = safe_msg(getattr(e, 'full_detail', '') or str(e))[:800]
+            raise err
+        if not source_file or not os.path.exists(source_file):
+            picked = pick_source_file()
+            if not picked:
+                raise RuntimeError('Could not download this YouTube video in the cloud. Use "Download on my phone" below, then open the project from the link the script prints.')
+            source_file = picked
+        set_fetching(55, 'Reading video info')
+        meta = probe_video(source_file)
+        size = os.path.getsize(source_file)
+        ext = Path(source_file).suffix.lstrip('.') or 'mp4'
+        ct = 'video/mp4' if ext == 'mp4' else ('video/webm' if ext == 'webm' else 'video/mp4')
+        set_fetching(65, 'Storing source video')
+        up = upload_to_blob(source_file, f"sources/{cfg['userId']}/{cfg['projectId']}/source.{ext}", ct)
+        patch_body = {
+            'source_blob_url': up['url'],
+            'source_size': size,
+            'duration_seconds': meta.get('duration') or None,
+            'source_width': meta.get('width'),
+            'source_height': meta.get('height'),
+        }
+        set_fetching(95, 'Ready')
+        mark_fetched(patch_body)
+        try: os.remove(source_file)
+        except Exception: pass
+        return
+
+    raise RuntimeError('Unknown source type')
+
+
+def generate_main():
     trimmed_note = None
     options = cfg.get('options') if isinstance(cfg.get('options'), dict) else {}
 
     delete_rows('clips', 'project_id=eq.' + cfg['projectId'])
-    delete_rows('transcripts', 'project_id=eq.' + cfg['projectId'])
+    # Keep transcript if it exists and we are reusing it
+    existing_transcript = None
+    try:
+        rows = rest('transcripts?project_id=eq.' + cfg['projectId'] + '&select=id,language,words,segments,full_text&limit=1', 'GET')
+        if rows and isinstance(rows, list) and len(rows) > 0:
+            trow = rows[0]
+            segs0 = trow.get('segments') or []
+            if isinstance(segs0, list) and len(segs0) > 0:
+                existing_transcript = trow
+    except Exception as e:
+        log('transcript lookup failed: ' + safe_msg(e))
 
-    step(2, 'Preparing download' if cfg.get('sourceType') == 'youtube' else 'Downloading video', 'downloading')
+    # Always need source video for rendering
+    step(2, 'Downloading stored source', 'downloading')
     source_file = 'source.mp4'
-    if cfg.get('sourceType') == 'youtube':
-        source_file = download_youtube()
+    source_blob_url = cfg.get('sourceBlobUrl') or cfg.get('sourceUrl') or ''
+    if source_blob_url:
+        source_file = download_source_to_local(source_blob_url, 'source.mp4')
     else:
-        log('downloading source URL')
-        r = requests.get(cfg['sourceUrl'], stream=True, timeout=120)
-        if not r.ok:
-            raise RuntimeError('Could not download video: HTTP ' + str(r.status_code))
-        ct = (r.headers.get('content-type') or '').lower()
-        ext = 'webm' if 'webm' in ct else ('mkv' if 'matroska' in ct or 'mkv' in ct else ('mov' if 'quicktime' in ct else 'mp4'))
-        source_file = 'source.' + ext
-        with open(source_file, 'wb') as f:
-            for chunk in r.iter_content(chunk_size=1024 * 1024):
-                if chunk:
-                    f.write(chunk)
+        if cfg.get('sourceType') == 'youtube':
+            source_file = download_youtube()
+        else:
+            r = requests.get(cfg['sourceUrl'], stream=True, timeout=120)
+            if not r.ok:
+                raise RuntimeError('Could not download video: HTTP ' + str(r.status_code))
+            ct = (r.headers.get('content-type') or '').lower()
+            ext = 'webm' if 'webm' in ct else ('mkv' if 'matroska' in ct or 'mkv' in ct else ('mov' if 'quicktime' in ct else 'mp4'))
+            source_file = 'source.' + ext
+            with open(source_file, 'wb') as f:
+                for chunk in r.iter_content(chunk_size=1024 * 1024):
+                    if chunk:
+                        f.write(chunk)
 
     if not source_file or not os.path.exists(source_file):
         picked = pick_source_file()
@@ -944,28 +1255,47 @@ def main():
         except Exception:
             pass
 
-    step(10, 'Extracting audio', 'transcribing')
     work_source = source_file
-    ff(['-y', '-i', work_source, '-vn', '-ac', '1', '-ar', '16000', '-b:a', '32k', '-f', 'segment', '-segment_time', '1200', '-reset_timestamps', '1', 'aud_%03d.mp3'], check=True)
-    parts = sorted([p.name for p in Path('.').iterdir() if p.name.startswith('aud_') and p.suffix == '.mp3'])
-    if not parts:
-        raise RuntimeError('This video has no audio track')
-
     words = []
     segs = []
     language = None
-    for i, part in enumerate(parts):
-        step(12 + int(23 * i / len(parts)), f'Transcribing ({i+1}/{len(parts)})', 'transcribing')
-        t = groq_transcribe(part, i * 1200)
-        words.extend(t['words'])
-        segs.extend(t['segs'])
-        language = language or t.get('language')
-    if not segs:
-        raise RuntimeError('No speech found in this video')
+    full_text = ''
+    if existing_transcript:
+        step(12, 'Reusing saved transcript', 'transcribing')
+        language = existing_transcript.get('language')
+        words = existing_transcript.get('words') or []
+        seg_rows_existing = existing_transcript.get('segments') or []
+        segs = []
+        for s in seg_rows_existing:
+            segs.append({'s': float(s.get('s', s.get('start', 0)) or 0), 'e': float(s.get('e', s.get('end', 0)) or 0), 't': str(s.get('t', s.get('text', '')) or '').strip()})
+        full_text = existing_transcript.get('full_text') or ' '.join(s['t'] for s in segs)
+        # normalize word keys
+        norm_words = []
+        for w in words:
+            norm_words.append({'w': w.get('w', w.get('word', '')), 's': float(w.get('s', w.get('start', 0)) or 0), 'e': float(w.get('e', w.get('end', 0)) or 0)})
+        words = norm_words
+        if not segs:
+            raise RuntimeError('Saved transcript is empty. Please retry fetch/generate.')
+    else:
+        step(10, 'Extracting audio', 'transcribing')
+        ff(['-y', '-i', work_source, '-vn', '-ac', '1', '-ar', '16000', '-b:a', '32k', '-f', 'segment', '-segment_time', '1200', '-reset_timestamps', '1', 'aud_%03d.mp3'], check=True)
+        parts = sorted([p.name for p in Path('.').iterdir() if p.name.startswith('aud_') and p.suffix == '.mp3'])
+        if not parts:
+            raise RuntimeError('This video has no audio track')
 
-    full_text = ' '.join(s['t'] for s in segs)
-    seg_rows = [{'start': s['s'], 'end': s['e'], 'text': s['t'], 's': s['s'], 'e': s['e'], 't': s['t']} for s in segs]
-    insert('transcripts', {'project_id': cfg['projectId'], 'language': language, 'words': words, 'segments': seg_rows, 'full_text': full_text})
+        for i, part in enumerate(parts):
+            step(12 + int(23 * i / len(parts)), f'Transcribing ({i+1}/{len(parts)})', 'transcribing')
+            t_res = groq_transcribe(part, i * 1200)
+            words.extend(t_res['words'])
+            segs.extend(t_res['segs'])
+            language = language or t_res.get('language')
+        if not segs:
+            raise RuntimeError('No speech found in this video')
+
+        full_text = ' '.join(s['t'] for s in segs)
+        seg_rows = [{'start': s['s'], 'end': s['e'], 'text': s['t'], 's': s['s'], 'e': s['e'], 't': s['t']} for s in segs]
+        delete_rows('transcripts', 'project_id=eq.' + cfg['projectId'])
+        insert('transcripts', {'project_id': cfg['projectId'], 'language': language, 'words': words, 'segments': seg_rows, 'full_text': full_text})
 
     # Insights
     step(37, 'Building insights', 'analyzing')
@@ -983,8 +1313,8 @@ def main():
         for i, w in enumerate(windows):
             step(37 + int(6 * i / max(1, len(windows))), f'Summarizing section {i+1}/{len(windows)}', 'analyzing')
             p = llm(
-                'Summarize this video section. Return JSON: {"summary":"1-2 sentences","chapters":[{"start":<seconds number>,"title":"short title"}],"topics":["topic1","topic2"]}. Keep chapters within this section. Section starts at ' + str(int(w['start'])) + ' seconds.' + NL + w['text'],
-                system='You summarize videos. Reply with ONLY valid JSON.',
+                'Summarize this video section. Return JSON: {"summary":"1-2 sentences","chapters":[{"start":<seconds number>,"title":"short title"}],"topics":["topic1","topic2"]}. Keep chapters within this section. Section starts at ' + str(int(w['start'])) + ' seconds.' + ai_guidance() + NL + w['text'],
+                system='You summarize videos. Reply with ONLY valid JSON.' + ai_guidance(),
                 tag='insights-window',
                 json_mode=True,
                 temperature=0.2,
@@ -995,8 +1325,8 @@ def main():
             combined = None
             try:
                 combined = llm(
-                    'Combine these section summaries into one result. Return JSON: {"summary":"short paragraph (2-4 sentences)","chapters":[{"start":<seconds number>,"title":"short chapter title"}],"topics":["3-8 short topics"]}. Chapters must be chronological and cover the whole video. Use seconds for start.' + NL + json.dumps(partials)[:12000],
-                    system='You summarize videos. Reply with ONLY valid JSON.',
+                    'Combine these section summaries into one result. Return JSON: {"summary":"short paragraph (2-4 sentences)","chapters":[{"start":<seconds number>,"title":"short chapter title"}],"topics":["3-8 short topics"]}. Chapters must be chronological and cover the whole video. Use seconds for start.' + ai_guidance() + NL + json.dumps(partials)[:12000],
+                    system='You summarize videos. Reply with ONLY valid JSON.' + ai_guidance(),
                     tag='insights-combine',
                     json_mode=True,
                     temperature=0.2,
@@ -1060,7 +1390,7 @@ def main():
     while t0 < dur:
         lines = NL.join(f"[{int(s['s'])}] {s['t']}" for s in segs if s['e'] > t0 and s['s'] < t0 + win)
         if len(lines) >= 200:
-            out = llm('Find up to 4 clips, each between ' + str(int(min_l)) + ' and ' + str(int(max_l)) + ' seconds long. Times are in seconds from the start of the video. Transcript (each line starts with its start time in seconds):' + NL + lines, tag='candidates', temperature=0.4)
+            out = llm('Find up to 4 clips, each between ' + str(int(min_l)) + ' and ' + str(int(max_l)) + ' seconds long. Times are in seconds from the start of the video.' + ai_guidance() + ' Transcript (each line starts with its start time in seconds):' + NL + lines, tag='candidates', temperature=0.4)
             for c in ((out or {}).get('clips') or []):
                 cands.append(c)
         step(45 + min(10, int(10 * t0 / max(1, dur))), 'Finding viral moments', 'analyzing')
@@ -1112,8 +1442,8 @@ def main():
                     'transcript': transcript_snip,
                 })
             scored = llm(
-                'Score these candidate short-video clips. Return JSON {"clips":[{"i":<index>,"hook":0-100,"emotion":0-100,"completeness":0-100,"shareability":0-100,"title":"short catchy title","hookText":"opening line","reason":"why it works"}]}. Be strict and spread scores.' + NL + json.dumps(pack),
-                system='You are an expert short-form video editor judging viral potential. Reply with ONLY valid JSON.',
+                'Score these candidate short-video clips. Return JSON {"clips":[{"i":<index>,"hook":0-100,"emotion":0-100,"completeness":0-100,"shareability":0-100,"title":"short catchy title","hookText":"opening line","reason":"why it works"}]}. Be strict and spread scores.' + ai_guidance() + NL + json.dumps(pack),
+                system='You are an expert short-form video editor judging viral potential. Reply with ONLY valid JSON.' + ai_guidance(),
                 tag='judge',
                 temperature=0.2,
             )
@@ -1286,10 +1616,17 @@ def stop_sandbox():
     except Exception:
         pass
 
+def main():
+    job_type = cfg.get('jobType') or 'process_video'
+    if job_type == 'fetch':
+        fetch_main()
+    else:
+        generate_main()
+
 if __name__ == '__main__':
     try:
         log('pipeline start')
-        log('project=' + str(cfg.get('projectId')) + ' job=' + str(cfg.get('jobId')))
+        log('project=' + str(cfg.get('projectId')) + ' job=' + str(cfg.get('jobId')) + ' type=' + str(cfg.get('jobType')))
         main()
         log('pipeline done')
     except Exception as e:

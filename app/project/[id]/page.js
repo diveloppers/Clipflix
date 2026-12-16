@@ -21,6 +21,13 @@ function fmtClock(s) {
 }
 function fmtDate(s) { try { return new Date(s).toLocaleString(); } catch { return ''; } }
 function qLabel(q) { return String(q) === '2160' ? '4K' : (q ? q + 'p' : '1080p'); }
+function fmtBytes(n) {
+  const v = Number(n);
+  if (!v || v <= 0) return '';
+  if (v < 1024 * 1024) return (v / 1024).toFixed(1) + ' KB';
+  if (v < 1024 * 1024 * 1024) return (v / (1024 * 1024)).toFixed(1) + ' MB';
+  return (v / (1024 * 1024 * 1024)).toFixed(2) + ' GB';
+}
 
 export default function ProjectPage() {
   const params = useParams();
@@ -30,6 +37,16 @@ export default function ProjectPage() {
   const [tab, setTab] = useState('clips');
   const [err, setErr] = useState('');
   const [toast, setToast] = useState('');
+  const [busy, setBusy] = useState(false);
+  const [genQuality, setGenQuality] = useState('1080');
+  const [genLen, setGenLen] = useState('30-60');
+  const [genMax, setGenMax] = useState(5);
+  const [genQuery, setGenQuery] = useState('');
+  const [genFormats, setGenFormats] = useState(['9:16']);
+  const [genJumpCuts, setGenJumpCuts] = useState(false);
+  const [genHookOverlay, setGenHookOverlay] = useState(true);
+  const [genSmartReframe, setGenSmartReframe] = useState(true);
+  const [genCaptionStyle, setGenCaptionStyle] = useState('bold');
 
   const showToast = (msg) => { setToast(msg); setTimeout(() => setToast(''), 2200); };
 
@@ -41,12 +58,26 @@ export default function ProjectPage() {
       .eq('id', id)
       .maybeSingle();
     if (error) setErr(error.message);
-    else setProject(data);
+    else {
+      setProject(data);
+      if (data) {
+        setGenQuality(String(data.quality || '1080'));
+        setGenLen(data.clip_length || '30-60');
+        setGenQuery(data.ai_query || '');
+        setGenFormats(Array.isArray(data.output_formats) && data.output_formats.length ? data.output_formats : ['9:16']);
+        const o = (data.options && typeof data.options === 'object') ? data.options : {};
+        if (typeof o.jumpCuts === 'boolean') setGenJumpCuts(o.jumpCuts);
+        if (typeof o.hookOverlay === 'boolean') setGenHookOverlay(o.hookOverlay);
+        if (typeof o.smartReframe === 'boolean') setGenSmartReframe(o.smartReframe);
+        if (o.captionStyle) setGenCaptionStyle(o.captionStyle);
+      }
+    }
     setLoading(false);
   }, [id]);
 
+  useEffect(() => { load(); }, [load]);
+
   useEffect(() => {
-    load();
     const ch = supabase
       .channel('project-' + id)
       .on('postgres_changes', { event: '*', schema: 'public', table: 'jobs', filter: `project_id=eq.${id}` }, load)
@@ -58,27 +89,49 @@ export default function ProjectPage() {
     return () => { supabase.removeChannel(ch); clearInterval(t); };
   }, [id, load]);
 
-  async function retry() {
+  async function startStage(stage) {
     if (!project) return;
-    const job = [...(project.jobs || [])].sort((a,b)=> (a.created_at < b.created_at ? 1 : -1))[0];
-    if (!job) return;
-    setErr('');
+    setBusy(true); setErr('');
     try {
-      await supabase.from('jobs').update({ status: 'queued', progress: 0, error: null, stage: null }).eq('id', job.id);
-      await supabase.from('projects').update({ status: 'queued', error: null }).eq('id', project.id);
       const { data: { session } } = await supabase.auth.getSession();
+      // create a fresh job
+      const { data: j, error: je } = await supabase.from('jobs').insert({ project_id: project.id, type: stage === 'fetch' ? 'fetch' : 'process_video' }).select().single();
+      if (je) throw je;
+      if (stage === 'generate') {
+        await supabase.from('projects').update({
+          clip_length: genLen,
+          quality: String(genQuality),
+          ai_query: genQuery.trim() || null,
+          output_formats: genFormats,
+          options: { jumpCuts: genJumpCuts, hookOverlay: genHookOverlay, smartReframe: genSmartReframe, captionStyle: genCaptionStyle },
+          error: null,
+        }).eq('id', project.id);
+      } else {
+        await supabase.from('projects').update({ status: 'queued', error: null }).eq('id', project.id);
+      }
       const r = await fetch('/api/start', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json', Authorization: 'Bearer ' + session.access_token },
-        body: JSON.stringify({ projectId: project.id, jobId: job.id }),
+        body: JSON.stringify({ projectId: project.id, jobId: j.id, stage }),
       });
-      const j = await r.json().catch(() => ({}));
-      if (!r.ok) throw new Error(j.error || 'Start failed');
-      showToast('Retry started');
-      load();
+      const jj = await r.json().catch(() => ({}));
+      if (!r.ok) throw new Error(jj.error || 'Start failed');
+      showToast(stage === 'fetch' ? 'Fetch started' : 'Generation started');
+      await load();
     } catch (e) {
       setErr((e && e.message) || String(e));
     }
+    setBusy(false);
+  }
+
+  async function retry() {
+    if (!project) return;
+    const lastJob = [...(project.jobs || [])].sort((a,b)=> (a.created_at < b.created_at ? 1 : -1))[0];
+    const stage = (lastJob && lastJob.type === 'fetch') ? 'fetch' : (!project.source_blob_url ? 'fetch' : 'generate');
+    if (stage === 'generate' && !project.source_blob_url) {
+      return startStage('fetch');
+    }
+    return startStage(stage);
   }
 
   async function removeProject() {
@@ -88,11 +141,22 @@ export default function ProjectPage() {
     window.location.href = '/';
   }
 
+  function toggleGenFormat(f) {
+    setGenFormats((cur) => {
+      if (cur.includes(f)) { const n = cur.filter(x => x !== f); return n.length ? n : cur; }
+      return [...cur, f];
+    });
+  }
+
   const job = project ? [...(project.jobs || [])].sort((a,b)=> (a.created_at < b.created_at ? 1 : -1))[0] : null;
   const clips = project ? [...(project.clips || [])].sort((a,b)=> (b.score || 0) - (a.score || 0)) : [];
   const transcript = project ? (project.transcripts && project.transcripts[0] ? project.transcripts[0] : (Array.isArray(project.transcripts) ? project.transcripts[0] : null)) : null;
   const readyClips = clips.filter((c) => c.status === 'ready').length;
   const stuck = job && (job.status === 'queued' || (job.status === 'running' && Date.now() - new Date(job.updated_at).getTime() > 20 * 60 * 1000));
+  const isFetched = project?.status === 'fetched';
+  const resolution = (project?.source_width && project?.source_height) ? `${project.source_width}x${project.source_height}` : '';
+  const chips = ['Funny moments', 'Key lessons', 'Emotional stories', 'Controversial takes', 'Best quotes', 'Beginner tips'];
+  const formatOptions = [['9:16','9:16 Vertical'],['1:1','1:1 Square'],['4:5','4:5 Portrait'],['16:9','16:9 Landscape']];
 
   return (
     <>
@@ -120,7 +184,7 @@ export default function ProjectPage() {
                 </div>
                 <div style={{ flex: 1, minWidth: 0 }}>
                   <div style={{ display: 'flex', gap: 8, alignItems: 'center', flexWrap: 'wrap', marginBottom: 8 }}>
-                    <span className={'badge ' + (project.status || '')}>{project.status}</span>
+                    <span className={'badge ' + (project.status || '')}>{isFetched ? 'Ready' : project.status}</span>
                     {project.quality && <span className='pill'>{qLabel(project.quality)}</span>}
                     {project.clip_length && <span className='pill'>{project.clip_length}s clips</span>}
                   </div>
@@ -128,6 +192,8 @@ export default function ProjectPage() {
                   <div className='page-meta'>
                     {project.channel && <span>{project.channel}</span>}
                     {project.duration_seconds ? <span>{fmtDur(project.duration_seconds)}</span> : null}
+                    {resolution && <span>{resolution}</span>}
+                    {project.source_size ? <span>{fmtBytes(project.source_size)}</span> : null}
                     <span>{fmtDate(project.created_at)}</span>
                   </div>
                   <div className='stat-pills'>
@@ -137,7 +203,7 @@ export default function ProjectPage() {
                 </div>
               </div>
 
-              {job && project.status !== 'done' && project.status !== 'failed' && (
+              {job && project.status !== 'done' && project.status !== 'failed' && project.status !== 'fetched' && (
                 <div style={{ marginTop: 10 }}>
                   <div className='bar'><div style={{ width: (job.progress || 0) + '%' }} /></div>
                   <div className='muted'>{job.stage || job.status} - {job.progress || 0}%</div>
@@ -156,10 +222,78 @@ export default function ProjectPage() {
               )}
               {err && <p className='err'>{err}</p>}
               <div style={{ marginTop: 12, display: 'flex', gap: 8, flexWrap: 'wrap' }}>
-                {(project.status === 'failed' || stuck) && job && <button className='btn small' onClick={retry}>Retry</button>}
+                {(project.status === 'failed' || stuck) && <button className='btn small' onClick={retry} disabled={busy}>{busy ? 'Working...' : ((job && job.type === 'fetch') || !project.source_blob_url ? 'Retry fetch' : 'Retry')}</button>}
+                {project.status === 'failed' && !project.source_blob_url && project.source_type === 'youtube' && (
+                  <span className='tiny' style={{ alignSelf: 'center' }}>Tip: use “Download on my phone” from the New project screen.</span>
+                )}
                 <button className='btn ghost small' onClick={removeProject}>Delete</button>
               </div>
             </div>
+
+            {isFetched && (
+              <div className='card'>
+                <h2 className='section-title' style={{ marginBottom: 4 }}>Ready to generate</h2>
+                <p className='muted' style={{ marginTop: 0 }}>Source is ready. Choose options, then generate clips.</p>
+                <label>AI query (optional)</label>
+                <textarea value={genQuery} onChange={(e) => setGenQuery(e.target.value)} placeholder='Example: Find funny moments about AI mistakes' rows={3} style={{ width: '100%', resize: 'vertical', background: '#111114', color: '#fff', border: '1px solid #2a2a2f', borderRadius: 10, padding: 12, font: 'inherit' }} />
+                <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap', marginTop: 8 }}>
+                  {chips.map((c) => <button key={c} type='button' className='btn ghost small' onClick={() => setGenQuery(c)}>{c}</button>)}
+                </div>
+                <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 10, marginTop: 12 }}>
+                  <div>
+                    <label>Quality</label>
+                    <select value={genQuality} onChange={(e) => setGenQuality(e.target.value)}>
+                      <option value='720'>720p</option>
+                      <option value='1080'>1080p</option>
+                      <option value='1440'>1440p</option>
+                      <option value='2160'>4K</option>
+                    </select>
+                  </div>
+                  <div>
+                    <label>Clip length</label>
+                    <select value={genLen} onChange={(e) => setGenLen(e.target.value)}>
+                      <option value='15-30'>15-30 sec</option>
+                      <option value='30-60'>30-60 sec</option>
+                      <option value='60-90'>60-90 sec</option>
+                    </select>
+                  </div>
+                </div>
+                <label>Clips per video</label>
+                <select value={genMax} onChange={(e) => setGenMax(Number(e.target.value))}>
+                  {[3,5,8,10].map((n) => <option key={n} value={n}>{n} clips</option>)}
+                </select>
+                <div style={{ marginTop: 10 }}>
+                  <label>Output formats</label>
+                  <div style={{ display: 'flex', gap: 10, flexWrap: 'wrap' }}>
+                    {formatOptions.map(([val, label]) => (
+                      <label key={val} style={{ display: 'flex', gap: 6, alignItems: 'center', fontSize: 14 }}>
+                        <input type='checkbox' checked={genFormats.includes(val)} onChange={() => toggleGenFormat(val)} />
+                        <span>{label}</span>
+                      </label>
+                    ))}
+                  </div>
+                  <p className='tiny' style={{ marginTop: 6 }}>More formats take longer to render.</p>
+                </div>
+                <details className='advanced' style={{ marginTop: 10 }}>
+                  <summary>Advanced options</summary>
+                  <div className='advanced-body'>
+                    <div className='toggle-row'><div><div className='tlabel'>Remove dead air</div><div className='tdesc'>Cut silences longer than 0.8s.</div></div><label className='switch'><input type='checkbox' checked={genJumpCuts} onChange={(e)=>setGenJumpCuts(e.target.checked)} /><span className='slider' /></label></div>
+                    <div className='toggle-row'><div><div className='tlabel'>Hook overlay</div><div className='tdesc'>Show hook text at top for 3 seconds.</div></div><label className='switch'><input type='checkbox' checked={genHookOverlay} onChange={(e)=>setGenHookOverlay(e.target.checked)} /><span className='slider' /></label></div>
+                    <div className='toggle-row'><div><div className='tlabel'>Smart reframe (face tracking)</div><div className='tdesc'>Follow the speaker; falls back to blurred background.</div></div><label className='switch'><input type='checkbox' checked={genSmartReframe} onChange={(e)=>setGenSmartReframe(e.target.checked)} /><span className='slider' /></label></div>
+                    <div style={{ paddingTop: 10, borderTop: '1px solid #1f1f25' }}>
+                      <label style={{ marginTop: 0 }}>Caption style</label>
+                      <select value={genCaptionStyle} onChange={(e)=>setGenCaptionStyle(e.target.value)}>
+                        <option value='bold'>Bold yellow (viral)</option>
+                        <option value='clean'>White outline (clean)</option>
+                        <option value='minimal'>Minimal</option>
+                      </select>
+                    </div>
+                  </div>
+                </details>
+                <div style={{ height: 14 }} />
+                <button className='btn block' onClick={() => startStage('generate')} disabled={busy}>{busy ? 'Starting...' : 'Generate clips'}</button>
+              </div>
+            )}
 
             <div className='seg'>
               {['clips','transcript','insights','activity'].map((t) => (
@@ -177,6 +311,7 @@ export default function ProjectPage() {
     </>
   );
 }
+
 function ScoreBars({ breakdown }) {
   const b = breakdown || {};
   const items = [
