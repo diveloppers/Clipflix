@@ -361,55 +361,66 @@ export default function ProjectPage() {
                     </select>
                   </div>
                   <div>
-                    <label>Output type</label>
-                    <select value={genOutputType} onChange={(e) => {
-                      const v = e.target.value;
-                      setGenOutputType(v);
-                      if (v === 'long_cut') setGenFormats((cur) => (cur.length === 1 && cur[0] === '9:16' ? ['16:9'] : cur));
-                    }}>
-                      <option value='shorts'>Shorts (many short clips)</option>
-                      <option value='long_cut'>Long cut (10-15 min style)</option>
-                    </select>
+                    <label>Clip length</label>
+                    {genOutputType === 'long_cut' ? (
+                      <div className='muted' style={{ minHeight: 48, display: 'flex', alignItems: 'center', padding: '0 4px' }}>Long form uses 10–15 min.</div>
+                    ) : (
+                      <select value={genLen} onChange={(e) => setGenLen(e.target.value)}>
+                        <option value='15-30'>15-30 sec</option>
+                        <option value='30-60'>30-60 sec</option>
+                        <option value='60-90'>60-90 sec</option>
+                        <option value='90-180'>90 sec–3 min</option>
+                      </select>
+                    )}
                   </div>
                 </div>
+
+                <div className='toggle-row' style={{ marginTop: 12, padding: '12px 0', borderTop: '1px solid #1f1f25', borderBottom: '1px solid #1f1f25' }}>
+                  <div>
+                    <div className='tlabel'>Long form (optional)</div>
+                    <div className='tdesc'>Make a 10–15 min cut. Defaults to 16:9. Off by default.</div>
+                    {project?.duration_seconds && project.duration_seconds < 600 && <div className='tiny' style={{ color: '#f6c36a', marginTop: 4 }}>Source is shorter than 10 minutes, so long form is unavailable.</div>}
+                  </div>
+                  <label className='switch'>
+                    <input type='checkbox' checked={genOutputType === 'long_cut'} disabled={!!(project?.duration_seconds && project.duration_seconds < 600)} onChange={(e) => {
+                      const on = e.target.checked;
+                      setGenOutputType(on ? 'long_cut' : 'shorts');
+                      if (on) {
+                        setGenLongLength('10-15');
+                        setGenFormats((cur) => (cur.length === 1 && cur[0] === '9:16' ? ['16:9'] : cur));
+                      }
+                    }} />
+                    <span className='slider' />
+                  </label>
+                </div>
+
                 {genOutputType === 'long_cut' ? (
                   <div className='field-grid' style={{ marginTop: 10 }}>
                     <div>
-                      <label>Long cut length</label>
+                      <label>Long form length</label>
                       <select value={genLongLength} onChange={(e) => setGenLongLength(e.target.value)}>
-                        <option value='3-5'>3-5 min</option>
-                        <option value='5-10'>5-10 min</option>
-                        <option value='10-15'>10-15 min</option>
+                        <option value='10-15'>10–15 min</option>
                       </select>
                     </div>
                     <div>
-                      <label>Long cut mode</label>
+                      <label>Long form mode</label>
                       <select value={genLongMode} onChange={(e) => setGenLongMode(e.target.value)}>
                         <option value='best_segment'>Best segment (one continuous stretch)</option>
                         <option value='highlights_reel'>Highlights reel (stitched moments)</option>
                       </select>
                     </div>
-                    <p className='tiny' style={{ gridColumn: '1 / -1', margin: 0 }}>Long cuts are limited to 3 outputs per run. 16:9 is recommended. Large files (&gt;45 MB) are stored in Blob.</p>
+                    <p className='tiny' style={{ gridColumn: '1 / -1', margin: 0 }}>Long form is limited to 3 outputs per run. 16:9 is recommended. Files over 45 MB are stored in Blob.</p>
                   </div>
                 ) : (
-                  <div style={{ marginTop: 10 }}>
-                    <label>Clip length</label>
-                    <select value={genLen} onChange={(e) => setGenLen(e.target.value)}>
-                      <option value='15-30'>15-30 sec</option>
-                      <option value='30-60'>30-60 sec</option>
-                      <option value='60-90'>60-90 sec</option>
-                      <option value='90-180'>90 sec-3 min</option>
+                  <>
+                    <label>Clips per video</label>
+                    <select value={genMax} onChange={(e) => setGenMax(Number(e.target.value))}>
+                      {[3,5,8,10].map((n) => <option key={n} value={n}>{n} clips</option>)}
                     </select>
-                  </div>
+                  </>
                 )}
-                {genOutputType !== 'long_cut' && (<>
-                <label>Clips per video</label>
-                <select value={genMax} onChange={(e) => setGenMax(Number(e.target.value))}>
-                  {[3,5,8,10].map((n) => <option key={n} value={n}>{n} clips</option>)}
-                </select>
-                </>)}
                 {genOutputType === 'long_cut' && (
-                  <p className='warn' style={{ marginTop: 10 }}>Long cuts can take longer to render and may hit the 45-minute sandbox limit. Keep formats to 1-2 for best results.</p>
+                  <p className='warn' style={{ marginTop: 10 }}>Long form can take longer to render. Keep formats to 1–2 for best results.</p>
                 )}
                 <div style={{ marginTop: 10 }}>
                   <label>Output formats</label>
