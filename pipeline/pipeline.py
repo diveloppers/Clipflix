@@ -6,6 +6,7 @@ import subprocess
 import sys
 import time
 import math
+import mimetypes
 from pathlib import Path
 
 import requests
@@ -151,6 +152,181 @@ def clamp_score(v, fallback=50):
 
 def ensure_dir(p):
     Path(p).mkdir(parents=True, exist_ok=True)
+def probe_video(path):
+    dur = get_duration(path)
+    width = None
+    height = None
+    try:
+        code, out, err = run_cmd([ffprobe_bin(), '-v', 'error', '-select_streams', 'v:0', '-show_entries', 'stream=width,height', '-of', 'json', path])
+        if code == 0 and out:
+            j = json.loads(out)
+            streams = j.get('streams') or []
+            if streams:
+                w = streams[0].get('width')
+                h = streams[0].get('height')
+                if w: width = int(w)
+                if h: height = int(h)
+    except Exception as e:
+        log('probe width/height failed: ' + safe_msg(e))
+    return {'duration': dur, 'width': width, 'height': height}
+
+def head_info(url):
+    try:
+        r = requests.head(url, allow_redirects=True, timeout=30)
+        ct = (r.headers.get('content-type') or '').lower()
+        cl = r.headers.get('content-length')
+        size = int(cl) if cl and str(cl).isdigit() else None
+        # some endpoints don't support HEAD well
+        if r.status_code >= 400 or (size is None and not ct):
+            g = requests.get(url, stream=True, timeout=30, headers={'Range': 'bytes=0-0'})
+            ct = (g.headers.get('content-type') or ct or '').lower()
+            cr = g.headers.get('content-range') or ''
+            m = re.search(r'/(\d+)$', cr)
+            if m:
+                size = int(m.group(1))
+            elif g.headers.get('content-length') and str(g.headers.get('content-length')).isdigit():
+                # only 1 byte range; ignore
+                pass
+            try: g.close()
+            except Exception: pass
+        return {'content_type': ct, 'size': size, 'status': r.status_code}
+    except Exception as e:
+        log('HEAD check failed: ' + safe_msg(e))
+        return {'content_type': '', 'size': None, 'status': 0}
+
+def upload_to_blob(file_path, pathname, content_type='video/mp4'):
+    token = cfg.get('blobToken') or os.environ.get('BLOB_READ_WRITE_TOKEN') or ''
+    if not token:
+        raise RuntimeError('Missing BLOB_READ_WRITE_TOKEN for source upload')
+    size = os.path.getsize(file_path)
+    log(f'uploading source to blob: {pathname} ({size} bytes)')
+    # Try python SDK first (supports multipart for large files)
+    try:
+        from vercel.blob import put as blob_put
+        from vercel.blob import BlobServiceOptions
+        from vercel.api import session as vercel_session
+        import vercel.blob as _vb
+        # Use sync API in this sync context
+        from vercel.blob.sync import put_blob
+        # Build credentials from token
+        from vercel.blob import BlobCredentials
+        options = BlobServiceOptions(credentials_factory=lambda: BlobCredentials(token=token))
+        with vercel_session(service_options=[options]):
+            with open(file_path, 'rb') as f:
+                result = put_blob(pathname, f, access='public', content_length=size, content_type=content_type, add_random_suffix=True, allow_overwrite=False)
+        url = getattr(result, 'url', None) or (result.get('url') if isinstance(result, dict) else None)
+        if not url:
+            # try attribute access
+            url = result.url
+        log('blob upload complete: ' + str(url)[:120])
+        return {'url': url, 'pathname': getattr(result, 'pathname', pathname)}
+    except Exception as e:
+        log('python blob sdk upload failed, trying REST: ' + safe_msg(e))
+
+    # REST fallback: single PUT (works well up to ~500MB; for larger we chunk via multipart API)
+    # Multipart REST
+    if size > 100 * 1024 * 1024:
+        return upload_to_blob_multipart(file_path, pathname, content_type, token)
+    return upload_to_blob_simple(file_path, pathname, content_type, token)
+
+def upload_to_blob_simple(file_path, pathname, content_type, token):
+    import urllib.parse
+    url = 'https://blob.vercel-storage.com/' + urllib.parse.quote(pathname, safe='/')
+    headers = {
+        'authorization': 'Bearer ' + token,
+        'x-api-version': '7',
+        'x-add-random-suffix': '1',
+        'content-type': content_type or 'application/octet-stream',
+    }
+    with open(file_path, 'rb') as f:
+        r = requests.put(url, headers=headers, data=f, timeout=600)
+    if not r.ok:
+        raise RuntimeError('Blob upload failed: ' + str(r.status_code) + ' ' + r.text[:300])
+    j = r.json()
+    return {'url': j.get('url'), 'pathname': j.get('pathname') or pathname}
+
+def upload_to_blob_multipart(file_path, pathname, content_type, token):
+    import urllib.parse
+    # Vercel blob multipart: create -> upload parts -> complete
+    base = 'https://blob.vercel-storage.com/mpu'
+    headers = {
+        'authorization': 'Bearer ' + token,
+        'x-api-version': '7',
+        'content-type': content_type or 'application/octet-stream',
+    }
+    pathname_enc = urllib.parse.quote(pathname, safe='/')
+    # create
+    r = requests.post(base + '/' + pathname_enc, headers={**headers, 'x-mpu-action': 'create', 'x-add-random-suffix': '1'}, timeout=60)
+    if not r.ok:
+        # fallback to simple
+        log('mpu create failed, falling back to simple put: ' + r.text[:200])
+        return upload_to_blob_simple(file_path, pathname, content_type, token)
+    j = r.json()
+    upload_id = j.get('uploadId')
+    key = j.get('key') or pathname
+    if not upload_id:
+        return upload_to_blob_simple(file_path, pathname, content_type, token)
+    part_size = 20 * 1024 * 1024
+    parts = []
+    part_number = 1
+    with open(file_path, 'rb') as f:
+        while True:
+            chunk = f.read(part_size)
+            if not chunk:
+                break
+            pr = requests.post(
+                base + '/' + pathname_enc,
+                headers={**headers, 'x-mpu-action': 'upload', 'x-upload-id': upload_id, 'x-part-number': str(part_number), 'x-mpu-key': key},
+                data=chunk,
+                timeout=300,
+            )
+            if not pr.ok:
+                # abort
+                try:
+                    requests.post(base + '/' + pathname_enc, headers={**headers, 'x-mpu-action': 'cancel', 'x-upload-id': upload_id, 'x-mpu-key': key}, timeout=30)
+                except Exception:
+                    pass
+                raise RuntimeError('Blob multipart upload failed part ' + str(part_number) + ': ' + pr.text[:200])
+            pj = pr.json() if pr.text else {}
+            parts.append({'partNumber': part_number, 'etag': pj.get('etag') or pr.headers.get('etag') or ''})
+            log(f'uploaded part {part_number}')
+            part_number += 1
+    cr = requests.post(
+        base + '/' + pathname_enc,
+        headers={**headers, 'x-mpu-action': 'complete', 'x-upload-id': upload_id, 'x-mpu-key': key},
+        json={'parts': parts},
+        timeout=120,
+    )
+    if not cr.ok:
+        raise RuntimeError('Blob multipart complete failed: ' + cr.text[:300])
+    cj = cr.json()
+    return {'url': cj.get('url'), 'pathname': cj.get('pathname') or key}
+
+def download_source_to_local(url, out='source.mp4'):
+    # if it's a blob url or http url
+    log('downloading source from storage')
+    r = requests.get(url, stream=True, timeout=120)
+    if not r.ok:
+        raise RuntimeError('Could not download stored source: HTTP ' + str(r.status_code))
+    ct = (r.headers.get('content-type') or '').lower()
+    ext = 'mp4'
+    if 'webm' in ct: ext = 'webm'
+    elif 'matroska' in ct or 'mkv' in ct: ext = 'mkv'
+    elif 'quicktime' in ct or 'mov' in ct: ext = 'mov'
+    elif 'mp4' in ct or 'mpeg' in ct: ext = 'mp4'
+    # prefer url extension
+    m = re.search(r'\.([a-zA-Z0-9]{2,5})(?:\?|$)', url)
+    if m:
+        e = m.group(1).lower()
+        if e in ('mp4','webm','mkv','mov','m4v'):
+            ext = e
+    out = 'source.' + ext
+    with open(out, 'wb') as f:
+        for chunk in r.iter_content(chunk_size=1024 * 1024):
+            if chunk:
+                f.write(chunk)
+    return out
+
 def find_deno():
     p = shutil.which('deno')
     if p:
@@ -342,19 +518,22 @@ def download_youtube():
     err.detail = short
     err.full_detail = detail
     raise err
-def groq_transcribe(file, offset):
+def groq_transcribe(file, offset, language=None):
     for attempt in range(5):
         try:
+            data = {
+                'model': 'whisper-large-v3-turbo',
+                'response_format': 'verbose_json',
+                'timestamp_granularities[]': ['word', 'segment'],
+            }
+            if language:
+                data['language'] = language
             with open(file, 'rb') as f:
                 r = requests.post(
                     'https://api.groq.com/openai/v1/audio/transcriptions',
                     headers={'Authorization': 'Bearer ' + cfg['groqKey']},
                     files={'file': (os.path.basename(file), f, 'audio/mpeg')},
-                    data={
-                        'model': 'whisper-large-v3-turbo',
-                        'response_format': 'verbose_json',
-                        'timestamp_granularities[]': ['word', 'segment'],
-                    },
+                    data=data,
                     timeout=300,
                 )
             if r.status_code == 429:
@@ -373,6 +552,160 @@ def groq_transcribe(file, offset):
             log('groq attempt failed: ' + safe_msg(e))
             sleep(3)
     raise RuntimeError('Groq rate limit reached, try again in a few minutes')
+def groq_translate(file, offset):
+    # Groq Whisper translation endpoint (audio -> English). Best-effort.
+    for attempt in range(3):
+        try:
+            with open(file, 'rb') as f:
+                r = requests.post(
+                    'https://api.groq.com/openai/v1/audio/translations',
+                    headers={'Authorization': 'Bearer ' + cfg['groqKey']},
+                    files={'file': (os.path.basename(file), f, 'audio/mpeg')},
+                    data={
+                        'model': 'whisper-large-v3',
+                        'response_format': 'verbose_json',
+                        'temperature': '0',
+                    },
+                    timeout=300,
+                )
+            if r.status_code == 429:
+                log('Groq translation rate limited, waiting 20s...')
+                sleep(20)
+                continue
+            if not r.ok:
+                raise RuntimeError('Groq translate ' + str(r.status_code) + ': ' + r.text[:300])
+            j = r.json()
+            segs = []
+            for sg in (j.get('segments') or []):
+                segs.append({'s': float(sg.get('start', 0)) + offset, 'e': float(sg.get('end', 0)) + offset, 't': str(sg.get('text') or '').strip()})
+            text = str(j.get('text') or '').strip()
+            return {'segs': segs, 'text': text}
+        except Exception as e:
+            if attempt >= 2:
+                raise
+            log('groq translate attempt failed: ' + safe_msg(e))
+            sleep(2)
+    raise RuntimeError('Groq translation failed')
+
+def translate_segments_to_english(segs):
+    # Fallback: translate segment texts via LLM, preserve timings.
+    out = []
+    batch = []
+    def flush_batch():
+        if not batch:
+            return
+        src = NL.join([f"[{i}] {t}" for i, t in batch])
+        try:
+            res = llm(
+                'Translate each numbered line to natural English. Return JSON {"lines":[{"i":<number>,"t":"<english translation>"}]}. Keep meaning and tone.' + NL + src,
+                system='You translate subtitles. Reply with ONLY valid JSON.',
+                tag='translate-segments',
+                temperature=0.1,
+                json_mode=True,
+            )
+            items = res.get('lines') if isinstance(res, dict) else None
+            mp = {}
+            if isinstance(items, list):
+                for it in items:
+                    if isinstance(it, dict):
+                        try: mp[int(it.get('i'))] = str(it.get('t') or '').strip()
+                        except Exception: pass
+            for i, t in batch:
+                out.append(mp.get(i, t))
+        except Exception as e:
+            log('segment translation failed: ' + safe_msg(e))
+            for _, t in batch:
+                out.append(t)
+        batch.clear()
+
+    for i, sg in enumerate(segs):
+        batch.append((i, str(sg.get('t') or '')))
+        if len(batch) >= 20:
+            flush_batch()
+    flush_batch()
+    return out
+
+def build_words_from_segments(segs):
+    words = []
+    for sg in segs:
+        txt = str(sg.get('t') or '').strip()
+        if not txt:
+            continue
+        parts = [p for p in re.split(r'\s+', txt) if p]
+        if not parts:
+            continue
+        st = float(sg.get('s') or 0)
+        en = float(sg.get('e') or 0)
+        if en <= st:
+            en = st + max(0.4, 0.25 * len(parts))
+        dur = max(0.2, en - st)
+        stepw = dur / len(parts)
+        for i, w in enumerate(parts):
+            ws = st + i * stepw
+            we = st + (i + 1) * stepw if i < len(parts) - 1 else en
+            words.append({'w': w, 's': ws, 'e': we})
+    return words
+
+def maybe_translate_for_captions(source_parts, segs, words, language, caption_lang):
+    # Return (caption_words, caption_segs, caption_language) for on-video captions.
+    if caption_lang != 'en':
+        return words, segs, (language or '')
+    lang = (language or '').lower()
+    if lang in ('en', 'english'):
+        return words, segs, language
+    log('translating captions to English')
+    # Try Groq audio translation endpoint on audio chunks
+    try:
+        translated_segs = []
+        for i, part in enumerate(source_parts):
+            tr = groq_translate(part, i * 1200)
+            for sg in (tr.get('segs') or []):
+                if str(sg.get('t') or '').strip():
+                    translated_segs.append(sg)
+        if translated_segs:
+            tw = build_words_from_segments(translated_segs)
+            if tw:
+                log('caption translation via Groq translation endpoint')
+                return tw, translated_segs, 'en'
+    except Exception as e:
+        log('Groq translation endpoint unavailable: ' + safe_msg(e))
+    # Fallback: LLM translation of existing segments
+    try:
+        translated_texts = translate_segments_to_english(segs)
+        translated_segs = []
+        for sg, t in zip(segs, translated_texts):
+            translated_segs.append({'s': float(sg.get('s') or 0), 'e': float(sg.get('e') or 0), 't': str(t or '').strip()})
+        tw = build_words_from_segments(translated_segs)
+        if tw:
+            log('caption translation via LLM fallback')
+            return tw, translated_segs, 'en'
+    except Exception as e:
+        log('caption translation fallback failed: ' + safe_msg(e))
+    return words, segs, language
+
+def content_language_instruction(copy_lang, language, for_hook=False, caption_lang='original'):
+    # copy_lang: 'same' or 'en'
+    if for_hook:
+        # Hook overlay must use same language as captions
+        if caption_lang == 'en':
+            return '\nWrite the hook in English.'
+        if copy_lang == 'en':
+            return '\nWrite the hook in English.'
+        if language:
+            return f'\nWrite the hook in the same language as the video (language code: {language}).'
+        return '\nWrite the hook in the same language as the video.'
+    if copy_lang == 'en':
+        return '\nWrite all titles, hooks, summary, chapter titles, topics, reasons, and post copy in English.'
+    if language:
+        return f'\nWrite all titles, hooks, summary, chapter titles, topics, reasons, and post copy in the same language as the video (language code: {language}). Do not translate to English unless the video is in English.'
+    return '\nWrite all titles, hooks, summary, chapter titles, topics, reasons, and post copy in the same language as the video.'
+
+def ai_guidance():
+    q = str(cfg.get('aiQuery') or '').strip()
+    if not q:
+        return ''
+    return "\n\nHIGH PRIORITY USER REQUEST: The user asked for clips matching this: " + q + "\nOnly pick clips that clearly match this request. If a moment does not match, skip it. Prefer moments that best satisfy this request."
+
 SYSTEM = 'You are an expert short-form video editor. From the transcript, pick the moments most likely to go viral on TikTok, Reels and Shorts: strong hooks, emotional peaks, surprising claims, stories with a payoff, quotable lines. Each clip must start at the beginning of a thought and end at the end of one. Reply with ONLY valid JSON, no markdown, in this shape: {"clips":[{"start":<seconds>,"end":<seconds>,"score":<0-100>,"title":"<catchy title>","hook":"<the opening line>","reason":"<why it works>"}]}'
 
 def llm(user, system=SYSTEM, temperature=0.3, json_mode=True, tag='llm'):
@@ -454,31 +787,291 @@ def ts_ass(t):
 def ass_escape(s):
     return str(s or '').replace('{', '').replace('}', '').replace('\\', '').replace('\n', ' ').replace('\r', ' ').strip()
 
-def caption_style_opts(options):
-    style = (options or {}).get('captionStyle') or 'bold'
-    if style == 'minimal':
-        return {'font': 'DejaVu Sans', 'size': 58, 'primary': '&H00FFFFFF&', 'outline': '&H00000000&', 'border': 3, 'shadow': 0, 'bold': 0, 'marginV': 420, 'highlight': None}
-    if style == 'clean':
-        return {'font': 'DejaVu Sans', 'size': 68, 'primary': '&H00FFFFFF&', 'outline': '&H00000000&', 'border': 5, 'shadow': 1, 'bold': -1, 'marginV': 620, 'highlight': None}
-    return {'font': 'Anton', 'size': 84, 'primary': '&H00FFFFFF&', 'outline': '&H00000000&', 'border': 7, 'shadow': 3, 'bold': 0, 'marginV': 640, 'highlight': '&H00D4FF&'}
+FONT_DIR = Path('fonts')
+FONT_DIR.mkdir(exist_ok=True)
 
-def make_ass(words, off, hook_text, options):
-    st = caption_style_opts(options)
+BUNDLED_FONT_FILES = {
+    'latin': 'NotoSans-Bold.ttf',
+    'arabic': 'NotoSansArabic-Bold.ttf',
+    'latin_display': 'Anton-Regular.ttf',
+}
+# Extra script -> (filename, download_url) for on-demand download
+NOTO_FONT_SOURCES = {
+    'hebrew': ('NotoSansHebrew-Bold.ttf', 'https://raw.githubusercontent.com/notofonts/notofonts.github.io/main/fonts/NotoSansHebrew/hinted/ttf/NotoSansHebrew-Bold.ttf'),
+    'devanagari': ('NotoSansDevanagari-Bold.ttf', 'https://raw.githubusercontent.com/notofonts/notofonts.github.io/main/fonts/NotoSansDevanagari/hinted/ttf/NotoSansDevanagari-Bold.ttf'),
+    'thai': ('NotoSansThai-Bold.ttf', 'https://raw.githubusercontent.com/notofonts/notofonts.github.io/main/fonts/NotoSansThai/hinted/ttf/NotoSansThai-Bold.ttf'),
+    'cyrillic': ('NotoSans-Bold.ttf', None), # covered by NotoSans
+    'greek': ('NotoSans-Bold.ttf', None),
+    'bengali': ('NotoSansBengali-Bold.ttf', 'https://raw.githubusercontent.com/notofonts/notofonts.github.io/main/fonts/NotoSansBengali/hinted/ttf/NotoSansBengali-Bold.ttf'),
+    'ethiopic': ('NotoSansEthiopic-Bold.ttf', 'https://raw.githubusercontent.com/notofonts/notofonts.github.io/main/fonts/NotoSansEthiopic/hinted/ttf/NotoSansEthiopic-Bold.ttf'),
+    'tamil': ('NotoSansTamil-Bold.ttf', 'https://raw.githubusercontent.com/notofonts/notofonts.github.io/main/fonts/NotoSansTamil/hinted/ttf/NotoSansTamil-Bold.ttf'),
+    'khmer': ('NotoSansKhmer-Bold.ttf', 'https://raw.githubusercontent.com/notofonts/notofonts.github.io/main/fonts/NotoSansKhmer/hinted/ttf/NotoSansKhmer-Bold.ttf'),
+    'georgian': ('NotoSansGeorgian-Bold.ttf', 'https://raw.githubusercontent.com/notofonts/notofonts.github.io/main/fonts/NotoSansGeorgian/hinted/ttf/NotoSansGeorgian-Bold.ttf'),
+    'armenian': ('NotoSansArmenian-Bold.ttf', 'https://raw.githubusercontent.com/notofonts/notofonts.github.io/main/fonts/NotoSansArmenian/hinted/ttf/NotoSansArmenian-Bold.ttf'),
+}
+# CJK fallback: try Noto Sans SC/JP/KR (large). We'll attempt download if needed.
+CJK_FONT_SOURCES = {
+    'han': ('NotoSansSC-Bold.ttf', 'https://raw.githubusercontent.com/notofonts/noto-cjk/main/Sans/OTF/SimplifiedChinese/NotoSansSC-Bold.otf'),
+    'hiragana': ('NotoSansJP-Bold.otf', 'https://raw.githubusercontent.com/notofonts/noto-cjk/main/Sans/OTF/Japanese/NotoSansJP-Bold.otf'),
+    'katakana': ('NotoSansJP-Bold.otf', 'https://raw.githubusercontent.com/notofonts/noto-cjk/main/Sans/OTF/Japanese/NotoSansJP-Bold.otf'),
+    'hangul': ('NotoSansKR-Bold.otf', 'https://raw.githubusercontent.com/notofonts/noto-cjk/main/Sans/OTF/Korean/NotoSansKR-Bold.otf'),
+}
+
+_FONT_FAMILY_CACHE = {}
+
+def font_family_name(path):
+    p = str(path)
+    if p in _FONT_FAMILY_CACHE:
+        return _FONT_FAMILY_CACHE[p]
+    name = None
+    try:
+        from fontTools.ttLib import TTFont
+        font = TTFont(p)
+        # prefer Typographic Family (nameID 16) then Family (1), English
+        candidates = []
+        for rec in font['name'].names:
+            if rec.nameID not in (16, 1):
+                continue
+            try:
+                val = rec.toUnicode()
+            except Exception:
+                continue
+            candidates.append((rec.nameID, rec.platformID, rec.langID, val))
+        # prefer nameID 16
+        for nid in (16, 1):
+            for _, plat, lang, val in candidates:
+                if nid == _[0] if False else False:
+                    pass
+        for nid in (16, 1):
+            for rec in font['name'].names:
+                if rec.nameID != nid:
+                    continue
+                try:
+                    val = rec.toUnicode().strip()
+                except Exception:
+                    continue
+                if val:
+                    name = val
+                    # prefer Windows/Unicode English
+                    if rec.platformID == 3 and rec.langID in (0x409, 1033):
+                        _FONT_FAMILY_CACHE[p] = name
+                        font.close()
+                        return name
+        font.close()
+    except Exception as e:
+        log('font family read failed for ' + p + ': ' + safe_msg(e))
+    if not name:
+        # fallback from filename
+        name = Path(p).stem.replace('-Bold', '').replace('-Regular', '').replace('_', ' ')
+    _FONT_FAMILY_CACHE[p] = name
+    return name
+
+def _is_ttf_or_otf(path):
+    try:
+        b = Path(path).read_bytes()[:4]
+        return b in (b'\x00\x01\x00\x00', b'OTTO', b'ttcf', b'true')
+    except Exception:
+        return False
+
+def ensure_font_file(filename, url=None):
+    p = FONT_DIR / filename
+    if p.exists() and p.stat().st_size > 10000 and _is_ttf_or_otf(p):
+        return p
+    if not url:
+        return p if p.exists() else None
+    try:
+        log('downloading font ' + filename)
+        r = requests.get(url, timeout=60)
+        if r.ok and len(r.content) > 10000:
+            p.write_bytes(r.content)
+            if _is_ttf_or_otf(p):
+                return p
+            else:
+                log('downloaded font has bad signature: ' + filename)
+                try: p.unlink()
+                except Exception: pass
+        else:
+            log('font download failed: ' + filename + ' status=' + str(r.status_code))
+    except Exception as e:
+        log('font download error ' + filename + ': ' + safe_msg(e))
+    return None
+
+def detect_script_char(ch):
+    cp = ord(ch)
+    # Latin incl extended
+    if (0x0041 <= cp <= 0x024F) or (0x1E00 <= cp <= 0x1EFF) or (0x2C60 <= cp <= 0x2C7F):
+        return 'latin'
+    if 0x0600 <= cp <= 0x06FF or 0x0750 <= cp <= 0x077F or 0x08A0 <= cp <= 0x08FF or 0xFB50 <= cp <= 0xFDFF or 0xFE70 <= cp <= 0xFEFF:
+        return 'arabic'
+    if 0x0400 <= cp <= 0x04FF or 0x0500 <= cp <= 0x052F or 0x2DE0 <= cp <= 0x2DFF or 0xA640 <= cp <= 0xA69F:
+        return 'cyrillic'
+    if 0x0370 <= cp <= 0x03FF or 0x1F00 <= cp <= 0x1FFF:
+        return 'greek'
+    if 0x0590 <= cp <= 0x05FF or 0xFB1D <= cp <= 0xFB4F:
+        return 'hebrew'
+    if 0x0900 <= cp <= 0x097F:
+        return 'devanagari'
+    if 0x0980 <= cp <= 0x09FF:
+        return 'bengali'
+    if 0x0B80 <= cp <= 0x0BFF:
+        return 'tamil'
+    if 0x0E00 <= cp <= 0x0E7F:
+        return 'thai'
+    if 0x1200 <= cp <= 0x137F:
+        return 'ethiopic'
+    if 0x10A0 <= cp <= 0x10FF or 0x2D00 <= cp <= 0x2D2F:
+        return 'georgian'
+    if 0x0530 <= cp <= 0x058F:
+        return 'armenian'
+    if 0x1780 <= cp <= 0x17FF:
+        return 'khmer'
+    if 0x3040 <= cp <= 0x309F:
+        return 'hiragana'
+    if 0x30A0 <= cp <= 0x30FF:
+        return 'katakana'
+    if 0xAC00 <= cp <= 0xD7AF or 0x1100 <= cp <= 0x11FF:
+        return 'hangul'
+    if 0x4E00 <= cp <= 0x9FFF or 0x3400 <= cp <= 0x4DBF:
+        return 'han'
+    return None
+
+def detect_script(text):
+    counts = {}
+    for ch in str(text or ''):
+        s = detect_script_char(ch)
+        if not s:
+            continue
+        counts[s] = counts.get(s, 0) + 1
+    if not counts:
+        return 'latin'
+    # prefer non-latin if present significantly (mixed captions)
+    non_latin = {k: v for k, v in counts.items() if k != 'latin'}
+    if non_latin:
+        return max(non_latin.items(), key=lambda kv: kv[1])[0]
+    return 'latin'
+
+def script_is_rtl(script):
+    return script in ('arabic', 'hebrew')
+
+def resolve_font_for_script(script, style='bold'):
+    # For Latin in bold viral style, prefer Anton
+    if script == 'latin' and style == 'bold':
+        fname = BUNDLED_FONT_FILES.get('latin_display')
+        p = FONT_DIR / fname if fname else None
+        if p and p.exists() and _is_ttf_or_otf(p):
+            return p, font_family_name(p)
+        # fallback to Noto Sans Bold
+    # bundled / mapped fonts
+    if script in ('latin', 'cyrillic', 'greek'):
+        fname = BUNDLED_FONT_FILES['latin']
+        p = ensure_font_file(fname)
+        if p:
+            return p, font_family_name(p)
+    if script == 'arabic':
+        fname = BUNDLED_FONT_FILES['arabic']
+        p = ensure_font_file(fname)
+        if p:
+            return p, font_family_name(p)
+    # on-demand mapped scripts
+    src = NOTO_FONT_SOURCES.get(script)
+    if src:
+        fname, url = src
+        p = ensure_font_file(fname, url)
+        if p:
+            return p, font_family_name(p)
+    # CJK
+    src = CJK_FONT_SOURCES.get(script)
+    if src:
+        fname, url = src
+        p = ensure_font_file(fname, url)
+        if p:
+            return p, font_family_name(p)
+    return None, None
+
+def caption_font_for_text(text, options):
+    script = detect_script(text)
+    style = (options or {}).get('captionStyle') or 'bold'
+    font_path, family = resolve_font_for_script(script, style)
+    # if no font found for non-latin, try Latin Noto as last resort only for latin
+    if not family and script == 'latin':
+        p = ensure_font_file(BUNDLED_FONT_FILES['latin'])
+        if p:
+            font_path, family = p, font_family_name(p)
+    return {'script': script, 'font_path': font_path, 'family': family, 'rtl': script_is_rtl(script)}
+
+def caption_style_opts(options, font_family=None, rtl=False):
+    style = (options or {}).get('captionStyle') or 'bold'
+    # default font families by style (Latin)
+    if style == 'minimal':
+        base = {'font': font_family or 'Noto Sans', 'size': 58, 'primary': '&H00FFFFFF&', 'outline': '&H00000000&', 'border': 3, 'shadow': 0, 'bold': 0, 'marginV': 420, 'highlight': None}
+    elif style == 'clean':
+        base = {'font': font_family or 'Noto Sans', 'size': 68, 'primary': '&H00FFFFFF&', 'outline': '&H00000000&', 'border': 5, 'shadow': 1, 'bold': -1, 'marginV': 620, 'highlight': None}
+    else:
+        base = {'font': font_family or 'Anton', 'size': 84, 'primary': '&H00FFFFFF&', 'outline': '&H00000000&', 'border': 7, 'shadow': 3, 'bold': 0, 'marginV': 640, 'highlight': '&H00D4FF&'}
+    # For RTL scripts we keep same size/colors but don't rely on Anton
+    if rtl and not font_family:
+        base['font'] = 'Noto Sans Arabic'
+    return base
+
+FORMAT_SPECS = {
+    '9:16': {'w': 1080, 'h': 1920},
+    '1:1':  {'w': 1080, 'h': 1080},
+    '4:5':  {'w': 1080, 'h': 1350},
+    '16:9': {'w': 1920, 'h': 1080},
+}
+
+def normalize_formats(v):
+    allowed = ['9:16','1:1','4:5','16:9']
+    if isinstance(v, str):
+        v = [v]
+    if not isinstance(v, list):
+        v = ['9:16']
+    out = []
+    for x in v:
+        s = str(x)
+        if s in allowed and s not in out:
+            out.append(s)
+    return out or ['9:16']
+
+def make_ass(words, off, hook_text, options, out_w=1080, out_h=1920, caption_font_info=None):
+    caption_font_info = caption_font_info or {}
+    script = caption_font_info.get('script') or detect_script(' '.join(str(w.get('w','')) for w in (words or [])[:50]))
+    rtl = bool(caption_font_info.get('rtl') or script_is_rtl(script))
+    font_family = caption_font_info.get('family')
+    st = caption_style_opts(options, font_family=font_family, rtl=rtl)
     hook_on = not ((options or {}).get('hookOverlay') is False)
+    scale = out_h / 1920.0
+    font_size = max(28, int(round(st['size'] * (scale if out_h >= 1080 else 0.85))))
+    margin_v = max(40, int(round(st['marginV'] * scale)))
+    hook_margin_v = max(40, int(round(180 * scale)))
+    hook_font = max(28, int(round(62 * scale)))
+    if out_w > out_h:
+        font_size = max(30, int(round(st['size'] * 0.6)))
+        margin_v = max(50, int(round(out_h * 0.12)))
+        hook_margin_v = max(30, int(round(out_h * 0.08)))
+        hook_font = 48
+    # Hook font: use caption font for same-script rendering; fallback to Noto Sans
+    hook_family = font_family or 'Noto Sans'
     head = [
-        '[Script Info]', 'ScriptType: v4.00+', 'PlayResX: 1080', 'PlayResY: 1920', '',
+        '[Script Info]', 'ScriptType: v4.00+', f'PlayResX: {out_w}', f'PlayResY: {out_h}', 'WrapStyle: 0', 'ScaledBorderAndShadow: yes', '',
         '[V4+ Styles]',
         'Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding',
-        f"Style: Default,{st['font']},{st['size']},{st['primary']},{st['primary']},{st['outline']},&H80000000,{st['bold']},0,0,0,100,100,1,0,1,{st['border']},{st['shadow']},2,60,60,{st['marginV']},1",
-        "Style: Hook,DejaVu Sans,62,&H00FFFFFF&,&H00FFFFFF&,&H00000000&,&H64000000,-1,0,0,0,100,100,0,0,3,4,0,8,80,80,180,1",
+        f"Style: Default,{st['font']},{font_size},{st['primary']},{st['primary']},{st['outline']},&H80000000,{st['bold']},0,0,0,100,100,0,0,1,{st['border']},{st['shadow']},2,60,60,{margin_v},1",
+        f"Style: Hook,{hook_family},{hook_font},&H00FFFFFF&,&H00FFFFFF&,&H00000000&,&H64000000,-1,0,0,0,100,100,0,0,3,4,0,8,80,80,{hook_margin_v},1",
         '', '[Events]',
         'Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text',
     ]
     def clean(x):
-        return ass_escape(x).upper()
+        t = ass_escape(x)
+        # Don't uppercase RTL/complex scripts; uppercase is a Latin styling choice
+        if rtl or script in ('devanagari','bengali','tamil','thai','ethiopic','khmer','georgian','armenian','han','hiragana','katakana','hangul'):
+            return t
+        return t.upper()
     ev = []
     if hook_on and hook_text:
         hook = ass_escape(hook_text)[:90]
+        if not rtl:
+            hook = hook
         ev.append('Dialogue: 1,' + ts_ass(0) + ',' + ts_ass(min(3.0, 3.0)) + ',Hook,,0,0,0,,' + hook)
     for g in range(0, len(words), 3):
         grp = words[g:g+3]
@@ -622,17 +1215,15 @@ def smooth_positions(samples, alpha=0.25):
     return out
 
 def build_crop_expr(samples, src_w, src_h, out_w=1080, out_h=1920):
-    """Build ffmpeg crop filter string for 9:16 following face. Returns None for fallback."""
+    """Build ffmpeg crop filter string following face. Returns None for fallback."""
     if not samples or src_w <= 0 or src_h <= 0:
         return None
-    # compute crop size (9:16) that fits in source
     target_ar = out_w / out_h
     crop_h = src_h
     crop_w = int(crop_h * target_ar)
     if crop_w > src_w:
         crop_w = src_w
         crop_h = int(crop_w / target_ar)
-    # make even
     crop_w -= crop_w % 2
     crop_h -= crop_h % 2
     if crop_w <= 0 or crop_h <= 0 or crop_w > src_w or crop_h > src_h:
@@ -641,11 +1232,11 @@ def build_crop_expr(samples, src_w, src_h, out_w=1080, out_h=1920):
     max_x = src_w - crop_w
     max_y = src_h - crop_h
 
-    # build keyframe points (time -> x)
+    y_bias = 0.38 if out_h >= out_w else 0.45
     pts = []
     for s in samples:
         desired_x = s['cx'] - crop_w / 2.0
-        desired_y = s['cy'] - crop_h * 0.38  # bias slightly above center for face
+        desired_y = s['cy'] - crop_h * y_bias
         x = max(0, min(max_x, desired_x))
         y = max(0, min(max_y, desired_y))
         pts.append((float(s['t']), x, y))
@@ -697,51 +1288,162 @@ def has_subtitles_filter():
     try:
         code, out, err = run_cmd([ffmpeg_bin(), '-hide_banner', '-filters'], capture=True)
         text = (out or '') + (err or '')
-        return 'subtitles' in text.lower()
+        return 'subtitles' in text.lower() or ' ass ' in (' ' + text.lower() + ' ')
     except Exception:
         return False
 
-def verify_subtitles():
-    """Verify subtitles filter actually works by rendering a tiny test."""
-    ok = has_subtitles_filter()
-    if not ok:
-        log('subtitles filter not found in ffmpeg')
-        return False
-    # quick runtime test
+def ffmpeg_buildconf_text():
     try:
-        ensure_dir('fonts')
-        test_ass = 'test.ass'
-        Path(test_ass).write_text("""[Script Info]
+        code, out, err = run_cmd([ffmpeg_bin(), '-hide_banner', '-buildconf'], capture=True)
+        return ((out or '') + '\n' + (err or '')).lower()
+    except Exception:
+        return ''
+
+def ffmpeg_has_libass_shaping():
+    txt = ffmpeg_buildconf_text()
+    if not txt:
+        return None  # unknown
+    has_ass = ('--enable-libass' in txt) or ('libass' in txt)
+    has_hb = ('--enable-libharfbuzz' in txt) or ('harfbuzz' in txt)
+    has_fr = ('--enable-libfribidi' in txt) or ('fribidi' in txt)
+    return bool(has_ass and has_hb and has_fr)
+
+def _download_static_ffmpeg_if_needed():
+    """Try to install a full static ffmpeg with libass+harfbuzz+fribidi on Linux x64."""
+    import platform, tarfile, shutil as _shutil
+    if not (sys.platform.startswith('linux') and platform.machine() in ('x86_64', 'amd64')):
+        return False
+    # If current ffmpeg already has shaping, nothing to do
+    shaped = ffmpeg_has_libass_shaping()
+    if shaped is True:
+        return True
+    url = 'https://johnvansickle.com/ffmpeg/releases/ffmpeg-release-amd64-static.tar.xz'
+    archive = 'ffmpeg-static.tar.xz'
+    try:
+        log('downloading static ffmpeg build for better subtitle shaping')
+        with requests.get(url, stream=True, timeout=300) as r:
+            r.raise_for_status()
+            with open(archive, 'wb') as f:
+                for chunk in r.iter_content(chunk_size=1024 * 256):
+                    if chunk:
+                        f.write(chunk)
+        with tarfile.open(archive, 'r:*') as tf:
+            members = tf.getmembers()
+            ff = None
+            fp = None
+            for m in members:
+                base = os.path.basename(m.name)
+                if base == 'ffmpeg' and m.isfile():
+                    ff = m
+                if base == 'ffprobe' and m.isfile():
+                    fp = m
+            if not ff:
+                log('static ffmpeg archive missing ffmpeg binary')
+                return False
+            ensure_dir('bin')
+            tf.extract(ff, 'bin')
+            ff_path = os.path.join('bin', ff.name)
+            # normalize path
+            target_ff = os.path.join('bin', 'ffmpeg')
+            if ff_path != target_ff:
+                _shutil.move(ff_path, target_ff)
+                ff_path = target_ff
+            os.chmod(ff_path, 0o755)
+            cfg['ffmpegPath'] = os.path.abspath(ff_path)
+            if fp:
+                tf.extract(fp, 'bin')
+                fp_path = os.path.join('bin', fp.name)
+                target_fp = os.path.join('bin', 'ffprobe')
+                if fp_path != target_fp:
+                    _shutil.move(fp_path, target_fp)
+                    fp_path = target_fp
+                os.chmod(fp_path, 0o755)
+                cfg['ffprobePath'] = os.path.abspath(fp_path)
+        try: os.remove(archive)
+        except Exception: pass
+        # cleanup extracted dirs
+        for p in Path('bin').iterdir():
+            if p.is_dir():
+                try: _shutil.rmtree(p)
+                except Exception: pass
+        log('static ffmpeg ready: ' + cfg.get('ffmpegPath', ''))
+        return True
+    except Exception as e:
+        log('static ffmpeg download failed: ' + safe_msg(e))
+        try: os.remove(archive)
+        except Exception: pass
+        return False
+
+def verify_subtitles():
+    """Return (ok, reason). Verifies subtitles filter and Arabic+Latin rendering."""
+    if not has_subtitles_filter():
+        return False, 'ffmpeg subtitles filter (libass) is not available in this runtime'
+    ensure_dir('fonts')
+    # make sure bundled fonts exist (they should be written by start route)
+    latin = ensure_font_file(BUNDLED_FONT_FILES['latin'])
+    arabic = ensure_font_file(BUNDLED_FONT_FILES['arabic'])
+    anton = ensure_font_file(BUNDLED_FONT_FILES['latin_display'])
+    if not latin or not arabic:
+        missing = []
+        if not latin: missing.append('NotoSans-Bold.ttf')
+        if not arabic: missing.append('NotoSansArabic-Bold.ttf')
+        return False, 'Missing caption font files: ' + ', '.join(missing)
+
+    # If shaping support is missing, try better ffmpeg before testing
+    shaped = ffmpeg_has_libass_shaping()
+    if shaped is False:
+        log('ffmpeg build may lack libass+harfbuzz+fribidi; trying static ffmpeg')
+        _download_static_ffmpeg_if_needed()
+
+    latin_family = font_family_name(latin)
+    arabic_family = font_family_name(arabic)
+    test_ass = 'test_caption.ass'
+    ass_text = f"""[Script Info]
 ScriptType: v4.00+
 PlayResX: 1080
 PlayResY: 1920
 [V4+ Styles]
 Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding
-Style: D,DejaVu Sans,50,&H00FFFFFF&,&H00FFFFFF&,&H00000000&,&H00000000,0,0,0,0,100,100,0,0,1,2,0,2,10,10,10,1
+Style: Latin,{latin_family},72,&H00FFFFFF&,&H00FFFFFF&,&H00000000&,&H00000000,0,0,0,0,100,100,0,0,1,4,0,2,60,60,640,1
+Style: Arabic,{arabic_family},72,&H00FFFFFF&,&H00FFFFFF&,&H00000000&,&H00000000,0,0,0,0,100,100,0,0,1,4,0,2,60,60,500,1
 [Events]
 Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
-Dialogue: 0,0:00:00.00,0:00:00.50,D,,0,0,0,,TEST
-""")
-        code, out, err = run_cmd([ffmpeg_bin(), '-y', '-f', 'lavfi', '-i', 'color=size=1080x1920:rate=30:color=black', '-vf', f"subtitles={test_ass}", '-frames:v', '1', 'testsub.mp4'], capture=True)
-        if code == 0 and os.path.exists('testsub.mp4'):
-            log('subtitles filter verified')
-            try: os.remove('testsub.mp4')
-            except Exception: pass
-            try: os.remove(test_ass)
-            except Exception: pass
-            return True
-        log('subtitles filter test failed: ' + safe_msg((err or out)[-400:]))
-        try: os.remove(test_ass)
-        except Exception: pass
-        return False
+Dialogue: 0,0:00:00.00,0:00:01.00,Latin,,0,0,0,,HELLO WORLD
+Dialogue: 0,0:00:00.00,0:00:01.00,Arabic,,0,0,0,,مرحبا بالعالم
+"""
+    Path(test_ass).write_text(ass_text, encoding='utf-8')
+    try:
+        cmd = [ffmpeg_bin(), '-y', '-f', 'lavfi', '-i', 'color=size=1080x1920:rate=30:color=black',
+               '-vf', f"subtitles={escape_filter_path(test_ass)}:fontsdir=fonts", '-t', '1', '-frames:v', '30', 'test_caption.mp4']
+        code, out, err = run_cmd(cmd, capture=True, timeout=60)
+        log_text = ((err or '') + '\n' + (out or ''))
+        low = log_text.lower()
+        if code != 0 or not os.path.exists('test_caption.mp4'):
+            return False, 'Caption self-test render failed: ' + safe_msg(log_text[-500:])
+        bad_markers = ['fontselect:', 'glyph not found', 'no usable font', 'font not found', 'invalid font', 'error opening font']
+        found = [m for m in bad_markers if m in low]
+        # "fontselect" appears sometimes as normal info? better only fail on explicit missing/glyph warnings
+        hard = [m for m in found if m != 'fontselect:']
+        # fontselect line containing "failed" or "not found"
+        if 'fontselect:' in low and ('not found' in low or 'failed' in low):
+            hard.append('fontselect warning')
+        if hard:
+            return False, 'Caption self-test found font/glyph warnings: ' + ', '.join(sorted(set(hard))) + ' | ' + safe_msg(log_text[-400:])
+        # basic sanity: file size
+        if os.path.getsize('test_caption.mp4') < 1000:
+            return False, 'Caption self-test produced an empty output file'
+        log('caption self-test passed (Arabic+Latin)')
+        return True, ''
     except Exception as e:
-        log('subtitles verify error: ' + safe_msg(e))
-        return False
-def build_smart_crop(source, cs, ce, use_absolute_time=False):
+        return False, 'Caption self-test error: ' + safe_msg(e)
+    finally:
+        for p in ('test_caption.mp4', 'test_caption.ass'):
+            try: os.remove(p)
+            except Exception: pass
+def build_smart_crop(source, cs, ce, use_absolute_time=False, out_w=1080, out_h=1920):
     samples = detect_face_positions(source, cs, ce, step_s=0.5)
     if not samples:
         return None
-    # need src size
     import cv2
     cap = cv2.VideoCapture(source)
     if not cap.isOpened():
@@ -753,31 +1455,192 @@ def build_smart_crop(source, cs, ce, use_absolute_time=False):
         return None
     samples = smooth_positions(samples, alpha=0.25)
     if use_absolute_time:
-        # shift sample times by clip start so expression matches absolute source time
         samples = [{**s, 't': s['t'] + cs} for s in samples]
-    crop = build_crop_expr(samples, src_w, src_h, 1080, 1920)
+    crop = build_crop_expr(samples, src_w, src_h, out_w, out_h)
     return crop
 
 def escape_filter_path(p):
     # escape for ffmpeg filter argument
     return p.replace('\\', '\\\\').replace(':', '\\:').replace("'", "\\'")
 
-def render_clip(source, cs, ce, words, hook_text, options, out_name, idx, subs_ok):
+def render_stitch_clip(source, segments, words, hook_text, options, out_name, idx, subs_ok, fmt='9:16', caption_state=None, caption_words=None):
+    # segments: [{s,e}, ...] in source timeline
+    spec = FORMAT_SPECS.get(fmt, FORMAT_SPECS['9:16'])
+    out_w, out_h = spec['w'], spec['h']
+    hook_on = not ((options or {}).get('hookOverlay') is False)
+    smart_reframe = (options or {}).get('smartReframe', True)
+    if fmt == '16:9':
+        smart_reframe = False
+    caption_state = caption_state or {}
+    caption_words = caption_words if caption_words is not None else words
+    segs_clean = []
+    for sg in segments:
+        ss = float(sg.get('s', 0)); ee = float(sg.get('e', 0))
+        if ee - ss >= 0.5:
+            segs_clean.append({'s': ss, 'e': ee})
+    if not segs_clean:
+        raise RuntimeError('No valid segments for highlights reel')
+
+    # Build remapped caption words to stitched timeline (accounting for 0.3s crossfades)
+    fade = 0.3 if len(segs_clean) > 1 else 0.0
+    remapped = []
+    out_cursor = 0.0
+    for si, sg in enumerate(segs_clean):
+        ss, ee = sg['s'], sg['e']
+        dur_s = ee - ss
+        for w in caption_words:
+            ws = float(w.get('s', 0)); we = float(w.get('e', 0))
+            if we <= ss or ws >= ee:
+                continue
+            nws = max(ws, ss) - ss + out_cursor
+            nwe = min(we, ee) - ss + out_cursor
+            if nwe > nws:
+                remapped.append({'w': w.get('w', ''), 's': nws, 'e': nwe})
+        out_cursor += dur_s
+        if si < len(segs_clean) - 1:
+            out_cursor -= fade
+    total_dur = max(1.0, out_cursor)
+
+    use_subs = bool(subs_ok) and len(remapped) > 0
+    caption_font_info = None
+    if use_subs:
+        sample_text = ' '.join(str(w.get('w','')) for w in remapped[:80]) + ' ' + str(hook_text or '')
+        caption_font_info = caption_font_for_text(sample_text, options)
+        if not caption_font_info.get('family'):
+            use_subs = False
+            caption_state.setdefault('warnings', []).append(f"Captions disabled for highlights reel {idx+1} ({fmt}): no font for script '{caption_font_info.get('script')}' .")
+
+    ass_name = None
+    if use_subs:
+        ass_name = f'clip_{idx}_stitch_{fmt.replace(":","x")}.ass'
+        Path(ass_name).write_text(make_ass(remapped, 0, hook_text, {**(options or {}), 'hookOverlay': hook_on}, out_w=out_w, out_h=out_h, caption_font_info=caption_font_info), encoding='utf-8')
+    sub_filter = f",subtitles={escape_filter_path(ass_name)}:fontsdir=fonts" if (use_subs and ass_name) else ''
+
+    # If single segment, just render normally
+    if len(segs_clean) == 1:
+        return render_clip(source, segs_clean[0]['s'], segs_clean[0]['e'], words, hook_text, options, out_name, idx, subs_ok, fmt=fmt, caption_state=caption_state, caption_words=caption_words)
+
+    # Build filter_complex with xfade/acrossfade
+    fc = ''
+    vlabels = []
+    alabels = []
+    for n, sg in enumerate(segs_clean):
+        ss = f"{sg['s']:.3f}"; to = f"{sg['e']:.3f}"
+        if fmt == '16:9':
+            vchain = f"[0:v]trim=start={ss}:end={to},setpts=PTS-STARTPTS,scale={out_w}:{out_h}:force_original_aspect_ratio=increase,crop={out_w}:{out_h},setsar=1[v{n}]"
+        elif smart_reframe:
+            crop_expr = build_smart_crop(source, sg['s'], sg['e'], use_absolute_time=True, out_w=out_w, out_h=out_h)
+            if crop_expr:
+                vchain = f"[0:v]{crop_expr},trim=start={ss}:end={to},setpts=PTS-STARTPTS,scale={out_w}:{out_h}:force_original_aspect_ratio=increase,crop={out_w}:{out_h},setsar=1[v{n}]"
+            else:
+                small_w = max(2, int(out_w * 0.2) // 2 * 2)
+                small_h = max(2, int(out_h * 0.2) // 2 * 2)
+                vchain = (f"[0:v]trim=start={ss}:end={to},setpts=PTS-STARTPTS,split=2[v{n}a][v{n}b];"
+                          f"[v{n}a]scale={small_w}:{small_h}:force_original_aspect_ratio=increase,crop={small_w}:{small_h},boxblur=6:2,scale={out_w}:{out_h}[v{n}bg];"
+                          f"[v{n}b]scale={out_w}:{out_h}:force_original_aspect_ratio=decrease[v{n}fg];"
+                          f"[v{n}bg][v{n}fg]overlay=(W-w)/2:(H-h)/2,setsar=1[v{n}]")
+        else:
+            small_w = max(2, int(out_w * 0.2) // 2 * 2)
+            small_h = max(2, int(out_h * 0.2) // 2 * 2)
+            vchain = (f"[0:v]trim=start={ss}:end={to},setpts=PTS-STARTPTS,split=2[v{n}a][v{n}b];"
+                      f"[v{n}a]scale={small_w}:{small_h}:force_original_aspect_ratio=increase,crop={small_w}:{small_h},boxblur=6:2,scale={out_w}:{out_h}[v{n}bg];"
+                      f"[v{n}b]scale={out_w}:{out_h}:force_original_aspect_ratio=decrease[v{n}fg];"
+                      f"[v{n}bg][v{n}fg]overlay=(W-w)/2:(H-h)/2,setsar=1[v{n}]")
+        achain = f"[0:a]atrim=start={ss}:end={to},asetpts=PTS-STARTPTS[a{n}]"
+        fc += vchain + ';' + achain + ';'
+        vlabels.append(f"[v{n}]")
+        alabels.append(f"[a{n}]")
+
+    # chain xfade/acrossfade
+    cur_v = vlabels[0]
+    cur_a = alabels[0]
+    cum = segs_clean[0]['e'] - segs_clean[0]['s']
+    for n in range(1, len(segs_clean)):
+        dur_n = segs_clean[n]['e'] - segs_clean[n]['s']
+        offset = max(0.0, cum - fade)
+        out_v = f"[vx{n}]" if n < len(segs_clean) - 1 else "[vxf]"
+        out_a = f"[ax{n}]" if n < len(segs_clean) - 1 else "[axf]"
+        fc += f"{cur_v}{vlabels[n]}xfade=transition=fade:duration={fade:.2f}:offset={offset:.3f}{out_v};"
+        fc += f"{cur_a}{alabels[n]}acrossfade=d={fade:.2f}:c1=tri:c2=tri{out_a};"
+        cur_v, cur_a = out_v, out_a
+        cum = offset + dur_n
+
+    if sub_filter:
+        fc += f"{cur_v}{sub_filter.lstrip(',')}[vout]"
+    else:
+        fc += f"{cur_v}null[vout]"
+
+    cmd = [ffmpeg_bin(), '-y', '-i', source, '-filter_complex', fc,
+           '-map', '[vout]', '-map', cur_a,
+           '-c:v', 'libx264', '-preset', 'veryfast', '-crf', '23', '-maxrate', '3500k', '-bufsize', '7000k', '-pix_fmt', 'yuv420p',
+           '-c:a', 'aac', '-b:a', '128k', '-movflags', '+faststart', out_name]
+    code, out, err = run_cmd(cmd, capture=True)
+    if code != 0:
+        # fallback: no crossfade concat
+        log('xfade stitch failed, falling back to hard cuts: ' + safe_msg((err or out)[-300:]))
+        fc2 = ''
+        for n, sg in enumerate(segs_clean):
+            ss = f"{sg['s']:.3f}"; to = f"{sg['e']:.3f}"
+            if fmt == '16:9':
+                vchain = f"[0:v]trim=start={ss}:end={to},setpts=PTS-STARTPTS,scale={out_w}:{out_h}:force_original_aspect_ratio=increase,crop={out_w}:{out_h},setsar=1[v{n}]"
+            else:
+                small_w = max(2, int(out_w * 0.2) // 2 * 2)
+                small_h = max(2, int(out_h * 0.2) // 2 * 2)
+                vchain = (f"[0:v]trim=start={ss}:end={to},setpts=PTS-STARTPTS,split=2[v{n}a][v{n}b];"
+                          f"[v{n}a]scale={small_w}:{small_h}:force_original_aspect_ratio=increase,crop={small_w}:{small_h},boxblur=6:2,scale={out_w}:{out_h}[v{n}bg];"
+                          f"[v{n}b]scale={out_w}:{out_h}:force_original_aspect_ratio=decrease[v{n}fg];"
+                          f"[v{n}bg][v{n}fg]overlay=(W-w)/2:(H-h)/2,setsar=1[v{n}]")
+            achain = f"[0:a]atrim=start={ss}:end={to},asetpts=PTS-STARTPTS[a{n}]"
+            fc2 += vchain + ';' + achain + ';'
+        fc2 += ''.join([f"[v{n}]" for n in range(len(segs_clean))]) + ''.join([f"[a{n}]" for n in range(len(segs_clean))]) + f"concat=n={len(segs_clean)}:v=1:a=1[cv][ca];"
+        if sub_filter:
+            fc2 += f"[cv]{sub_filter.lstrip(',')}[vout]"
+        else:
+            fc2 += "[cv]null[vout]"
+        cmd2 = [ffmpeg_bin(), '-y', '-i', source, '-filter_complex', fc2,
+               '-map', '[vout]', '-map', '[ca]',
+               '-c:v', 'libx264', '-preset', 'veryfast', '-crf', '23', '-maxrate', '3500k', '-bufsize', '7000k', '-pix_fmt', 'yuv420p',
+               '-c:a', 'aac', '-b:a', '128k', '-movflags', '+faststart', out_name]
+        code2, out2, err2 = run_cmd(cmd2, capture=True)
+        if code2 != 0:
+            raise RuntimeError((err2 or out2)[-800:])
+
+def render_clip(source, cs, ce, words, hook_text, options, out_name, idx, subs_ok, fmt='9:16', caption_state=None, caption_words=None):
+    spec = FORMAT_SPECS.get(fmt, FORMAT_SPECS['9:16'])
+    out_w, out_h = spec['w'], spec['h']
     hook_on = not ((options or {}).get('hookOverlay') is False)
     do_jump_cuts = bool((options or {}).get('jumpCuts'))
     smart_reframe = (options or {}).get('smartReframe', True)
-    use_subs = subs_ok and len(words) > 0
+    if fmt == '16:9':
+        smart_reframe = False
+
+    caption_state = caption_state or {}
+    caption_words = caption_words if caption_words is not None else words
+    use_subs = bool(subs_ok) and len(caption_words) > 0
+    caption_font_info = None
+    if use_subs:
+        sample_text = ' '.join(str(w.get('w', '')) for w in caption_words[:80])
+        if hook_text:
+            sample_text = sample_text + ' ' + str(hook_text)
+        caption_font_info = caption_font_for_text(sample_text, options)
+        if not caption_font_info.get('family'):
+            use_subs = False
+            reason = f"Captions disabled for clip {idx+1} ({fmt}): no font available for detected script '{caption_font_info.get('script')}'."
+            log(reason)
+            caption_state.setdefault('warnings', []).append(reason)
 
     def write_ass(ass_words, label=''):
-        ass_name = f'clip_{idx}{label}.ass'
-        Path(ass_name).write_text(make_ass(ass_words, 0, hook_text, {**(options or {}), 'hookOverlay': hook_on}), encoding='utf-8')
+        ass_name = f'clip_{idx}{label}_{fmt.replace(":","x")}.ass'
+        Path(ass_name).write_text(make_ass(ass_words, 0, hook_text, {**(options or {}), 'hookOverlay': hook_on}, out_w=out_w, out_h=out_h, caption_font_info=caption_font_info), encoding='utf-8')
         return ass_name
 
     def blur_bg_filter(prefix='[0:v]'):
+        small_w = max(2, int(out_w * 0.2) // 2 * 2)
+        small_h = max(2, int(out_h * 0.2) // 2 * 2)
         return (
             f"{prefix}split=2[{idx}a][{idx}b];"
-            f"[{idx}a]scale=216:384:force_original_aspect_ratio=increase,crop=216:384,boxblur=6:2,scale=1080:1920[{idx}bg];"
-            f"[{idx}b]scale=1080:1920:force_original_aspect_ratio=decrease[{idx}fg];"
+            f"[{idx}a]scale={small_w}:{small_h}:force_original_aspect_ratio=increase,crop={small_w}:{small_h},boxblur=6:2,scale={out_w}:{out_h}[{idx}bg];"
+            f"[{idx}b]scale={out_w}:{out_h}:force_original_aspect_ratio=decrease[{idx}fg];"
             f"[{idx}bg][{idx}fg]overlay=(W-w)/2:(H-h)/2"
         )
 
@@ -785,22 +1648,24 @@ def render_clip(source, cs, ce, words, hook_text, options, out_name, idx, subs_o
         if not crop_expr:
             return blur_bg_filter(prefix)
         return (
-            f"{prefix}{crop_expr},scale=1080:1920:force_original_aspect_ratio=increase,crop=1080:1920"
+            f"{prefix}{crop_expr},scale={out_w}:{out_h}:force_original_aspect_ratio=increase,crop={out_w}:{out_h}"
         )
 
-    # determine crop for smart reframe
+    def plain_landscape_filter(prefix='[0:v]'):
+        return f"{prefix}scale={out_w}:{out_h}:force_original_aspect_ratio=increase,crop={out_w}:{out_h}"
+
     crop_expr_abs = None
     crop_expr_rel = None
-    if smart_reframe:
+    if smart_reframe and fmt != '16:9':
         try:
-            crop_expr_abs = build_smart_crop(source, cs, ce, use_absolute_time=True)
-            crop_expr_rel = build_smart_crop(source, cs, ce, use_absolute_time=False)
+            crop_expr_abs = build_smart_crop(source, cs, ce, use_absolute_time=True, out_w=out_w, out_h=out_h)
+            crop_expr_rel = build_smart_crop(source, cs, ce, use_absolute_time=False, out_w=out_w, out_h=out_h)
             if crop_expr_abs or crop_expr_rel:
-                log(f'clip {idx}: smart reframe enabled')
+                log(f'clip {idx} {fmt}: smart reframe enabled')
             else:
-                log(f'clip {idx}: no face found, using blurred background')
+                log(f'clip {idx} {fmt}: no face found, using blurred background')
         except Exception as e:
-            log(f'clip {idx}: smart reframe failed, fallback: ' + safe_msg(e))
+            log(f'clip {idx} {fmt}: smart reframe failed, fallback: ' + safe_msg(e))
             crop_expr_abs = None
             crop_expr_rel = None
 
@@ -814,31 +1679,37 @@ def render_clip(source, cs, ce, words, hook_text, options, out_name, idx, subs_o
 
         if not segs_to_render:
             local_crop = crop_expr_rel
-            base = smart_filter('[0:v]', local_crop) if (smart_reframe and local_crop) else blur_bg_filter('[0:v]')
+            if fmt == '16:9':
+                base = plain_landscape_filter('[0:v]')
+            else:
+                base = smart_filter('[0:v]', local_crop) if (smart_reframe and local_crop) else blur_bg_filter('[0:v]')
             fg = base + (sub_filter + '[v]' if sub_filter else '[v]')
             cmd = [ffmpeg_bin(), '-y', '-ss', str(cs), '-t', str(ce - cs), '-i', source,
                    '-filter_complex', fg, '-map', '[v]', '-map', '0:a?',
-                   '-c:v', 'libx264', '-preset', 'veryfast', '-crf', '23', '-pix_fmt', 'yuv420p',
+                   '-c:v', 'libx264', '-preset', 'veryfast', '-crf', '23', '-maxrate', '4500k', '-bufsize', '9000k', '-pix_fmt', 'yuv420p',
                    '-c:a', 'aac', '-b:a', '128k', '-movflags', '+faststart', out_name]
             code, out, err = run_cmd(cmd, capture=True)
             if code != 0:
                 raise RuntimeError((err or out)[-800:])
             return
 
-        # jump cuts: no -ss, use trim filters (absolute times)
         parts_v = []
         parts_a = []
         fc = ''
         for n, seg in enumerate(segs_to_render):
             ss = f"{seg['s']:.3f}"
             to = f"{seg['e']:.3f}"
-            if smart_reframe and crop_expr_abs:
-                vchain = f"[0:v]{crop_expr_abs},trim=start={ss}:end={to},setpts=PTS-STARTPTS,scale=1080:1920:force_original_aspect_ratio=increase,crop=1080:1920[{n}v]"
+            if fmt == '16:9':
+                vchain = f"[0:v]trim=start={ss}:end={to},setpts=PTS-STARTPTS,scale={out_w}:{out_h}:force_original_aspect_ratio=increase,crop={out_w}:{out_h}[{n}v]"
+            elif smart_reframe and crop_expr_abs:
+                vchain = f"[0:v]{crop_expr_abs},trim=start={ss}:end={to},setpts=PTS-STARTPTS,scale={out_w}:{out_h}:force_original_aspect_ratio=increase,crop={out_w}:{out_h}[{n}v]"
             else:
+                small_w = max(2, int(out_w * 0.2) // 2 * 2)
+                small_h = max(2, int(out_h * 0.2) // 2 * 2)
                 vchain = (
                     f"[0:v]trim=start={ss}:end={to},setpts=PTS-STARTPTS,split=2[{n}a][{n}b];"
-                    f"[{n}a]scale=216:384:force_original_aspect_ratio=increase,crop=216:384,boxblur=6:2,scale=1080:1920[{n}bg];"
-                    f"[{n}b]scale=1080:1920:force_original_aspect_ratio=decrease[{n}fg];"
+                    f"[{n}a]scale={small_w}:{small_h}:force_original_aspect_ratio=increase,crop={small_w}:{small_h},boxblur=6:2,scale={out_w}:{out_h}[{n}bg];"
+                    f"[{n}b]scale={out_w}:{out_h}:force_original_aspect_ratio=decrease[{n}fg];"
                     f"[{n}bg][{n}fg]overlay=(W-w)/2:(H-h)/2[{n}v]"
                 )
             achain = f"[0:a]atrim=start={ss}:end={to},asetpts=PTS-STARTPTS[{n}aout]"
@@ -852,17 +1723,16 @@ def render_clip(source, cs, ce, words, hook_text, options, out_name, idx, subs_o
             fc += "[cv]null[v]"
         cmd = [ffmpeg_bin(), '-y', '-i', source, '-filter_complex', fc,
                '-map', '[v]', '-map', '[ca]',
-               '-c:v', 'libx264', '-preset', 'veryfast', '-crf', '23', '-pix_fmt', 'yuv420p',
+               '-c:v', 'libx264', '-preset', 'veryfast', '-crf', '23', '-maxrate', '4500k', '-bufsize', '9000k', '-pix_fmt', 'yuv420p',
                '-c:a', 'aac', '-b:a', '128k', '-movflags', '+faststart', out_name]
         code, out, err = run_cmd(cmd, capture=True)
         if code != 0:
             raise RuntimeError((err or out)[-800:])
 
-    # Try jump cuts if requested
     if do_jump_cuts:
         jc_segs = detect_jump_cuts(words, cs, ce)
         if jc_segs and len(jc_segs) > 1:
-            remapped = remap_words_for_segments(words, jc_segs)
+            remapped = remap_words_for_segments(caption_words, jc_segs)
             try:
                 run_render(jc_segs, remapped, '_jc')
                 return
@@ -871,31 +1741,161 @@ def render_clip(source, cs, ce, words, hook_text, options, out_name, idx, subs_o
                 try: os.remove(out_name)
                 except Exception: pass
 
-    ass_words = [{'w': w['w'], 's': float(w['s']) - cs, 'e': float(w['e']) - cs} for w in words]
+    ass_words = [{'w': w['w'], 's': float(w['s']) - cs, 'e': float(w['e']) - cs} for w in caption_words]
     run_render(None, ass_words, '')
-def main():
+
+def fetch_main():
+    # Stage 1: fetch/check source and store in Blob.
+    options = cfg.get('options') if isinstance(cfg.get('options'), dict) else {}
+    source_type = cfg.get('sourceType')
+    source_url = cfg.get('sourceUrl') or ''
+    project_id = cfg['projectId']
+
+    def set_fetching(progress, stage):
+        log(f'step {progress}% - {stage} (fetching)')
+        try:
+            patch('jobs', 'id=eq.' + cfg['jobId'], {'progress': progress, 'stage': stage, 'status': 'running'})
+            patch('projects', 'id=eq.' + project_id, {'status': 'fetching'})
+        except Exception as e:
+            log('step update failed: ' + safe_msg(e))
+
+    def mark_fetched(patch_body):
+        body = {'status': 'fetched', 'error': None}
+        body.update(patch_body or {})
+        patch('projects', 'id=eq.' + project_id, body)
+        patch('jobs', 'id=eq.' + cfg['jobId'], {'status': 'done', 'progress': 100, 'stage': 'Ready'})
+
+    if source_type == 'upload':
+        set_fetching(10, 'Checking uploaded file')
+        info = head_info(source_url)
+        size = info.get('size')
+        meta = {'duration': None, 'width': None, 'height': None}
+        try:
+            set_fetching(40, 'Reading video info')
+            code, out, err = run_cmd([ffprobe_bin(), '-v', 'error', '-show_entries', 'format=duration:stream=width,height', '-of', 'json', source_url], timeout=60)
+            if code == 0 and out:
+                j = json.loads(out)
+                fmt = j.get('format') or {}
+                if fmt.get('duration'):
+                    meta['duration'] = float(fmt['duration'])
+                for st in (j.get('streams') or []):
+                    if st.get('width') and st.get('height'):
+                        meta['width'] = int(st['width'])
+                        meta['height'] = int(st['height'])
+                        break
+        except Exception as e:
+            log('remote probe failed: ' + safe_msg(e))
+        patch_body = {'source_blob_url': source_url, 'source_size': size}
+        if meta.get('duration'): patch_body['duration_seconds'] = meta['duration']
+        if meta.get('width'): patch_body['source_width'] = meta['width']
+        if meta.get('height'): patch_body['source_height'] = meta['height']
+        set_fetching(90, 'Ready')
+        mark_fetched(patch_body)
+        return
+
+    if source_type == 'url':
+        set_fetching(5, 'Downloading video link')
+        source_file = download_source_to_local(source_url, 'source.mp4')
+        if not source_file or not os.path.exists(source_file):
+            picked = pick_source_file()
+            if not picked:
+                raise RuntimeError('Could not download the video link')
+            source_file = picked
+        set_fetching(35, 'Reading video info')
+        meta = probe_video(source_file)
+        size = os.path.getsize(source_file)
+        ext = Path(source_file).suffix.lstrip('.') or 'mp4'
+        ct = 'video/mp4' if ext == 'mp4' else ('video/webm' if ext == 'webm' else 'video/quicktime' if ext in ('mov', 'm4v') else 'video/mp4')
+        set_fetching(50, 'Storing source video')
+        up = upload_to_blob(source_file, f"sources/{cfg['userId']}/{cfg['projectId']}/source.{ext}", ct)
+        patch_body = {
+            'source_blob_url': up['url'],
+            'source_size': size,
+            'duration_seconds': meta.get('duration') or None,
+            'source_width': meta.get('width'),
+            'source_height': meta.get('height'),
+        }
+        set_fetching(95, 'Ready')
+        mark_fetched(patch_body)
+        try: os.remove(source_file)
+        except Exception: pass
+        return
+
+    if source_type == 'youtube':
+        set_fetching(2, 'Preparing YouTube download')
+        try:
+            source_file = download_youtube()
+        except Exception as e:
+            msg = 'Could not download this YouTube video in the cloud. Use "Download on my phone" below, then open the project from the link the script prints.'
+            err = RuntimeError(msg)
+            err.detail = safe_msg(getattr(e, 'detail', '') or str(e))[:500]
+            err.full_detail = safe_msg(getattr(e, 'full_detail', '') or str(e))[:800]
+            raise err
+        if not source_file or not os.path.exists(source_file):
+            picked = pick_source_file()
+            if not picked:
+                raise RuntimeError('Could not download this YouTube video in the cloud. Use "Download on my phone" below, then open the project from the link the script prints.')
+            source_file = picked
+        set_fetching(55, 'Reading video info')
+        meta = probe_video(source_file)
+        size = os.path.getsize(source_file)
+        ext = Path(source_file).suffix.lstrip('.') or 'mp4'
+        ct = 'video/mp4' if ext == 'mp4' else ('video/webm' if ext == 'webm' else 'video/mp4')
+        set_fetching(65, 'Storing source video')
+        up = upload_to_blob(source_file, f"sources/{cfg['userId']}/{cfg['projectId']}/source.{ext}", ct)
+        patch_body = {
+            'source_blob_url': up['url'],
+            'source_size': size,
+            'duration_seconds': meta.get('duration') or None,
+            'source_width': meta.get('width'),
+            'source_height': meta.get('height'),
+        }
+        set_fetching(95, 'Ready')
+        mark_fetched(patch_body)
+        try: os.remove(source_file)
+        except Exception: pass
+        return
+
+    raise RuntimeError('Unknown source type')
+
+
+def generate_main():
     trimmed_note = None
     options = cfg.get('options') if isinstance(cfg.get('options'), dict) else {}
 
     delete_rows('clips', 'project_id=eq.' + cfg['projectId'])
-    delete_rows('transcripts', 'project_id=eq.' + cfg['projectId'])
+    # Keep transcript if it exists and we are reusing it
+    existing_transcript = None
+    try:
+        rows = rest('transcripts?project_id=eq.' + cfg['projectId'] + '&select=id,language,words,segments,full_text&limit=1', 'GET')
+        if rows and isinstance(rows, list) and len(rows) > 0:
+            trow = rows[0]
+            segs0 = trow.get('segments') or []
+            if isinstance(segs0, list) and len(segs0) > 0:
+                existing_transcript = trow
+    except Exception as e:
+        log('transcript lookup failed: ' + safe_msg(e))
 
-    step(2, 'Preparing download' if cfg.get('sourceType') == 'youtube' else 'Downloading video', 'downloading')
+    # Always need source video for rendering
+    step(2, 'Downloading stored source', 'downloading')
     source_file = 'source.mp4'
-    if cfg.get('sourceType') == 'youtube':
-        source_file = download_youtube()
+    source_blob_url = cfg.get('sourceBlobUrl') or cfg.get('sourceUrl') or ''
+    if source_blob_url:
+        source_file = download_source_to_local(source_blob_url, 'source.mp4')
     else:
-        log('downloading source URL')
-        r = requests.get(cfg['sourceUrl'], stream=True, timeout=120)
-        if not r.ok:
-            raise RuntimeError('Could not download video: HTTP ' + str(r.status_code))
-        ct = (r.headers.get('content-type') or '').lower()
-        ext = 'webm' if 'webm' in ct else ('mkv' if 'matroska' in ct or 'mkv' in ct else ('mov' if 'quicktime' in ct else 'mp4'))
-        source_file = 'source.' + ext
-        with open(source_file, 'wb') as f:
-            for chunk in r.iter_content(chunk_size=1024 * 1024):
-                if chunk:
-                    f.write(chunk)
+        if cfg.get('sourceType') == 'youtube':
+            source_file = download_youtube()
+        else:
+            r = requests.get(cfg['sourceUrl'], stream=True, timeout=120)
+            if not r.ok:
+                raise RuntimeError('Could not download video: HTTP ' + str(r.status_code))
+            ct = (r.headers.get('content-type') or '').lower()
+            ext = 'webm' if 'webm' in ct else ('mkv' if 'matroska' in ct or 'mkv' in ct else ('mov' if 'quicktime' in ct else 'mp4'))
+            source_file = 'source.' + ext
+            with open(source_file, 'wb') as f:
+                for chunk in r.iter_content(chunk_size=1024 * 1024):
+                    if chunk:
+                        f.write(chunk)
 
     if not source_file or not os.path.exists(source_file):
         picked = pick_source_file()
@@ -944,28 +1944,103 @@ def main():
         except Exception:
             pass
 
-    step(10, 'Extracting audio', 'transcribing')
     work_source = source_file
-    ff(['-y', '-i', work_source, '-vn', '-ac', '1', '-ar', '16000', '-b:a', '32k', '-f', 'segment', '-segment_time', '1200', '-reset_timestamps', '1', 'aud_%03d.mp3'], check=True)
-    parts = sorted([p.name for p in Path('.').iterdir() if p.name.startswith('aud_') and p.suffix == '.mp3'])
-    if not parts:
-        raise RuntimeError('This video has no audio track')
-
     words = []
     segs = []
     language = None
-    for i, part in enumerate(parts):
-        step(12 + int(23 * i / len(parts)), f'Transcribing ({i+1}/{len(parts)})', 'transcribing')
-        t = groq_transcribe(part, i * 1200)
-        words.extend(t['words'])
-        segs.extend(t['segs'])
-        language = language or t.get('language')
-    if not segs:
-        raise RuntimeError('No speech found in this video')
+    full_text = ''
+    parts = []
+    options = cfg.get('options') if isinstance(cfg.get('options'), dict) else {}
+    requested_lang = str(options.get('language') or 'auto').strip().lower() or 'auto'
+    caption_lang = str(options.get('captionLanguage') or 'original').strip().lower() or 'original'
+    copy_lang = str(options.get('copyLanguage') or 'same').strip().lower() or 'same'
+    if existing_transcript:
+        step(12, 'Reusing saved transcript', 'transcribing')
+        language = existing_transcript.get('language')
+        words = existing_transcript.get('words') or []
+        seg_rows_existing = existing_transcript.get('segments') or []
+        segs = []
+        for s in seg_rows_existing:
+            segs.append({'s': float(s.get('s', s.get('start', 0)) or 0), 'e': float(s.get('e', s.get('end', 0)) or 0), 't': str(s.get('t', s.get('text', '')) or '').strip()})
+        full_text = existing_transcript.get('full_text') or ' '.join(s['t'] for s in segs)
+        # normalize word keys
+        norm_words = []
+        for w in words:
+            norm_words.append({'w': w.get('w', w.get('word', '')), 's': float(w.get('s', w.get('start', 0)) or 0), 'e': float(w.get('e', w.get('end', 0)) or 0)})
+        words = norm_words
+        if not segs:
+            raise RuntimeError('Saved transcript is empty. Please retry fetch/generate.')
+    else:
+        step(10, 'Extracting audio', 'transcribing')
+        ff(['-y', '-i', work_source, '-vn', '-ac', '1', '-ar', '16000', '-b:a', '32k', '-f', 'segment', '-segment_time', '1200', '-reset_timestamps', '1', 'aud_%03d.mp3'], check=True)
+        parts = sorted([p.name for p in Path('.').iterdir() if p.name.startswith('aud_') and p.suffix == '.mp3'])
+        if not parts:
+            raise RuntimeError('This video has no audio track')
 
-    full_text = ' '.join(s['t'] for s in segs)
-    seg_rows = [{'start': s['s'], 'end': s['e'], 'text': s['t'], 's': s['s'], 'e': s['e'], 't': s['t']} for s in segs]
-    insert('transcripts', {'project_id': cfg['projectId'], 'language': language, 'words': words, 'segments': seg_rows, 'full_text': full_text})
+        # Decide language for transcription
+        transcribe_lang = None
+        if requested_lang and requested_lang != 'auto':
+            transcribe_lang = requested_lang
+            language = requested_lang
+            log('using requested transcription language: ' + transcribe_lang)
+        else:
+            # Detect majority language across audio chunks, then pass explicitly to every call
+            detect_samples = []
+            if len(parts) <= 3:
+                sample_indexes = list(range(len(parts)))
+            else:
+                sample_indexes = sorted(set([0, len(parts)//2, len(parts)-1]))
+            for si in sample_indexes:
+                part = parts[si]
+                sample = f'detect_{si}.mp3'
+                code_d, _, err_d = run_cmd([ffmpeg_bin(), '-y', '-i', part, '-t', '45', '-ac', '1', '-ar', '16000', '-b:a', '32k', sample], capture=True)
+                probe_file = sample if (code_d == 0 and os.path.exists(sample) and os.path.getsize(sample) > 1000) else part
+                try:
+                    dres = groq_transcribe(probe_file, 0, language=None)
+                    dlang = (dres.get('language') or '').strip().lower()
+                    if dlang:
+                        detect_samples.append(dlang)
+                        log(f'detected language sample from chunk {si+1}: {dlang}')
+                except Exception as de:
+                    log('language detect probe failed: ' + safe_msg(de))
+                finally:
+                    try: os.remove(sample)
+                    except Exception: pass
+            if detect_samples:
+                # majority
+                counts = {}
+                for dl in detect_samples:
+                    counts[dl] = counts.get(dl, 0) + 1
+                transcribe_lang = max(counts.items(), key=lambda kv: (kv[1], -list(counts.keys()).index(kv[0])))[0]
+                language = transcribe_lang
+                log('selected transcription language (majority): ' + transcribe_lang)
+            else:
+                log('language detection unavailable; transcribing with auto-detect')
+
+        for i, part in enumerate(parts):
+            step(12 + int(23 * i / len(parts)), f'Transcribing ({i+1}/{len(parts)})', 'transcribing')
+            t_res = groq_transcribe(part, i * 1200, language=transcribe_lang)
+            words.extend(t_res['words'])
+            segs.extend(t_res['segs'])
+            if not language:
+                language = t_res.get('language')
+        if not segs:
+            raise RuntimeError('No speech found in this video')
+
+        full_text = ' '.join(s['t'] for s in segs)
+        seg_rows = [{'start': s['s'], 'end': s['e'], 'text': s['t'], 's': s['s'], 'e': s['e'], 't': s['t']} for s in segs]
+        delete_rows('transcripts', 'project_id=eq.' + cfg['projectId'])
+        insert('transcripts', {'project_id': cfg['projectId'], 'language': language, 'words': words, 'segments': seg_rows, 'full_text': full_text})
+
+    # Caption language (for on-video captions/hook). Original by default.
+    caption_words, caption_segs, caption_language = maybe_translate_for_captions(parts, segs, words, language, caption_lang)
+    if caption_lang == 'en' and (language or '').lower() not in ('en', 'english') and caption_language == 'en':
+        log('using English translated captions')
+    # If we reused transcript there are no local audio parts; Groq audio-translation may be unavailable.
+    # maybe_translate_for_captions already falls back to LLM translation.
+
+    lang_instr = content_language_instruction(copy_lang, language, caption_lang=caption_lang)
+    hook_lang_instr = content_language_instruction(copy_lang, language, for_hook=True, caption_lang=caption_lang)
 
     # Insights
     step(37, 'Building insights', 'analyzing')
@@ -983,8 +2058,8 @@ def main():
         for i, w in enumerate(windows):
             step(37 + int(6 * i / max(1, len(windows))), f'Summarizing section {i+1}/{len(windows)}', 'analyzing')
             p = llm(
-                'Summarize this video section. Return JSON: {"summary":"1-2 sentences","chapters":[{"start":<seconds number>,"title":"short title"}],"topics":["topic1","topic2"]}. Keep chapters within this section. Section starts at ' + str(int(w['start'])) + ' seconds.' + NL + w['text'],
-                system='You summarize videos. Reply with ONLY valid JSON.',
+                'Summarize this video section. Return JSON: {"summary":"1-2 sentences","chapters":[{"start":<seconds number>,"title":"short title"}],"topics":["topic1","topic2"]}. Keep chapters within this section. Section starts at ' + str(int(w['start'])) + ' seconds.' + ai_guidance() + lang_instr + NL + w['text'],
+                system='You summarize videos. Reply with ONLY valid JSON.' + ai_guidance() + lang_instr,
                 tag='insights-window',
                 json_mode=True,
                 temperature=0.2,
@@ -995,8 +2070,8 @@ def main():
             combined = None
             try:
                 combined = llm(
-                    'Combine these section summaries into one result. Return JSON: {"summary":"short paragraph (2-4 sentences)","chapters":[{"start":<seconds number>,"title":"short chapter title"}],"topics":["3-8 short topics"]}. Chapters must be chronological and cover the whole video. Use seconds for start.' + NL + json.dumps(partials)[:12000],
-                    system='You summarize videos. Reply with ONLY valid JSON.',
+                    'Combine these section summaries into one result. Return JSON: {"summary":"short paragraph (2-4 sentences)","chapters":[{"start":<seconds number>,"title":"short chapter title"}],"topics":["3-8 short topics"]}. Chapters must be chronological and cover the whole video. Use seconds for start.' + ai_guidance() + lang_instr + NL + json.dumps(partials)[:12000],
+                    system='You summarize videos. Reply with ONLY valid JSON.' + ai_guidance() + lang_instr,
                     tag='insights-combine',
                     json_mode=True,
                     temperature=0.2,
@@ -1053,6 +2128,19 @@ def main():
     lens = str(cfg.get('clipLen') or '30-60').split('-')
     min_l = float(lens[0]) if len(lens) > 0 else 30
     max_l = float(lens[1]) if len(lens) > 1 else 60
+    output_type = str(options.get('outputType') or 'shorts').strip().lower()
+    long_length = str(options.get('longLength') or '10-15').strip()
+    long_mode = str(options.get('longMode') or 'best_segment').strip().lower()
+    long_min_l, long_max_l = 600.0, 900.0
+    try:
+        parts_ll = [float(x) for x in long_length.split('-') if x.strip()]
+        if len(parts_ll) == 2:
+            long_min_l, long_max_l = parts_ll[0] * 60, parts_ll[1] * 60
+    except Exception:
+        long_min_l, long_max_l = 600.0, 900.0
+    if output_type == 'long_cut':
+        # For long cut we still gather candidates (used by highlights mode) but selection differs.
+        pass
     win = 900
     ov = 60
     cands = []
@@ -1060,7 +2148,7 @@ def main():
     while t0 < dur:
         lines = NL.join(f"[{int(s['s'])}] {s['t']}" for s in segs if s['e'] > t0 and s['s'] < t0 + win)
         if len(lines) >= 200:
-            out = llm('Find up to 4 clips, each between ' + str(int(min_l)) + ' and ' + str(int(max_l)) + ' seconds long. Times are in seconds from the start of the video. Transcript (each line starts with its start time in seconds):' + NL + lines, tag='candidates', temperature=0.4)
+            out = llm('Find up to 4 clips, each between ' + str(int(min_l)) + ' and ' + str(int(max_l)) + ' seconds long. Times are in seconds from the start of the video.' + ai_guidance() + lang_instr + hook_lang_instr + ' Transcript (each line starts with its start time in seconds):' + NL + lines, tag='candidates', temperature=0.4)
             for c in ((out or {}).get('clips') or []):
                 cands.append(c)
         step(45 + min(10, int(10 * t0 / max(1, dur))), 'Finding viral moments', 'analyzing')
@@ -1112,8 +2200,8 @@ def main():
                     'transcript': transcript_snip,
                 })
             scored = llm(
-                'Score these candidate short-video clips. Return JSON {"clips":[{"i":<index>,"hook":0-100,"emotion":0-100,"completeness":0-100,"shareability":0-100,"title":"short catchy title","hookText":"opening line","reason":"why it works"}]}. Be strict and spread scores.' + NL + json.dumps(pack),
-                system='You are an expert short-form video editor judging viral potential. Reply with ONLY valid JSON.',
+                'Score these candidate short-video clips. Return JSON {"clips":[{"i":<index>,"hook":0-100,"emotion":0-100,"completeness":0-100,"shareability":0-100,"title":"short catchy title","hookText":"opening line","reason":"why it works"}]}. Be strict and spread scores.' + ai_guidance() + lang_instr + hook_lang_instr + NL + json.dumps(pack),
+                system='You are an expert short-form video editor judging viral potential. Reply with ONLY valid JSON.' + ai_guidance() + lang_instr,
                 tag='judge',
                 temperature=0.2,
             )
@@ -1164,30 +2252,178 @@ def main():
     judged = [c for c in trimmed_judged if c['end'] > c['start'] and c['end'] <= dur + 1]
 
     judged.sort(key=lambda c: float(c.get('score') or 0), reverse=True)
-    picked = []
-    def bucket_count(cand):
-        b = int(((cand['start'] + cand['end']) / 2) // 600)
-        return sum(1 for p in picked if int(((p['start'] + p['end']) / 2) // 600) == b)
-    for c in judged:
-        if len(picked) >= int(cfg.get('maxClips') or 5):
-            break
-        clash = any((min(p['end'], c['end']) - max(p['start'], c['start'])) > 0.3 * min(p['end'] - p['start'], c['end'] - c['start']) for p in picked)
-        if clash:
-            continue
-        if bucket_count(c) >= 2:
-            continue
-        picked.append(c)
-    if len(picked) < min(2, int(cfg.get('maxClips') or 5)):
-        for c in judged:
-            if len(picked) >= int(cfg.get('maxClips') or 5):
+
+    def non_overlapping_best(candidates, limit):
+        out = []
+        def bucket_count(cand):
+            b = int(((cand['start'] + cand['end']) / 2) // 600)
+            return sum(1 for p in out if int(((p['start'] + p['end']) / 2) // 600) == b)
+        for c in candidates:
+            if len(out) >= limit:
                 break
-            if c in picked:
+            clash = any((min(p['end'], c['end']) - max(p['start'], c['start'])) > 0.3 * min(p['end'] - p['start'], c['end'] - c['start']) for p in out)
+            if clash:
                 continue
-            clash = any((min(p['end'], c['end']) - max(p['start'], c['start'])) > 0.3 * min(p['end'] - p['start'], c['end'] - c['start']) for p in picked)
-            if not clash:
-                picked.append(c)
+            if bucket_count(c) >= 2:
+                continue
+            out.append(c)
+        if len(out) < min(2, limit):
+            for c in candidates:
+                if len(out) >= limit:
+                    break
+                if c in out:
+                    continue
+                clash = any((min(p['end'], c['end']) - max(p['start'], c['start'])) > 0.3 * min(p['end'] - p['start'], c['end'] - c['start']) for p in out)
+                if not clash:
+                    out.append(c)
+        return out
+
+    picked = []
+    if output_type == 'long_cut' and long_mode == 'best_segment':
+        step(58, 'Selecting best long segment', 'analyzing')
+        chapter_lines = NL.join([f"[{int(ch.get('start',0))}] {str(ch.get('title') or '')}" for ch in (insights.get('chapters') or [])])[:4000]
+        transcript_map = NL.join(f"[{int(s['s'])}] {s['t']}" for s in segs)[:12000]
+        try:
+            pass1 = llm(
+                'Find up to 5 candidate CONTINUOUS stretches from this video that would make a strong standalone long cut. Each must be between ' + str(int(long_min_l)) + ' and ' + str(int(long_max_l)) + ' seconds, have a clear beginning and end, and work as one continuous segment (no stitching). Return JSON {"candidates":[{"start":<seconds>,"end":<seconds>,"title":"...","hook":"...","reason":"..."}]}. Use chapters/summary to find strong sections.' + ai_guidance() + lang_instr + hook_lang_instr
+                + NL + 'Summary: ' + str(insights.get('summary') or '')[:1500]
+                + NL + 'Chapters:' + NL + (chapter_lines or '(none)')
+                + NL + 'Transcript map:' + NL + transcript_map,
+                system='You are an expert video editor selecting the best continuous long-form segment. Reply with ONLY valid JSON.' + ai_guidance() + lang_instr,
+                tag='longcut-pass1',
+                temperature=0.3,
+            )
+            cand_long = []
+            for c in ((pass1 or {}).get('candidates') or []):
+                try:
+                    stt = near(float(c.get('start')), 's')
+                    enn = near(float(c.get('end')), 'e')
+                except Exception:
+                    continue
+                if enn - stt > long_max_l + 30:
+                    enn = stt + long_max_l
+                if enn - stt < long_min_l * 0.7:
+                    continue
+                if stt < 0: stt = 0.0
+                if enn > dur: enn = dur
+                if enn - stt < 60:
+                    continue
+                # snap boundaries to sentence-ish ends using nearby segment boundaries
+                stt = near(stt, 's')
+                enn = near(enn, 'e')
+                cand_long.append({**c, 'start': stt, 'end': enn})
+            # pass 2 judging
+            if cand_long:
+                pack = []
+                for i, c in enumerate(cand_long[:8]):
+                    snip = ' '.join(sg['t'] for sg in segs if sg['e'] > c['start'] and sg['s'] < c['end'])[:900]
+                    pack.append({'i': i, 'start': round(c['start'],1), 'end': round(c['end'],1), 'duration': round(c['end']-c['start'],1), 'title': str(c.get('title') or '')[:120], 'hook': str(c.get('hook') or '')[:180], 'reason': str(c.get('reason') or '')[:200], 'transcript': snip})
+                scored = llm(
+                    'Score these long-cut candidates 0-100 for a standalone long video (hook, emotion, completeness, shareability, clear beginning/end). Return JSON {"clips":[{"i":0,"hook":0-100,"emotion":0-100,"completeness":0-100,"shareability":0-100,"title":"...","hookText":"...","reason":"..."}]}.' + ai_guidance() + lang_instr + hook_lang_instr + NL + json.dumps(pack),
+                    system='You judge long-form clip candidates. Reply with ONLY valid JSON.' + ai_guidance() + lang_instr,
+                    tag='longcut-judge', temperature=0.2)
+                by_i = {}
+                for sc in ((scored or {}).get('clips') or []):
+                    try: by_i[int(sc.get('i'))] = sc
+                    except Exception: pass
+                judged_long = []
+                for i, c in enumerate(cand_long):
+                    sc = by_i.get(i, {})
+                    hs = clamp_score(sc.get('hook'), 60)
+                    es = clamp_score(sc.get('emotion'), 60)
+                    cs = clamp_score(sc.get('completeness'), 60)
+                    ss = clamp_score(sc.get('shareability'), 60)
+                    final = int(round(hs*0.25 + es*0.2 + cs*0.35 + ss*0.2))
+                    judged_long.append({**c, 'score': final, 'hookScore': hs, 'emotionScore': es, 'completenessScore': cs, 'shareabilityScore': ss, 'title': sc.get('title') or c.get('title') or 'Long cut', 'hook': sc.get('hookText') or c.get('hook') or '', 'reason': sc.get('reason') or c.get('reason') or ''})
+                judged_long.sort(key=lambda x: x['score'], reverse=True)
+                picked = non_overlapping_best(judged_long, min(3, int(cfg.get('maxClips') or 3)))
+        except Exception as e:
+            log('long cut selection failed: ' + safe_msg(e))
+        if not picked:
+            # fallback: use full middle segment
+            stt = max(0.0, dur * 0.1)
+            enn = min(dur, stt + long_max_l)
+            if enn - stt < 60 and dur > 60:
+                stt, enn = 0.0, min(dur, long_max_l)
+            if enn - stt >= 30:
+                picked = [{'start': stt, 'end': enn, 'score': 60, 'hookScore':60,'emotionScore':60,'completenessScore':60,'shareabilityScore':60,'title':'Best segment','hook':'','reason':'Fallback best segment'}]
+
+    elif output_type == 'long_cut' and long_mode == 'highlights_reel':
+        step(58, 'Building highlights reel', 'analyzing')
+        # take top scored moments, order chronologically, stitch to target length
+        source_candidates = sorted(judged, key=lambda c: float(c.get('score') or 0), reverse=True)
+        # use more candidates than shorts
+        source_candidates = source_candidates[:max(20, int(cfg.get('maxClips') or 5) * 4)]
+        source_candidates = sorted(source_candidates, key=lambda c: c['start'])
+        reel = []
+        total = 0.0
+        target = long_max_l
+        min_target = long_min_l
+        for c in source_candidates:
+            dur_c = max(0, c['end'] - c['start'])
+            if dur_c < 3:
+                continue
+            # avoid overlap
+            if reel and c['start'] < reel[-1]['end'] - 1:
+                continue
+            reel.append(c)
+            total += dur_c
+            if total >= target:
+                break
+        # if too short, relax overlap rule
+        if total < min_target:
+            reel = []
+            total = 0.0
+            for c in source_candidates:
+                dur_c = max(0, c['end'] - c['start'])
+                if dur_c < 3:
+                    continue
+                reel.append(c)
+                total += dur_c
+                if total >= target:
+                    break
+        if not reel:
+            # fallback: single window
+            stt = 0.0; enn = min(dur, long_max_l)
+            reel = [{'start': stt, 'end': enn, 'score': 60, 'hookScore':60,'emotionScore':60,'completenessScore':60,'shareabilityScore':60,'title':'Highlights reel','hook':'','reason':'Fallback highlights reel'}]
+        # Represent as one clip with stitch plan
+        best_title = 'Highlights reel'
+        best_hook = ''
+        best_reason = 'Stitched top moments in chronological order'
+        if reel:
+            best_hook = str(reel[0].get('hook') or '')
+            # keep title/hook from top scored in reel
+            top = max(reel, key=lambda x: float(x.get('score') or 0))
+            best_title = str(top.get('title') or 'Highlights reel')
+            best_reason = str(top.get('reason') or best_reason)
+        picked = [{
+            'start': float(reel[0]['start']),
+            'end': float(reel[-1]['end']),
+            'score': int(round(sum(float(x.get('score') or 60) for x in reel) / max(1, len(reel)))),
+            'hookScore': int(round(sum(float(x.get('hookScore') or 60) for x in reel) / max(1, len(reel)))),
+            'emotionScore': int(round(sum(float(x.get('emotionScore') or 60) for x in reel) / max(1, len(reel)))),
+            'completenessScore': int(round(sum(float(x.get('completenessScore') or 60) for x in reel) / max(1, len(reel)))),
+            'shareabilityScore': int(round(sum(float(x.get('shareabilityScore') or 60) for x in reel) / max(1, len(reel)))),
+            'title': best_title,
+            'hook': best_hook,
+            'reason': best_reason,
+            '_stitch_segments': [{'s': float(x['start']), 'e': float(x['end'])} for x in reel],
+        }]
+        # limit outputs
+        picked = picked[:1]
+
+    else:
+        picked = non_overlapping_best(judged, int(cfg.get('maxClips') or 5))
     if not picked:
         raise RuntimeError('The AI found no usable clips in this video')
+
+    # limit long cut outputs to 3 per run
+    if output_type == 'long_cut':
+        picked = picked[:3]
+    stitch_plans = {}
+    for _i, _p in enumerate(picked):
+        if _p.get('_stitch_segments'):
+            stitch_plans[_i] = _p['_stitch_segments']
     clips = insert('clips', [{
         'project_id': cfg['projectId'],
         'start_seconds': c['start'],
@@ -1211,8 +2447,8 @@ def main():
         try:
             transcript_snip = ' '.join(s['t'] for s in segs if s['e'] > float(c['start_seconds']) and s['s'] < float(c['end_seconds']))[:700]
             copy = llm(
-                f"Create post copy for this short clip. Return JSON {{\"tiktok\":{{\"title\":\"\",\"description\":\"\",\"hashtags\":[\"#...\"]}},\"youtube\":{{\"title\":\"\",\"description\":\"\",\"hashtags\":[\"#...\"]}},\"instagram\":{{\"title\":\"\",\"description\":\"\",\"hashtags\":[\"#...\"]}}}}. Keep titles punchy, descriptions 1-2 sentences, 5-10 relevant hashtags each.\nClip title: {c.get('title')}\nHook: {c.get('hook')}\nTranscript: {transcript_snip}",
-                system='You write viral social media post copy. Reply with ONLY valid JSON.',
+                f"Create post copy for this short clip. Return JSON {{\"tiktok\":{{\"title\":\"\",\"description\":\"\",\"hashtags\":[\"#...\"]}},\"youtube\":{{\"title\":\"\",\"description\":\"\",\"hashtags\":[\"#...\"]}},\"instagram\":{{\"title\":\"\",\"description\":\"\",\"hashtags\":[\"#...\"]}}}}. Keep titles punchy, descriptions 1-2 sentences, 5-10 relevant hashtags each.{lang_instr}\nClip title: {c.get('title')}\nHook: {c.get('hook')}\nTranscript: {transcript_snip}",
+                system='You write viral social media post copy. Reply with ONLY valid JSON.' + lang_instr,
                 tag='post-copy',
                 temperature=0.5,
             )
@@ -1221,50 +2457,124 @@ def main():
         except Exception as e:
             log('post copy failed: ' + safe_msg(e))
 
-    # Verify subtitles
-    subs_ok = verify_subtitles()
+    # Verify subtitles / caption rendering before real renders
+    subs_ok, caption_reason = verify_subtitles()
+    caption_warnings = []
     if not subs_ok:
-        log('Subtitles unavailable; rendering without burned-in captions')
+        msg = 'Captions unavailable: ' + (caption_reason or 'unknown reason') + '. Clips will be rendered without burned-in captions.'
+        log(msg)
+        caption_warnings.append(msg)
+        try:
+            patch('projects', 'id=eq.' + cfg['projectId'], {'error': msg})
+        except Exception:
+            pass
 
     # Ensure font dir exists for ASS fontsdir arg
     ensure_dir('fonts')
-    try:
-        fr = requests.get('https://github.com/google/fonts/raw/main/ofl/anton/Anton-Regular.ttf', timeout=30)
-        if fr.ok:
-            Path('fonts/Anton-Regular.ttf').write_bytes(fr.content)
-    except Exception:
-        pass
 
+    output_formats = normalize_formats(cfg.get('outputFormats') or ['9:16'])
+    caption_state = {'warnings': []}
     for i, c in enumerate(clips):
-        step(65 + int(33 * i / max(1, len(clips))), f"Rendering clip {i+1} of {len(clips)}", 'rendering')
         try:
-            out = f'clip_{i}.mp4'
             cs = float(c['start_seconds'])
             ce = float(c['end_seconds'])
             cw = [w for w in words if float(w['s']) >= cs - 0.05 and float(w['e']) <= ce + 0.05]
-            render_clip(work_source, cs, ce, cw, c.get('hook') or '', options, out, i, subs_ok)
+            cw_caps = [w for w in caption_words if float(w['s']) >= cs - 0.05 and float(w['e']) <= ce + 0.05]
+            outputs = {}
+            primary_path = None
+            for fi, fmt in enumerate(output_formats):
+                pct = 65 + int(33 * (i + (fi / max(1, len(output_formats)))) / max(1, len(clips)))
+                step(pct, f"Rendering clip {i+1} of {len(clips)}, {fmt}", 'rendering')
+                safe_fmt = fmt.replace(':', 'x')
+                out = f'clip_{i}_{safe_fmt}.mp4'
+                stitch = stitch_plans.get(i)
+                if stitch:
+                    render_stitch_clip(work_source, stitch, cw, c.get('hook') or '', options, out, i, subs_ok, fmt=fmt, caption_state=caption_state, caption_words=(cw_caps if cw_caps else cw))
+                else:
+                    render_clip(work_source, cs, ce, cw, c.get('hook') or '', options, out, i, subs_ok, fmt=fmt, caption_state=caption_state, caption_words=(cw_caps if cw_caps else cw))
+                pth = cfg['userId'] + '/' + c['id'] + '_' + safe_fmt + '.mp4'
+                file_size = os.path.getsize(out) if os.path.exists(out) else 0
+                output_ref = None
+                if file_size > 45 * 1024 * 1024:
+                    blob = upload_to_blob(out, pth, content_type='video/mp4')
+                    output_ref = {'storage': 'blob', 'url': blob.get('url'), 'pathname': blob.get('pathname') or pth, 'size': file_size, 'contentType': 'video/mp4'}
+                    log(f'uploaded large clip to blob ({file_size} bytes): {fmt}')
+                else:
+                    with open(out, 'rb') as f:
+                        up = requests.post(
+                            cfg['supabaseUrl'] + '/storage/v1/object/clips/' + pth,
+                            headers={
+                                'apikey': cfg['supabaseKey'],
+                                'Authorization': 'Bearer ' + cfg['jwt'],
+                                'Content-Type': 'video/mp4',
+                                'x-upsert': 'true',
+                            },
+                            data=f,
+                            timeout=300,
+                        )
+                    if not up.ok:
+                        # Fallback to blob if Supabase storage rejects (e.g. size limit)
+                        if up.status_code in (400, 413) or 'too large' in (up.text or '').lower() or 'payload' in (up.text or '').lower():
+                            log('supabase upload rejected, falling back to blob: ' + safe_msg(up.text[:200]))
+                            blob = upload_to_blob(out, pth, content_type='video/mp4')
+                            output_ref = {'storage': 'blob', 'url': blob.get('url'), 'pathname': blob.get('pathname') or pth, 'size': file_size, 'contentType': 'video/mp4'}
+                        else:
+                            raise RuntimeError('Upload ' + str(up.status_code) + ': ' + up.text[:200])
+                    else:
+                        output_ref = {'storage': 'supabase', 'path': pth, 'size': file_size}
+                outputs[fmt] = output_ref
+                if primary_path is None or fmt == '9:16':
+                    primary_path = pth if (output_ref and output_ref.get('storage') == 'supabase') else primary_path
+                try:
+                    os.remove(out)
+                except Exception:
+                    pass
+            if not primary_path and outputs:
+                # prefer any supabase path
+                for _fmt, _ref in outputs.items():
+                    if isinstance(_ref, dict) and _ref.get('storage') == 'supabase' and _ref.get('path'):
+                        primary_path = _ref['path']
+                        break
+                if not primary_path:
+                    first = list(outputs.values())[0]
+                    if isinstance(first, dict) and first.get('storage') == 'supabase':
+                        primary_path = first.get('path')
+                    elif isinstance(first, str):
+                        primary_path = first
 
-            # upload
-            pth = cfg['userId'] + '/' + c['id'] + '.mp4'
-            with open(out, 'rb') as f:
-                up = requests.post(
-                    cfg['supabaseUrl'] + '/storage/v1/object/clips/' + pth,
-                    headers={
-                        'apikey': cfg['supabaseKey'],
-                        'Authorization': 'Bearer ' + cfg['jwt'],
-                        'Content-Type': 'video/mp4',
-                        'x-upsert': 'true',
-                    },
-                    data=f,
-                    timeout=300,
-                )
-            if not up.ok:
-                raise RuntimeError('Upload ' + str(up.status_code) + ': ' + up.text[:200])
-            patch('clips', 'id=eq.' + c['id'], {'status': 'ready', 'output_path': pth})
+            # Thumbnail (frame ~1s in)
+            thumb_path = None
             try:
-                os.remove(out)
-            except Exception:
-                pass
+                thumb_local = f'clip_{i}_thumb.jpg'
+                thumb_t = min(cs + 1.0, max(cs, ce - 0.5))
+                code_t, _, err_t = run_cmd([ffmpeg_bin(), '-y', '-ss', str(thumb_t), '-i', work_source, '-frames:v', '1', '-q:v', '3', thumb_local], capture=True)
+                if code_t == 0 and os.path.exists(thumb_local) and os.path.getsize(thumb_local) > 0:
+                    thumb_path = cfg['userId'] + '/' + c['id'] + '.jpg'
+                    with open(thumb_local, 'rb') as tf:
+                        up_t = requests.post(
+                            cfg['supabaseUrl'] + '/storage/v1/object/clips/' + thumb_path,
+                            headers={
+                                'apikey': cfg['supabaseKey'],
+                                'Authorization': 'Bearer ' + cfg['jwt'],
+                                'Content-Type': 'image/jpeg',
+                                'x-upsert': 'true',
+                            },
+                            data=tf,
+                            timeout=120,
+                        )
+                    if not up_t.ok:
+                        log('thumbnail upload failed: ' + safe_msg(up_t.text[:200]))
+                        thumb_path = None
+                try: os.remove(thumb_local)
+                except Exception: pass
+            except Exception as te:
+                log('thumbnail failed: ' + safe_msg(te))
+                thumb_path = None
+
+            patch_body = {'status': 'ready', 'output_path': primary_path, 'outputs': outputs}
+            if thumb_path:
+                patch_body['thumbnail_path'] = thumb_path
+            patch('clips', 'id=eq.' + c['id'], patch_body)
         except Exception as e:
             log('render failed for clip: ' + safe_msg(e))
             try:
@@ -1272,8 +2582,22 @@ def main():
             except Exception:
                 pass
 
+    warn_msgs = []
+    if trimmed_note:
+        warn_msgs.append(trimmed_note)
+    warn_msgs.extend(caption_warnings)
+    warn_msgs.extend(caption_state.get('warnings') or [])
+    seen = set()
+    merged = []
+    for m in warn_msgs:
+        mm = str(m or '').strip()
+        if mm and mm not in seen:
+            seen.add(mm)
+            merged.append(mm)
+    final_warning = ' | '.join(merged)[:1000] if merged else None
+
     patch('jobs', 'id=eq.' + cfg['jobId'], {'status': 'done', 'progress': 100, 'stage': 'Done'})
-    patch('projects', 'id=eq.' + cfg['projectId'], {'status': 'done', 'error': trimmed_note})
+    patch('projects', 'id=eq.' + cfg['projectId'], {'status': 'done', 'error': final_warning})
 
 def stop_sandbox():
     try:
@@ -1286,10 +2610,17 @@ def stop_sandbox():
     except Exception:
         pass
 
+def main():
+    job_type = cfg.get('jobType') or 'process_video'
+    if job_type == 'fetch':
+        fetch_main()
+    else:
+        generate_main()
+
 if __name__ == '__main__':
     try:
         log('pipeline start')
-        log('project=' + str(cfg.get('projectId')) + ' job=' + str(cfg.get('jobId')))
+        log('project=' + str(cfg.get('projectId')) + ' job=' + str(cfg.get('jobId')) + ' type=' + str(cfg.get('jobType')))
         main()
         log('pipeline done')
     except Exception as e:

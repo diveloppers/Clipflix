@@ -21,6 +21,29 @@ function fmtClock(s) {
 }
 function fmtDate(s) { try { return new Date(s).toLocaleString(); } catch { return ''; } }
 function qLabel(q) { return String(q) === '2160' ? '4K' : (q ? q + 'p' : '1080p'); }
+function fmtBytes(n) {
+  const v = Number(n);
+  if (!v || v <= 0) return '';
+  if (v < 1024 * 1024) return (v / 1024).toFixed(1) + ' KB';
+  if (v < 1024 * 1024 * 1024) return (v / (1024 * 1024)).toFixed(1) + ' MB';
+  return (v / (1024 * 1024 * 1024)).toFixed(2) + ' GB';
+}
+function fmtEta(job) {
+  if (!job) return '';
+  const p = Math.max(0, Math.min(100, Number(job.progress) || 0));
+  if (p <= 0 || p >= 100) return '';
+  const start = new Date(job.created_at || job.updated_at || Date.now()).getTime();
+  if (!Number.isFinite(start)) return '';
+  const elapsed = (Date.now() - start) / 1000;
+  if (elapsed < 15) return 'Estimating time left...';
+  const total = elapsed * (100 / p);
+  const remaining = Math.max(0, total - elapsed);
+  if (!Number.isFinite(remaining)) return '';
+  if (remaining < 60) return 'About ' + Math.max(1, Math.round(remaining / 5) * 5) + 's left';
+  const mins = Math.ceil(remaining / 60);
+  if (mins === 1) return 'About 1 min left';
+  return 'About ' + mins + ' min left';
+}
 
 export default function ProjectPage() {
   const params = useParams();
@@ -30,6 +53,23 @@ export default function ProjectPage() {
   const [tab, setTab] = useState('clips');
   const [err, setErr] = useState('');
   const [toast, setToast] = useState('');
+  const [busy, setBusy] = useState(false);
+  const [confirmAction, setConfirmAction] = useState(null); // 'delete' | 'free_space'
+  const [genQuality, setGenQuality] = useState('1080');
+  const [genLen, setGenLen] = useState('30-60');
+  const [genMax, setGenMax] = useState(5);
+  const [genQuery, setGenQuery] = useState('');
+  const [genFormats, setGenFormats] = useState(['9:16']);
+  const [genJumpCuts, setGenJumpCuts] = useState(false);
+  const [genHookOverlay, setGenHookOverlay] = useState(true);
+  const [genSmartReframe, setGenSmartReframe] = useState(true);
+  const [genCaptionStyle, setGenCaptionStyle] = useState('bold');
+  const [genLanguage, setGenLanguage] = useState('auto');
+  const [genCaptionLang, setGenCaptionLang] = useState('original');
+  const [genCopyLang, setGenCopyLang] = useState('same');
+  const [genOutputType, setGenOutputType] = useState('shorts');
+  const [genLongLength, setGenLongLength] = useState('10-15');
+  const [genLongMode, setGenLongMode] = useState('best_segment');
 
   const showToast = (msg) => { setToast(msg); setTimeout(() => setToast(''), 2200); };
 
@@ -37,16 +77,51 @@ export default function ProjectPage() {
     if (!id) return;
     const { data, error } = await supabase
       .from('projects')
-      .select('*, jobs(*), clips(*), transcripts(*), ai_logs(*)')
+      .select('*, jobs(*), clips(*), ai_logs(*)')
       .eq('id', id)
       .maybeSingle();
-    if (error) setErr(error.message);
-    else setProject(data);
+    if (error) {
+      setErr(error.message);
+      setLoading(false);
+      return;
+    }
+    // Load transcript separately (avoid huge words payload; handle object/array shape)
+    let transcript = null;
+    try {
+      const { data: t } = await supabase
+        .from('transcripts')
+        .select('id,project_id,language,segments,full_text,created_at')
+        .eq('project_id', id)
+        .maybeSingle();
+      transcript = t || null;
+    } catch {
+      transcript = null;
+    }
+    const merged = data ? { ...data, transcript } : data;
+    setProject(merged);
+    if (data) {
+      setGenQuality(String(data.quality || '1080'));
+      setGenLen(data.clip_length || '30-60');
+      setGenQuery(data.ai_query || '');
+      setGenFormats(Array.isArray(data.output_formats) && data.output_formats.length ? data.output_formats : ['9:16']);
+      const o = (data.options && typeof data.options === 'object') ? data.options : {};
+      if (typeof o.jumpCuts === 'boolean') setGenJumpCuts(o.jumpCuts);
+      if (typeof o.hookOverlay === 'boolean') setGenHookOverlay(o.hookOverlay);
+      if (typeof o.smartReframe === 'boolean') setGenSmartReframe(o.smartReframe);
+      if (o.captionStyle) setGenCaptionStyle(o.captionStyle);
+      if (o.language) setGenLanguage(o.language);
+      if (o.captionLanguage) setGenCaptionLang(o.captionLanguage);
+      if (o.copyLanguage) setGenCopyLang(o.copyLanguage);
+      if (o.outputType) setGenOutputType(o.outputType);
+      if (o.longLength) setGenLongLength(o.longLength);
+      if (o.longMode) setGenLongMode(o.longMode);
+    }
     setLoading(false);
   }, [id]);
 
+  useEffect(() => { load(); }, [load]);
+
   useEffect(() => {
-    load();
     const ch = supabase
       .channel('project-' + id)
       .on('postgres_changes', { event: '*', schema: 'public', table: 'jobs', filter: `project_id=eq.${id}` }, load)
@@ -58,41 +133,100 @@ export default function ProjectPage() {
     return () => { supabase.removeChannel(ch); clearInterval(t); };
   }, [id, load]);
 
-  async function retry() {
+  async function startStage(stage) {
     if (!project) return;
-    const job = [...(project.jobs || [])].sort((a,b)=> (a.created_at < b.created_at ? 1 : -1))[0];
-    if (!job) return;
-    setErr('');
+    setBusy(true); setErr('');
     try {
-      await supabase.from('jobs').update({ status: 'queued', progress: 0, error: null, stage: null }).eq('id', job.id);
-      await supabase.from('projects').update({ status: 'queued', error: null }).eq('id', project.id);
       const { data: { session } } = await supabase.auth.getSession();
+      // create a fresh job
+      const { data: j, error: je } = await supabase.from('jobs').insert({ project_id: project.id, type: stage === 'fetch' ? 'fetch' : 'process_video' }).select().single();
+      if (je) throw je;
+      if (stage === 'generate') {
+        await supabase.from('projects').update({
+          clip_length: genLen,
+          quality: String(genQuality),
+          ai_query: genQuery.trim() || null,
+          output_formats: genFormats,
+          options: { jumpCuts: genJumpCuts, hookOverlay: genHookOverlay, smartReframe: genSmartReframe, captionStyle: genCaptionStyle, language: genLanguage, captionLanguage: genCaptionLang, copyLanguage: genCopyLang, outputType: genOutputType, longLength: genLongLength, longMode: genLongMode },
+          error: null,
+        }).eq('id', project.id);
+      } else {
+        await supabase.from('projects').update({ status: 'queued', error: null }).eq('id', project.id);
+      }
       const r = await fetch('/api/start', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json', Authorization: 'Bearer ' + session.access_token },
-        body: JSON.stringify({ projectId: project.id, jobId: job.id }),
+        body: JSON.stringify({ projectId: project.id, jobId: j.id, stage }),
       });
-      const j = await r.json().catch(() => ({}));
-      if (!r.ok) throw new Error(j.error || 'Start failed');
-      showToast('Retry started');
-      load();
+      const jj = await r.json().catch(() => ({}));
+      if (!r.ok) throw new Error(jj.error || 'Start failed');
+      showToast(stage === 'fetch' ? 'Fetch started' : 'Generation started');
+      await load();
     } catch (e) {
       setErr((e && e.message) || String(e));
     }
+    setBusy(false);
   }
 
-  async function removeProject() {
+  async function retry() {
     if (!project) return;
-    if (!confirm('Delete this project?')) return;
-    await supabase.from('projects').delete().eq('id', project.id);
-    window.location.href = '/';
+    const lastJob = [...(project.jobs || [])].sort((a,b)=> (a.created_at < b.created_at ? 1 : -1))[0];
+    const stage = (lastJob && lastJob.type === 'fetch') ? 'fetch' : (!project.source_blob_url ? 'fetch' : 'generate');
+    if (stage === 'generate' && !project.source_blob_url) {
+      return startStage('fetch');
+    }
+    return startStage(stage);
+  }
+
+  async function doDeleteProject() {
+    if (!project) return;
+    setBusy(true); setErr('');
+    try {
+      const { data: { session } } = await supabase.auth.getSession();
+      const r = await fetch('/api/delete', { method: 'POST', headers: { 'Content-Type': 'application/json', Authorization: 'Bearer ' + session.access_token }, body: JSON.stringify({ projectId: project.id }) });
+      const j = await r.json().catch(() => ({}));
+      if (!r.ok) throw new Error(j.error || 'Delete failed');
+      window.location.href = '/';
+    } catch (e) {
+      setErr((e && e.message) || String(e));
+      setBusy(false);
+      setConfirmAction(null);
+    }
+  }
+
+  async function doFreeSpace() {
+    if (!project) return;
+    setBusy(true); setErr('');
+    try {
+      const { data: { session } } = await supabase.auth.getSession();
+      const r = await fetch('/api/delete', { method: 'POST', headers: { 'Content-Type': 'application/json', Authorization: 'Bearer ' + session.access_token }, body: JSON.stringify({ projectId: project.id, action: 'free_space' }) });
+      const j = await r.json().catch(() => ({}));
+      if (!r.ok) throw new Error(j.error || 'Free space failed');
+      showToast('Source video removed. Clips are still here.');
+      setConfirmAction(null);
+      await load();
+    } catch (e) {
+      setErr((e && e.message) || String(e));
+    }
+    setBusy(false);
+  }
+
+  function toggleGenFormat(f) {
+    setGenFormats((cur) => {
+      if (cur.includes(f)) { const n = cur.filter(x => x !== f); return n.length ? n : cur; }
+      return [...cur, f];
+    });
   }
 
   const job = project ? [...(project.jobs || [])].sort((a,b)=> (a.created_at < b.created_at ? 1 : -1))[0] : null;
   const clips = project ? [...(project.clips || [])].sort((a,b)=> (b.score || 0) - (a.score || 0)) : [];
-  const transcript = project ? (project.transcripts && project.transcripts[0] ? project.transcripts[0] : (Array.isArray(project.transcripts) ? project.transcripts[0] : null)) : null;
+  const transcript = project ? (project.transcript || (Array.isArray(project.transcripts) ? project.transcripts[0] : (project.transcripts && project.transcripts.id ? project.transcripts : null))) : null;
   const readyClips = clips.filter((c) => c.status === 'ready').length;
   const stuck = job && (job.status === 'queued' || (job.status === 'running' && Date.now() - new Date(job.updated_at).getTime() > 20 * 60 * 1000));
+  const isFetched = project?.status === 'fetched';
+  const resolution = (project?.source_width && project?.source_height) ? `${project.source_width}x${project.source_height}` : '';
+  const chips = ['Funny moments', 'Key lessons', 'Emotional stories', 'Controversial takes', 'Best quotes', 'Beginner tips'];
+  const formatOptions = [['9:16','9:16 Vertical'],['1:1','1:1 Square'],['4:5','4:5 Portrait'],['16:9','16:9 Landscape']];
 
   return (
     <>
@@ -120,7 +254,7 @@ export default function ProjectPage() {
                 </div>
                 <div style={{ flex: 1, minWidth: 0 }}>
                   <div style={{ display: 'flex', gap: 8, alignItems: 'center', flexWrap: 'wrap', marginBottom: 8 }}>
-                    <span className={'badge ' + (project.status || '')}>{project.status}</span>
+                    <span className={'badge ' + (project.status || '')}>{isFetched ? 'Ready' : project.status}</span>
                     {project.quality && <span className='pill'>{qLabel(project.quality)}</span>}
                     {project.clip_length && <span className='pill'>{project.clip_length}s clips</span>}
                   </div>
@@ -128,6 +262,8 @@ export default function ProjectPage() {
                   <div className='page-meta'>
                     {project.channel && <span>{project.channel}</span>}
                     {project.duration_seconds ? <span>{fmtDur(project.duration_seconds)}</span> : null}
+                    {resolution && <span>{resolution}</span>}
+                    {project.source_size ? <span>{fmtBytes(project.source_size)}</span> : null}
                     <span>{fmtDate(project.created_at)}</span>
                   </div>
                   <div className='stat-pills'>
@@ -137,10 +273,13 @@ export default function ProjectPage() {
                 </div>
               </div>
 
-              {job && project.status !== 'done' && project.status !== 'failed' && (
+              {job && project.status !== 'done' && project.status !== 'failed' && project.status !== 'fetched' && (
                 <div style={{ marginTop: 10 }}>
                   <div className='bar'><div style={{ width: (job.progress || 0) + '%' }} /></div>
-                  <div className='muted'>{job.stage || job.status} - {job.progress || 0}%</div>
+                  <div className='muted' style={{ display: 'flex', justifyContent: 'space-between', gap: 12, flexWrap: 'wrap' }}>
+                    <span>{job.stage || job.status} - {job.progress || 0}%</span>
+                    <span>{fmtEta(job)}</span>
+                  </div>
                 </div>
               )}
               {project.error && (
@@ -156,10 +295,152 @@ export default function ProjectPage() {
               )}
               {err && <p className='err'>{err}</p>}
               <div style={{ marginTop: 12, display: 'flex', gap: 8, flexWrap: 'wrap' }}>
-                {(project.status === 'failed' || stuck) && job && <button className='btn small' onClick={retry}>Retry</button>}
-                <button className='btn ghost small' onClick={removeProject}>Delete</button>
+                {(project.status === 'failed' || stuck) && <button className='btn small' onClick={retry} disabled={busy}>{busy ? 'Working...' : ((job && job.type === 'fetch') || !project.source_blob_url ? 'Retry fetch' : 'Retry')}</button>}
+                {project.status === 'failed' && !project.source_blob_url && project.source_type === 'youtube' && (
+                  <span className='tiny' style={{ alignSelf: 'center' }}>Tip: use “Download on my phone” from the New project screen.</span>
+                )}
+                {project.source_blob_url && <button className='btn ghost small' onClick={() => setConfirmAction('free_space')} disabled={busy}>Free space</button>}
+                <button className='btn ghost small' onClick={() => setConfirmAction('delete')} disabled={busy}>Delete</button>
               </div>
             </div>
+
+            {(isFetched || (project.status === 'done' && project.source_blob_url)) && (
+              <div className='card'>
+                <h2 className='section-title' style={{ marginBottom: 4 }}>{isFetched ? 'Ready to generate' : 'Re-run with a new query'}</h2>
+                <p className='muted' style={{ marginTop: 0 }}>{isFetched ? 'Source is ready. Choose options, then generate clips.' : 'Uses the stored source and saved transcript. Only the AI and rendering steps run again.'}</p>
+                <label>AI query (optional)</label>
+                <textarea value={genQuery} onChange={(e) => setGenQuery(e.target.value)} placeholder='Example: Find funny moments about AI mistakes' rows={3} style={{ width: '100%', resize: 'vertical', background: '#111114', color: '#fff', border: '1px solid #2a2a2f', borderRadius: 10, padding: 12, font: 'inherit' }} />
+                <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap', marginTop: 8 }}>
+                  {chips.map((c) => <button key={c} type='button' className='btn ghost small' onClick={() => setGenQuery(c)}>{c}</button>)}
+                </div>
+                <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 10, marginTop: 12 }}>
+                  <div>
+                    <label>Quality</label>
+                    <select value={genQuality} onChange={(e) => setGenQuality(e.target.value)}>
+                      <option value='720'>720p</option>
+                      <option value='1080'>1080p</option>
+                      <option value='1440'>1440p</option>
+                      <option value='2160'>4K</option>
+                    </select>
+                  </div>
+                  <div>
+                    <label>Output type</label>
+                    <select value={genOutputType} onChange={(e) => {
+                      const v = e.target.value;
+                      setGenOutputType(v);
+                      if (v === 'long_cut') setGenFormats((cur) => (cur.length === 1 && cur[0] === '9:16' ? ['16:9'] : cur));
+                    }}>
+                      <option value='shorts'>Shorts (many short clips)</option>
+                      <option value='long_cut'>Long cut (10-15 min style)</option>
+                    </select>
+                  </div>
+                </div>
+                {genOutputType === 'long_cut' ? (
+                  <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 10, marginTop: 10 }}>
+                    <div>
+                      <label>Long cut length</label>
+                      <select value={genLongLength} onChange={(e) => setGenLongLength(e.target.value)}>
+                        <option value='3-5'>3-5 min</option>
+                        <option value='5-10'>5-10 min</option>
+                        <option value='10-15'>10-15 min</option>
+                      </select>
+                    </div>
+                    <div>
+                      <label>Long cut mode</label>
+                      <select value={genLongMode} onChange={(e) => setGenLongMode(e.target.value)}>
+                        <option value='best_segment'>Best segment (one continuous stretch)</option>
+                        <option value='highlights_reel'>Highlights reel (stitched moments)</option>
+                      </select>
+                    </div>
+                    <p className='tiny' style={{ gridColumn: '1 / -1', margin: 0 }}>Long cuts are limited to 3 outputs per run. 16:9 is recommended. Large files (&gt;45 MB) are stored in Blob.</p>
+                  </div>
+                ) : (
+                  <div style={{ marginTop: 10 }}>
+                    <label>Clip length</label>
+                    <select value={genLen} onChange={(e) => setGenLen(e.target.value)}>
+                      <option value='15-30'>15-30 sec</option>
+                      <option value='30-60'>30-60 sec</option>
+                      <option value='60-90'>60-90 sec</option>
+                    </select>
+                  </div>
+                )}
+                {genOutputType !== 'long_cut' && (<>
+                <label>Clips per video</label>
+                <select value={genMax} onChange={(e) => setGenMax(Number(e.target.value))}>
+                  {[3,5,8,10].map((n) => <option key={n} value={n}>{n} clips</option>)}
+                </select>
+                </>)}
+                {genOutputType === 'long_cut' && (
+                  <p className='warn' style={{ marginTop: 10 }}>Long cuts can take longer to render and may hit the 45-minute sandbox limit. Keep formats to 1-2 for best results.</p>
+                )}
+                <div style={{ marginTop: 10 }}>
+                  <label>Output formats</label>
+                  <div style={{ display: 'flex', gap: 10, flexWrap: 'wrap' }}>
+                    {formatOptions.map(([val, label]) => (
+                      <label key={val} style={{ display: 'flex', gap: 6, alignItems: 'center', fontSize: 14 }}>
+                        <input type='checkbox' checked={genFormats.includes(val)} onChange={() => toggleGenFormat(val)} />
+                        <span>{label}</span>
+                      </label>
+                    ))}
+                  </div>
+                  <p className='tiny' style={{ marginTop: 6 }}>More formats take longer to render.</p>
+                </div>
+                <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 10, marginTop: 12 }}>
+                  <div>
+                    <label>Language</label>
+                    <select value={genLanguage} onChange={(e) => setGenLanguage(e.target.value)}>
+                      <option value='auto'>Auto (detect)</option>
+                      <option value='en'>English</option>
+                      <option value='ar'>Arabic</option>
+                      <option value='sw'>Swahili</option>
+                      <option value='fr'>French</option>
+                      <option value='es'>Spanish</option>
+                      <option value='pt'>Portuguese</option>
+                      <option value='hi'>Hindi</option>
+                      <option value='tr'>Turkish</option>
+                      <option value='ru'>Russian</option>
+                      <option value='de'>German</option>
+                      <option value='id'>Indonesian</option>
+                      <option value='ja'>Japanese</option>
+                      <option value='ko'>Korean</option>
+                      <option value='zh'>Chinese</option>
+                    </select>
+                  </div>
+                  <div>
+                    <label>Captions language</label>
+                    <select value={genCaptionLang} onChange={(e) => setGenCaptionLang(e.target.value)}>
+                      <option value='original'>Original</option>
+                      <option value='en'>English translation</option>
+                    </select>
+                  </div>
+                </div>
+                <div style={{ marginTop: 10 }}>
+                  <label>Write titles, hooks, summary & post copy in</label>
+                  <select value={genCopyLang} onChange={(e) => setGenCopyLang(e.target.value)}>
+                    <option value='same'>Same as the video</option>
+                    <option value='en'>English</option>
+                  </select>
+                </div>
+                <details className='advanced' style={{ marginTop: 10 }}>
+                  <summary>Advanced options</summary>
+                  <div className='advanced-body'>
+                    <div className='toggle-row'><div><div className='tlabel'>Remove dead air</div><div className='tdesc'>Cut silences longer than 0.8s.</div></div><label className='switch'><input type='checkbox' checked={genJumpCuts} onChange={(e)=>setGenJumpCuts(e.target.checked)} /><span className='slider' /></label></div>
+                    <div className='toggle-row'><div><div className='tlabel'>Hook overlay</div><div className='tdesc'>Show hook text at top for 3 seconds.</div></div><label className='switch'><input type='checkbox' checked={genHookOverlay} onChange={(e)=>setGenHookOverlay(e.target.checked)} /><span className='slider' /></label></div>
+                    <div className='toggle-row'><div><div className='tlabel'>Smart reframe (face tracking)</div><div className='tdesc'>Follow the speaker; falls back to blurred background.</div></div><label className='switch'><input type='checkbox' checked={genSmartReframe} onChange={(e)=>setGenSmartReframe(e.target.checked)} /><span className='slider' /></label></div>
+                    <div style={{ paddingTop: 10, borderTop: '1px solid #1f1f25' }}>
+                      <label style={{ marginTop: 0 }}>Caption style</label>
+                      <select value={genCaptionStyle} onChange={(e)=>setGenCaptionStyle(e.target.value)}>
+                        <option value='bold'>Bold yellow (viral)</option>
+                        <option value='clean'>White outline (clean)</option>
+                        <option value='minimal'>Minimal</option>
+                      </select>
+                    </div>
+                  </div>
+                </details>
+                <div style={{ height: 14 }} />
+                <button className='btn block' onClick={() => startStage('generate')} disabled={busy}>{busy ? 'Starting...' : (isFetched ? 'Generate clips' : 'Re-run with new query')}</button>
+              </div>
+            )}
 
             <div className='seg'>
               {['clips','transcript','insights','activity'].map((t) => (
@@ -173,10 +454,35 @@ export default function ProjectPage() {
             {tab === 'activity' && <ActivityTab project={project} job={job} />}
           </>
         )}
+        {confirmAction === 'delete' && (
+          <div style={{ position: 'fixed', inset: 0, background: 'rgba(0,0,0,.55)', display: 'flex', alignItems: 'flex-end', justifyContent: 'center', zIndex: 1000 }} onClick={() => !busy && setConfirmAction(null)}>
+            <div style={{ width: 'min(680px, 100%)', background: '#141416', border: '1px solid #2a2a2f', borderRadius: '16px 16px 0 0', padding: 20 }} onClick={(e) => e.stopPropagation()}>
+              <div style={{ fontSize: 18, fontWeight: 800, marginBottom: 8 }}>Delete project?</div>
+              <div className='muted' style={{ marginBottom: 16, lineHeight: 1.5 }}>This will delete this project, its clips, transcript, and stored source video.</div>
+              <div style={{ display: 'flex', gap: 10, justifyContent: 'flex-end', flexWrap: 'wrap' }}>
+                <button className='btn ghost' onClick={() => setConfirmAction(null)} disabled={busy}>Cancel</button>
+                <button className='btn danger' onClick={doDeleteProject} disabled={busy}>{busy ? 'Working...' : 'Delete'}</button>
+              </div>
+            </div>
+          </div>
+        )}
+        {confirmAction === 'free_space' && (
+          <div style={{ position: 'fixed', inset: 0, background: 'rgba(0,0,0,.55)', display: 'flex', alignItems: 'flex-end', justifyContent: 'center', zIndex: 1000 }} onClick={() => !busy && setConfirmAction(null)}>
+            <div style={{ width: 'min(680px, 100%)', background: '#141416', border: '1px solid #2a2a2f', borderRadius: '16px 16px 0 0', padding: 20 }} onClick={(e) => e.stopPropagation()}>
+              <div style={{ fontSize: 18, fontWeight: 800, marginBottom: 8 }}>Free stored source video?</div>
+              <div className='muted' style={{ marginBottom: 16, lineHeight: 1.5 }}>This deletes the stored source video from Blob to save space. Generated clips stay. You will need to fetch/upload again before generating new clips.</div>
+              <div style={{ display: 'flex', gap: 10, justifyContent: 'flex-end', flexWrap: 'wrap' }}>
+                <button className='btn ghost' onClick={() => setConfirmAction(null)} disabled={busy}>Cancel</button>
+                <button className='btn' onClick={doFreeSpace} disabled={busy}>{busy ? 'Working...' : 'Free space'}</button>
+              </div>
+            </div>
+          </div>
+        )}
       </main>
     </>
   );
 }
+
 function ScoreBars({ breakdown }) {
   const b = breakdown || {};
   const items = [
@@ -243,20 +549,111 @@ function CopyPost({ clip, onToast }) {
   );
 }
 
+function normalizeOutputRef(ref) {
+  if (!ref) return null;
+  if (typeof ref === 'string') return { storage: 'supabase', path: ref };
+  if (typeof ref === 'object') {
+    if (ref.storage === 'blob' && ref.url) return { storage: 'blob', url: ref.url, pathname: ref.pathname || '', size: ref.size || 0 };
+    if (ref.path) return { storage: 'supabase', path: ref.path, size: ref.size || 0 };
+    if (ref.url) return { storage: 'blob', url: ref.url, pathname: ref.pathname || '', size: ref.size || 0 };
+  }
+  return null;
+}
+
+async function resolveOutputUrl(ref, downloadName) {
+  const n = normalizeOutputRef(ref);
+  if (!n) return '';
+  if (n.storage === 'blob') return n.url || '';
+  const a = await supabase.storage.from('clips').createSignedUrl(n.path, 3600, downloadName ? { download: downloadName } : undefined);
+  return a.data?.signedUrl || '';
+}
+
 function ClipItem({ c, onToast }) {
-  const [urls, setUrls] = useState(null);
+  const rawOutputs = (c.outputs && typeof c.outputs === 'object' && Object.keys(c.outputs).length) ? c.outputs : (c.output_path ? { '9:16': c.output_path } : {});
+  const outputs = rawOutputs;
+  const formats = Object.keys(outputs);
+  const preferred = outputs['9:16'] ? '9:16' : (formats[0] || '9:16');
+  const [fmt, setFmt] = useState(preferred);
+  const [urls, setUrls] = useState({}); // fmt -> {view, dl}
+  const [poster, setPoster] = useState('');
+  const [sharing, setSharing] = useState(false);
+  const activeRef = outputs[fmt] || c.output_path || null;
+
+  useEffect(() => { setFmt((prev) => (outputs[prev] ? prev : preferred)); }, [c.id, c.outputs, c.output_path]);
+
   useEffect(() => {
-    if (c.status !== 'ready' || !c.output_path) return undefined;
+    if (!c.thumbnail_path) return undefined;
     let off = false;
     (async () => {
-      const a = await supabase.storage.from('clips').createSignedUrl(c.output_path, 3600);
-      const b = await supabase.storage.from('clips').createSignedUrl(c.output_path, 3600, { download: (c.title || 'clip') + '.mp4' });
-      if (!off) setUrls({ view: a.data && a.data.signedUrl, dl: b.data && b.data.signedUrl });
+      const a = await supabase.storage.from('clips').createSignedUrl(c.thumbnail_path, 3600);
+      if (!off) setPoster(a.data?.signedUrl || '');
     })();
     return () => { off = true; };
-  }, [c.status, c.output_path, c.title]);
+  }, [c.thumbnail_path]);
+
+  useEffect(() => {
+    if (c.status !== 'ready' || !activeRef) return undefined;
+    if (urls[fmt]) return undefined;
+    let off = false;
+    (async () => {
+      const dlName = (c.title || 'clip') + '_' + fmt.replace(':','x') + '.mp4';
+      const view = await resolveOutputUrl(activeRef);
+      const dl = await resolveOutputUrl(activeRef, dlName);
+      if (!off) setUrls((m) => ({ ...m, [fmt]: { view, dl: dl || view } }));
+    })();
+    return () => { off = true; };
+  }, [c.status, activeRef, c.title, fmt]);
+
+  async function shareClip() {
+    const viewUrl = urls[fmt]?.view;
+    if (!viewUrl) { onToast('Clip link not ready yet'); return; }
+    const title = c.title || 'ClipFlix clip';
+    const shareText = c.hook ? `${title} - ${c.hook}` : title;
+    const fileName = (c.title || 'clip').replace(/[^a-z0-9._-]+/gi, '_').slice(0, 60) + '_' + fmt.replace(':', 'x') + '.mp4';
+    setSharing(true);
+    try {
+      if (navigator.share) {
+        try {
+          const resp = await fetch(viewUrl);
+          if (resp.ok) {
+            const blob = await resp.blob();
+            const file = new File([blob], fileName, { type: blob.type || 'video/mp4' });
+            if (navigator.canShare && navigator.canShare({ files: [file] })) {
+              await navigator.share({ title, text: shareText, files: [file] });
+              setSharing(false);
+              return;
+            }
+          }
+        } catch {
+          // fall back to link sharing
+        }
+        await navigator.share({ title, text: shareText, url: viewUrl });
+      } else if (navigator.clipboard?.writeText) {
+        await navigator.clipboard.writeText(viewUrl);
+        onToast('Clip link copied');
+      } else {
+        window.prompt('Copy this clip link:', viewUrl);
+      }
+    } catch (e) {
+      if (!(e && e.name === 'AbortError')) {
+        try {
+          await navigator.clipboard.writeText(viewUrl);
+          onToast('Clip link copied');
+        } catch {
+          onToast('Could not share this clip');
+        }
+      }
+    }
+    setSharing(false);
+  }
 
   const dur = Math.max(0, Math.round((Number(c.end_seconds) || 0) - (Number(c.start_seconds) || 0)));
+  const view = urls[fmt]?.view;
+  const dl = urls[fmt]?.dl;
+  const size = (() => {
+    const r = normalizeOutputRef(outputs[fmt]);
+    return r && r.size ? fmtBytes(r.size) : '';
+  })();
   return (
     <div className='clip-card'>
       <div className='clip-top'>
@@ -265,7 +662,7 @@ function ClipItem({ c, onToast }) {
         </div>
         <div style={{ flex: 1, minWidth: 0 }}>
           <div className='clip-title'>{c.title || 'Untitled clip'}</div>
-          <div className='muted'>{fmtClock(c.start_seconds)} - {fmtClock(c.end_seconds)} ({dur}s) · {c.status}</div>
+          <div className='muted'>{fmtClock(c.start_seconds)} - {fmtClock(c.end_seconds)} ({dur}s) · {c.status}{size ? ` · ${size}` : ''}</div>
         </div>
       </div>
 
@@ -274,14 +671,43 @@ function ClipItem({ c, onToast }) {
 
       <ScoreBars breakdown={c.breakdown} />
 
-      {urls && urls.view && <video className='clip-video' src={urls.view} controls playsInline preload='metadata' />}
+      {formats.length > 1 && (
+        <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap', margin: '10px 0' }}>
+          {formats.map((f) => (
+            <button key={f} className={'btn ghost small' + (fmt === f ? ' active' : '')} style={fmt === f ? { borderColor: '#fff' } : undefined} onClick={() => setFmt(f)}>{f}</button>
+          ))}
+        </div>
+      )}
+
+      {view && <video className='clip-video' src={view} controls playsInline preload='metadata' poster={poster || undefined} />}
 
       <div className='clip-actions'>
-        {urls && urls.dl && <a className='btn small' href={urls.dl} style={{ textDecoration: 'none' }}>Download</a>}
+        {dl && <a className='btn small' href={dl} style={{ textDecoration: 'none' }} target='_blank' rel='noreferrer'>Download {fmt}</a>}
+        {formats.filter((f) => f !== fmt).map((f) => (
+          <DownloadFormatLink key={f} clip={c} fmt={f} />
+        ))}
+        <button className='btn ghost small' onClick={shareClip} disabled={sharing || !view}>{sharing ? 'Sharing...' : 'Share'}</button>
         <CopyPost clip={c} onToast={onToast} />
       </div>
     </div>
   );
+}
+
+function DownloadFormatLink({ clip, fmt }) {
+  const [href, setHref] = useState('');
+  const ref = clip.outputs?.[fmt];
+  useEffect(() => {
+    if (!ref) return;
+    let off = false;
+    (async () => {
+      const dlName = (clip.title || 'clip') + '_' + fmt.replace(':','x') + '.mp4';
+      const u = await resolveOutputUrl(ref, dlName);
+      if (!off) setHref(u || '');
+    })();
+    return () => { off = true; };
+  }, [clip.id, fmt, ref, clip.title]);
+  if (!href) return null;
+  return <a className='btn ghost small' href={href} style={{ textDecoration: 'none' }} target='_blank' rel='noreferrer'>Download {fmt}</a>;
 }
 
 function ClipsTab({ clips, onToast }) {
@@ -337,16 +763,17 @@ function TranscriptTab({ transcript, project }) {
 
   if (!transcript) return <div className='empty'><div className='big'>📝</div><h3>No transcript yet</h3><p>The transcript will appear after the video is processed.</p></div>;
 
+  const hasSegments = segs.length > 0;
   return (
     <div className='card'>
       <div className='row' style={{ marginBottom: 12 }}>
         <div>
           <h3 style={{ margin: 0, fontSize: 18 }}>Transcript</h3>
-          <p className='muted' style={{ margin: '4px 0 0' }}>{segs.length} segments{transcript.language ? ` · ${transcript.language}` : ''}</p>
+          <p className='muted' style={{ margin: '4px 0 0' }}>{hasSegments ? `${segs.length} segments` : 'Full transcript'}{transcript.language ? ` · ${transcript.language}` : ''}</p>
         </div>
         <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
           <button className='btn ghost small' onClick={downloadTxt}>Download .txt</button>
-          <button className='btn ghost small' onClick={downloadSrt}>Download .srt</button>
+          <button className='btn ghost small' onClick={downloadSrt} disabled={!hasSegments}>Download .srt</button>
         </div>
       </div>
 
@@ -364,15 +791,21 @@ function TranscriptTab({ transcript, project }) {
         </div>
       )}
 
-      <div className='transcript-list'>
-        {filtered.length === 0 && <p className='muted'>No matching lines.</p>}
-        {filtered.map((s, i) => (
-          <div key={i + '-' + s.start} className='t-line' onClick={() => setFocus(s)}>
-            <div className='t-time'>{fmtClock(s.start)}</div>
-            <div className='t-text'>{s.text}</div>
-          </div>
-        ))}
-      </div>
+      {!hasSegments && transcript.full_text ? (
+        <div style={{ whiteSpace: 'pre-wrap', lineHeight: 1.7, fontSize: 14 }}>
+          {q.trim() ? (String(transcript.full_text).toLowerCase().includes(q.trim().toLowerCase()) ? transcript.full_text : 'No matching text.') : transcript.full_text}
+        </div>
+      ) : (
+        <div className='transcript-list'>
+          {filtered.length === 0 && <p className='muted'>No matching lines.</p>}
+          {filtered.map((s, i) => (
+            <div key={i + '-' + s.start} className='t-line' onClick={() => setFocus(s)}>
+              <div className='t-time'>{fmtClock(s.start)}</div>
+              <div className='t-text'>{s.text}</div>
+            </div>
+          ))}
+        </div>
+      )}
     </div>
   );
 }
@@ -385,6 +818,12 @@ function InsightsTab({ project }) {
 
   return (
     <div className='card'>
+      {project?.ai_query && (
+        <div className='insight-block'>
+          <h3>AI query</h3>
+          <p style={{ margin: 0, lineHeight: 1.7, color: '#e5e5ea' }}>{project.ai_query}</p>
+        </div>
+      )}
       <div className='insight-block'>
         <h3>Summary</h3>
         {project?.summary ? <p style={{ margin: 0, lineHeight: 1.7, color: '#e5e5ea' }}>{project.summary}</p> : <p className='muted' style={{ margin: 0 }}>Summary will appear after processing.</p>}
