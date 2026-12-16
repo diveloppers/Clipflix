@@ -611,6 +611,7 @@ function ClipItem({ c, onToast }) {
   const outputs = rawOutputs;
   const formats = Object.keys(outputs);
   const preferred = outputs['9:16'] ? '9:16' : (formats[0] || '9:16');
+  const formatMeta = { '9:16': '1080×1920', '16:9': '1920×1080', '1:1': '1080×1080', '4:5': '1080×1350' };
   const [fmt, setFmt] = useState(preferred);
   const [urls, setUrls] = useState({}); // fmt -> {view, dl}
   const [poster, setPoster] = useState('');
@@ -709,13 +710,13 @@ function ClipItem({ c, onToast }) {
 
       <ScoreBars breakdown={c.breakdown} />
 
-      {formats.length > 1 && (
-        <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap', margin: '10px 0' }}>
-          {formats.map((f) => (
-            <button key={f} className={'btn ghost small' + (fmt === f ? ' active' : '')} style={fmt === f ? { borderColor: '#fff' } : undefined} onClick={() => setFmt(f)}>{f}</button>
-          ))}
-        </div>
-      )}
+      <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap', margin: '10px 0', alignItems: 'center' }}>
+        <span className='tiny' style={{ fontWeight: 700 }}>Format:</span>
+        {formats.map((f) => (
+          <button key={f} className={'btn ghost small' + (fmt === f ? ' active' : '')} style={fmt === f ? { borderColor: '#fff', background: '#1a1a20' } : undefined} onClick={() => setFmt(f)}>{f}</button>
+        ))}
+        <span className='tiny'>{formatMeta[fmt] || ''}</span>
+      </div>
 
       {view && <video className='clip-video' src={view} controls playsInline preload='metadata' poster={poster || undefined} />}
 
