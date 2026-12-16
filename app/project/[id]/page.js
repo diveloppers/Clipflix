@@ -1,0 +1,513 @@
+'use client';
+
+import { useEffect, useState, useCallback, useMemo } from 'react';
+import Link from 'next/link';
+import { useParams } from 'next/navigation';
+import { supabase } from '../../../lib/supabase';
+
+function fmtDur(s) {
+  const n = Math.max(0, Math.round(Number(s) || 0));
+  const h = Math.floor(n / 3600);
+  const m = Math.floor((n % 3600) / 60);
+  const sec = n % 60;
+  if (h > 0) return h + ':' + String(m).padStart(2, '0') + ':' + String(sec).padStart(2, '0');
+  return m + ':' + String(sec).padStart(2, '0');
+}
+function fmtClock(s) {
+  const n = Math.max(0, Number(s) || 0);
+  const m = Math.floor(n / 60);
+  const sec = Math.floor(n % 60);
+  return m + ':' + String(sec).padStart(2, '0');
+}
+function fmtDate(s) { try { return new Date(s).toLocaleString(); } catch { return ''; } }
+function qLabel(q) { return String(q) === '2160' ? '4K' : (q ? q + 'p' : '1080p'); }
+
+export default function ProjectPage() {
+  const params = useParams();
+  const id = params?.id;
+  const [project, setProject] = useState(null);
+  const [loading, setLoading] = useState(true);
+  const [tab, setTab] = useState('clips');
+  const [err, setErr] = useState('');
+  const [toast, setToast] = useState('');
+
+  const showToast = (msg) => { setToast(msg); setTimeout(() => setToast(''), 2200); };
+
+  const load = useCallback(async () => {
+    if (!id) return;
+    const { data, error } = await supabase
+      .from('projects')
+      .select('*, jobs(*), clips(*), transcripts(*), ai_logs(*)')
+      .eq('id', id)
+      .maybeSingle();
+    if (error) setErr(error.message);
+    else setProject(data);
+    setLoading(false);
+  }, [id]);
+
+  useEffect(() => {
+    load();
+    const ch = supabase
+      .channel('project-' + id)
+      .on('postgres_changes', { event: '*', schema: 'public', table: 'jobs', filter: `project_id=eq.${id}` }, load)
+      .on('postgres_changes', { event: '*', schema: 'public', table: 'projects', filter: `id=eq.${id}` }, load)
+      .on('postgres_changes', { event: '*', schema: 'public', table: 'clips', filter: `project_id=eq.${id}` }, load)
+      .on('postgres_changes', { event: '*', schema: 'public', table: 'transcripts', filter: `project_id=eq.${id}` }, load)
+      .subscribe();
+    const t = setInterval(load, 10000);
+    return () => { supabase.removeChannel(ch); clearInterval(t); };
+  }, [id, load]);
+
+  async function retry() {
+    if (!project) return;
+    const job = [...(project.jobs || [])].sort((a,b)=> (a.created_at < b.created_at ? 1 : -1))[0];
+    if (!job) return;
+    setErr('');
+    try {
+      await supabase.from('jobs').update({ status: 'queued', progress: 0, error: null, stage: null }).eq('id', job.id);
+      await supabase.from('projects').update({ status: 'queued', error: null }).eq('id', project.id);
+      const { data: { session } } = await supabase.auth.getSession();
+      const r = await fetch('/api/start', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Authorization: 'Bearer ' + session.access_token },
+        body: JSON.stringify({ projectId: project.id, jobId: job.id }),
+      });
+      const j = await r.json().catch(() => ({}));
+      if (!r.ok) throw new Error(j.error || 'Start failed');
+      showToast('Retry started');
+      load();
+    } catch (e) {
+      setErr((e && e.message) || String(e));
+    }
+  }
+
+  async function removeProject() {
+    if (!project) return;
+    if (!confirm('Delete this project?')) return;
+    await supabase.from('projects').delete().eq('id', project.id);
+    window.location.href = '/';
+  }
+
+  const job = project ? [...(project.jobs || [])].sort((a,b)=> (a.created_at < b.created_at ? 1 : -1))[0] : null;
+  const clips = project ? [...(project.clips || [])].sort((a,b)=> (b.score || 0) - (a.score || 0)) : [];
+  const transcript = project ? (project.transcripts && project.transcripts[0] ? project.transcripts[0] : (Array.isArray(project.transcripts) ? project.transcripts[0] : null)) : null;
+  const readyClips = clips.filter((c) => c.status === 'ready').length;
+  const stuck = job && (job.status === 'queued' || (job.status === 'running' && Date.now() - new Date(job.updated_at).getTime() > 20 * 60 * 1000));
+
+  return (
+    <>
+      <div className='topbar'>
+        <div className='brand'>
+          <Link href='/' style={{ textDecoration: 'none' }}><div className='logo'>CLIPFLIX</div></Link>
+        </div>
+        <div className='top-actions'>
+          <Link href='/' className='btn ghost small' style={{ textDecoration: 'none' }}>Library</Link>
+        </div>
+      </div>
+      <main className='wrap'>
+        {toast && <div className='toast-wrap'><div className='toast success'>{toast}</div></div>}
+        <Link href='/' className='back-link'>← Back</Link>
+
+        {loading && <div className='card'><div className='skel' style={{ height: 120 }} /></div>}
+        {!loading && !project && <div className='empty'><h3>Project not found</h3><p>This project may have been deleted.</p></div>}
+
+        {project && (
+          <>
+            <div className='card'>
+              <div className='page-head'>
+                <div className='thumb'>
+                  {project.thumbnail_url ? <img src={project.thumbnail_url} alt='' /> : <div className='thumb-fallback'>CF</div>}
+                </div>
+                <div style={{ flex: 1, minWidth: 0 }}>
+                  <div style={{ display: 'flex', gap: 8, alignItems: 'center', flexWrap: 'wrap', marginBottom: 8 }}>
+                    <span className={'badge ' + (project.status || '')}>{project.status}</span>
+                    {project.quality && <span className='pill'>{qLabel(project.quality)}</span>}
+                    {project.clip_length && <span className='pill'>{project.clip_length}s clips</span>}
+                  </div>
+                  <h1 className='page-title'>{project.video_title || project.title || 'Untitled project'}</h1>
+                  <div className='page-meta'>
+                    {project.channel && <span>{project.channel}</span>}
+                    {project.duration_seconds ? <span>{fmtDur(project.duration_seconds)}</span> : null}
+                    <span>{fmtDate(project.created_at)}</span>
+                  </div>
+                  <div className='stat-pills'>
+                    <span className='pill'>{readyClips}/{clips.length} clips ready</span>
+                    {job && <span className='pill'>{job.progress || 0}% processed</span>}
+                  </div>
+                </div>
+              </div>
+
+              {job && project.status !== 'done' && project.status !== 'failed' && (
+                <div style={{ marginTop: 10 }}>
+                  <div className='bar'><div style={{ width: (job.progress || 0) + '%' }} /></div>
+                  <div className='muted'>{job.stage || job.status} - {job.progress || 0}%</div>
+                </div>
+              )}
+              {project.error && (
+                <div className={project.status === 'failed' ? 'err' : 'warn'} style={{ marginTop: 10 }}>
+                  <div>{String(project.error).split(' | detail:')[0]}</div>
+                  {String(project.error).includes(' | detail:') && (
+                    <details style={{ marginTop: 4 }}>
+                      <summary style={{ cursor: 'pointer' }}>Details</summary>
+                      <div style={{ whiteSpace: 'pre-wrap', marginTop: 4, fontSize: 12, opacity: 0.9 }}>{String(project.error).split(' | detail:').slice(1).join(' | detail:')}</div>
+                    </details>
+                  )}
+                </div>
+              )}
+              {err && <p className='err'>{err}</p>}
+              <div style={{ marginTop: 12, display: 'flex', gap: 8, flexWrap: 'wrap' }}>
+                {(project.status === 'failed' || stuck) && job && <button className='btn small' onClick={retry}>Retry</button>}
+                <button className='btn ghost small' onClick={removeProject}>Delete</button>
+              </div>
+            </div>
+
+            <div className='seg'>
+              {['clips','transcript','insights','activity'].map((t) => (
+                <button key={t} className={tab === t ? 'active' : ''} onClick={() => setTab(t)}>{t[0].toUpperCase() + t.slice(1)}</button>
+              ))}
+            </div>
+
+            {tab === 'clips' && <ClipsTab clips={clips} onToast={showToast} />}
+            {tab === 'transcript' && <TranscriptTab transcript={transcript} project={project} />}
+            {tab === 'insights' && <InsightsTab project={project} />}
+            {tab === 'activity' && <ActivityTab project={project} job={job} />}
+          </>
+        )}
+      </main>
+    </>
+  );
+}
+function ScoreBars({ breakdown }) {
+  const b = breakdown || {};
+  const items = [
+    ['Hook', b.hook],
+    ['Emotion', b.emotion],
+    ['Completeness', b.completeness],
+    ['Shareability', b.shareability],
+  ];
+  const hasAny = items.some(([, v]) => Number.isFinite(Number(v)));
+  if (!hasAny) return null;
+  return (
+    <div className='score-bars'>
+      {items.map(([label, v]) => {
+        const val = Math.max(0, Math.min(100, Math.round(Number(v) || 0)));
+        return (
+          <div key={label}>
+            <div className='sbar-label'><span>{label}</span><span>{val}</span></div>
+            <div className='sbar-track'><div className='sbar-fill' style={{ width: val + '%' }} /></div>
+          </div>
+        );
+      })}
+    </div>
+  );
+}
+
+function CopyPost({ clip, onToast }) {
+  const [open, setOpen] = useState(false);
+  const pc = clip.post_copy || null;
+  const platforms = [
+    ['tiktok', 'TikTok'],
+    ['youtube', 'YouTube Shorts'],
+    ['instagram', 'Instagram Reels'],
+  ];
+
+  async function copy(platform) {
+    const d = pc && pc[platform];
+    if (!d) { onToast('Post copy not ready yet'); return; }
+    const hashtags = Array.isArray(d.hashtags) ? d.hashtags.join(' ') : (d.hashtags || '');
+    const text = [d.title, d.description, hashtags].filter(Boolean).join('\n\n');
+    try {
+      await navigator.clipboard.writeText(text);
+      onToast('Copied ' + platform + ' post text');
+    } catch {
+      // fallback
+      const ta = document.createElement('textarea');
+      ta.value = text; document.body.appendChild(ta); ta.select(); document.execCommand('copy'); document.body.removeChild(ta);
+      onToast('Copied ' + platform + ' post text');
+    }
+    setOpen(false);
+  }
+
+  if (!pc) return <span className='tiny'>Post copy not ready</span>;
+  return (
+    <div style={{ position: 'relative' }}>
+      <button className='btn ghost small' onClick={() => setOpen((v) => !v)}>Copy post text</button>
+      {open && (
+        <div className='copy-menu' style={{ marginTop: 8 }}>
+          {platforms.map(([k, label]) => (
+            <button key={k} className='btn ghost small' onClick={() => copy(k)}>{label}</button>
+          ))}
+        </div>
+      )}
+    </div>
+  );
+}
+
+function ClipItem({ c, onToast }) {
+  const [urls, setUrls] = useState(null);
+  useEffect(() => {
+    if (c.status !== 'ready' || !c.output_path) return undefined;
+    let off = false;
+    (async () => {
+      const a = await supabase.storage.from('clips').createSignedUrl(c.output_path, 3600);
+      const b = await supabase.storage.from('clips').createSignedUrl(c.output_path, 3600, { download: (c.title || 'clip') + '.mp4' });
+      if (!off) setUrls({ view: a.data && a.data.signedUrl, dl: b.data && b.data.signedUrl });
+    })();
+    return () => { off = true; };
+  }, [c.status, c.output_path, c.title]);
+
+  const dur = Math.max(0, Math.round((Number(c.end_seconds) || 0) - (Number(c.start_seconds) || 0)));
+  return (
+    <div className='clip-card'>
+      <div className='clip-top'>
+        <div className='score-ring' style={{ '--p': Math.max(0, Math.min(100, Number(c.score) || 0)) }}>
+          <span>{Math.round(Number(c.score) || 0)}</span>
+        </div>
+        <div style={{ flex: 1, minWidth: 0 }}>
+          <div className='clip-title'>{c.title || 'Untitled clip'}</div>
+          <div className='muted'>{fmtClock(c.start_seconds)} - {fmtClock(c.end_seconds)} ({dur}s) · {c.status}</div>
+        </div>
+      </div>
+
+      {c.hook && <div className='clip-hook'><b>Hook:</b> {c.hook}</div>}
+      {c.reason && <div className='muted' style={{ marginTop: 8 }}>{c.reason}</div>}
+
+      <ScoreBars breakdown={c.breakdown} />
+
+      {urls && urls.view && <video className='clip-video' src={urls.view} controls playsInline preload='metadata' />}
+
+      <div className='clip-actions'>
+        {urls && urls.dl && <a className='btn small' href={urls.dl} style={{ textDecoration: 'none' }}>Download</a>}
+        <CopyPost clip={c} onToast={onToast} />
+      </div>
+    </div>
+  );
+}
+
+function ClipsTab({ clips, onToast }) {
+  if (!clips.length) return <div className='empty'><div className='big'>✂️</div><h3>No clips yet</h3><p>Clips will appear here when processing finishes.</p></div>;
+  return <div>{clips.map((c) => <ClipItem key={c.id} c={c} onToast={onToast} />)}</div>;
+}
+function srtTime(t) {
+  const n = Math.max(0, Number(t) || 0);
+  const h = Math.floor(n / 3600);
+  const m = Math.floor((n % 3600) / 60);
+  const s = Math.floor(n % 60);
+  const ms = Math.round((n - Math.floor(n)) * 1000);
+  return String(h).padStart(2,'0') + ':' + String(m).padStart(2,'0') + ':' + String(s).padStart(2,'0') + ',' + String(ms).padStart(3,'0');
+}
+
+function downloadBlob(name, content, type) {
+  const blob = new Blob([content], { type });
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement('a');
+  a.href = url; a.download = name; document.body.appendChild(a); a.click(); a.remove();
+  setTimeout(() => URL.revokeObjectURL(url), 1000);
+}
+
+function TranscriptTab({ transcript, project }) {
+  const [q, setQ] = useState('');
+  const [focus, setFocus] = useState(null);
+  const segs = useMemo(() => {
+    const raw = transcript?.segments;
+    const arr = Array.isArray(raw) ? raw : [];
+    return arr.map((s) => ({
+      start: Number(s.start ?? s.s ?? 0),
+      end: Number(s.end ?? s.e ?? 0),
+      text: String(s.text ?? s.t ?? '').trim(),
+    })).filter((s) => s.text);
+  }, [transcript]);
+
+  const filtered = useMemo(() => {
+    const needle = q.trim().toLowerCase();
+    if (!needle) return segs;
+    return segs.filter((s) => s.text.toLowerCase().includes(needle) || fmtClock(s.start).includes(needle));
+  }, [segs, q]);
+
+  function downloadTxt() {
+    const name = (project?.video_title || project?.title || 'transcript').replace(/[^a-zA-Z0-9._-]+/g, '_').slice(0, 60);
+    const text = segs.map((s) => `[${fmtClock(s.start)}] ${s.text}`).join('\n');
+    downloadBlob(name + '.txt', text || transcript?.full_text || '', 'text/plain;charset=utf-8');
+  }
+  function downloadSrt() {
+    const name = (project?.video_title || project?.title || 'transcript').replace(/[^a-zA-Z0-9._-]+/g, '_').slice(0, 60);
+    const body = segs.map((s, i) => `${i + 1}\n${srtTime(s.start)} --> ${srtTime(s.end || s.start + 2)}\n${s.text}\n`).join('\n');
+    downloadBlob(name + '.srt', body, 'text/plain;charset=utf-8');
+  }
+
+  if (!transcript) return <div className='empty'><div className='big'>📝</div><h3>No transcript yet</h3><p>The transcript will appear after the video is processed.</p></div>;
+
+  return (
+    <div className='card'>
+      <div className='row' style={{ marginBottom: 12 }}>
+        <div>
+          <h3 style={{ margin: 0, fontSize: 18 }}>Transcript</h3>
+          <p className='muted' style={{ margin: '4px 0 0' }}>{segs.length} segments{transcript.language ? ` · ${transcript.language}` : ''}</p>
+        </div>
+        <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
+          <button className='btn ghost small' onClick={downloadTxt}>Download .txt</button>
+          <button className='btn ghost small' onClick={downloadSrt}>Download .srt</button>
+        </div>
+      </div>
+
+      <input className='search-input' placeholder='Search transcript...' value={q} onChange={(e) => setQ(e.target.value)} />
+
+      {focus && (
+        <div style={{ marginBottom: 12, padding: 12, background: '#1a1a20', borderRadius: 10, border: '1px solid #333' }}>
+          <div className='tiny' style={{ marginBottom: 4 }}>Context around {fmtClock(focus.start)}</div>
+          <div style={{ fontSize: 14, lineHeight: 1.6 }}>
+            {segs.filter((s) => Math.abs(s.start - focus.start) <= 45).map((s) => (
+              <span key={s.start + '-' + s.text.slice(0,10)} style={{ background: s === focus ? 'rgba(229,9,20,.2)' : 'transparent', padding: '2px 0' }}>{s.text} </span>
+            ))}
+          </div>
+          <button className='btn ghost small' style={{ marginTop: 8 }} onClick={() => setFocus(null)}>Close</button>
+        </div>
+      )}
+
+      <div className='transcript-list'>
+        {filtered.length === 0 && <p className='muted'>No matching lines.</p>}
+        {filtered.map((s, i) => (
+          <div key={i + '-' + s.start} className='t-line' onClick={() => setFocus(s)}>
+            <div className='t-time'>{fmtClock(s.start)}</div>
+            <div className='t-text'>{s.text}</div>
+          </div>
+        ))}
+      </div>
+    </div>
+  );
+}
+
+function InsightsTab({ project }) {
+  const chapters = Array.isArray(project?.chapters) ? project.chapters : [];
+  const topics = Array.isArray(project?.topics) ? project.topics : [];
+  const logs = Array.isArray(project?.ai_logs) ? project.ai_logs : [];
+  const usedModels = [...new Set(logs.filter((l) => l.success && l.model).map((l) => l.model))];
+
+  return (
+    <div className='card'>
+      <div className='insight-block'>
+        <h3>Summary</h3>
+        {project?.summary ? <p style={{ margin: 0, lineHeight: 1.7, color: '#e5e5ea' }}>{project.summary}</p> : <p className='muted' style={{ margin: 0 }}>Summary will appear after processing.</p>}
+      </div>
+
+      <div className='insight-block'>
+        <h3>Chapters</h3>
+        {chapters.length === 0 ? <p className='muted' style={{ margin: 0 }}>No chapters yet.</p> : (
+          <div>
+            {chapters.map((c, i) => (
+              <div key={i} className='chapter'>
+                <div className='chapter-time'>{fmtClock(c.start)}</div>
+                <div style={{ fontSize: 14 }}>{c.title || 'Chapter'}</div>
+              </div>
+            ))}
+          </div>
+        )}
+      </div>
+
+      <div className='insight-block'>
+        <h3>Topics</h3>
+        {topics.length === 0 ? <p className='muted' style={{ margin: 0 }}>No topics yet.</p> : (
+          <div className='topic-pills'>{topics.map((t, i) => <span key={i} className='topic'>{t}</span>)}</div>
+        )}
+      </div>
+
+      <div className='insight-block' style={{ marginBottom: 0 }}>
+        <h3>AI models used</h3>
+        {usedModels.length === 0 ? <p className='muted' style={{ margin: 0 }}>No model logs yet.</p> : (
+          <div className='topic-pills'>{usedModels.map((m) => <span key={m} className='topic' style={{ fontSize: 12 }}>{m}</span>)}</div>
+        )}
+      </div>
+    </div>
+  );
+}
+
+function ActivityTab({ project, job }) {
+  const logs = Array.isArray(project?.ai_logs) ? [...project.ai_logs].sort((a,b) => String(a.created_at || '').localeCompare(String(b.created_at || ''))) : [];
+  const clips = Array.isArray(project?.clips) ? project.clips : [];
+  const hasError = !!(project?.error || (job && job.error));
+
+  return (
+    <div className='card'>
+      <h3 style={{ margin: '0 0 14px', fontSize: 18 }}>Activity</h3>
+
+      <div className='timeline'>
+        <div className='tl-item'>
+          <div className={'tl-dot ' + (project ? 'ok' : '')} /><div className='tl-line' />
+          <div>
+            <div style={{ fontWeight: 700, fontSize: 14 }}>Project created</div>
+            <div className='tiny'>{fmtDate(project?.created_at)}</div>
+          </div>
+        </div>
+
+        {job && (
+          <div className='tl-item'>
+            <div className={'tl-dot ' + (job.status === 'done' ? 'ok' : job.status === 'failed' ? 'err' : 'run')} /><div className='tl-line' />
+            <div>
+              <div style={{ fontWeight: 700, fontSize: 14 }}>Processing: {job.stage || job.status}</div>
+              <div className='tiny'>{job.progress || 0}% · {job.status}{job.updated_at ? ` · ${fmtDate(job.updated_at)}` : ''}</div>
+            </div>
+          </div>
+        )}
+
+        {clips.length > 0 && (
+          <div className='tl-item'>
+            <div className={'tl-dot ' + (clips.some(c => c.status === 'ready') ? 'ok' : '')} /><div className='tl-line' />
+            <div>
+              <div style={{ fontWeight: 700, fontSize: 14 }}>Clips</div>
+              <div className='tiny'>{clips.filter(c=>c.status==='ready').length} ready · {clips.filter(c=>c.status==='failed').length} failed · {clips.length} total</div>
+            </div>
+          </div>
+        )}
+
+        {logs.length > 0 && (
+          <div className='tl-item'>
+            <div className='tl-dot ok' /><div className='tl-line' />
+            <div>
+              <div style={{ fontWeight: 700, fontSize: 14 }}>AI calls</div>
+              <div className='tiny'>{logs.filter(l=>l.success).length} succeeded · {logs.filter(l=>!l.success).length} failed</div>
+            </div>
+          </div>
+        )}
+
+        <div className='tl-item'>
+          <div className={'tl-dot ' + (project?.status === 'done' ? 'ok' : project?.status === 'failed' ? 'err' : 'run')} /><div className='tl-line' />
+          <div>
+            <div style={{ fontWeight: 700, fontSize: 14 }}>Status: {project?.status || 'unknown'}</div>
+            <div className='tiny'>{project?.updated_at ? fmtDate(project.updated_at) : ''}</div>
+          </div>
+        </div>
+      </div>
+
+      {hasError && (
+        <div style={{ marginTop: 16 }}>
+          <h4 style={{ margin: '0 0 8px', fontSize: 14 }}>Error details</h4>
+          <div className='err' style={{ padding: 12, background: '#1a1010', borderRadius: 10, border: '1px solid #3a1a1a' }}>
+            <div>{String(project?.error || job?.error || '').split(' | detail:')[0]}</div>
+            {String(project?.error || job?.error || '').includes(' | detail:') && (
+              <details style={{ marginTop: 6 }}>
+                <summary style={{ cursor: 'pointer' }}>Details</summary>
+                <div style={{ whiteSpace: 'pre-wrap', marginTop: 6, fontSize: 12, opacity: 0.9 }}>
+                  {String(project?.error || job?.error || '').split(' | detail:').slice(1).join(' | detail:')}
+                </div>
+              </details>
+            )}
+          </div>
+        </div>
+      )}
+
+      {logs.filter(l => !l.success).length > 0 && (
+        <div style={{ marginTop: 16 }}>
+          <h4 style={{ margin: '0 0 8px', fontSize: 14 }}>Failed AI calls</h4>
+          <div style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
+            {logs.filter(l => !l.success).slice(-8).map((l) => (
+              <div key={l.id} style={{ padding: 10, background: '#141416', borderRadius: 8, border: '1px solid #2a2a2a' }}>
+                <div style={{ fontSize: 12, fontWeight: 700 }}>{l.model || 'unknown model'}</div>
+                <div className='tiny' style={{ marginTop: 4, whiteSpace: 'pre-wrap' }}>{String(l.error || '').slice(0, 300)}</div>
+              </div>
+            ))}
+          </div>
+        </div>
+      )}
+    </div>
+  );
+}
