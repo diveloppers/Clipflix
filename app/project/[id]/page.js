@@ -38,6 +38,7 @@ export default function ProjectPage() {
   const [err, setErr] = useState('');
   const [toast, setToast] = useState('');
   const [busy, setBusy] = useState(false);
+  const [confirmAction, setConfirmAction] = useState(null); // 'delete' | 'free_space'
   const [genQuality, setGenQuality] = useState('1080');
   const [genLen, setGenLen] = useState('30-60');
   const [genMax, setGenMax] = useState(5);
@@ -134,11 +135,37 @@ export default function ProjectPage() {
     return startStage(stage);
   }
 
-  async function removeProject() {
+  async function doDeleteProject() {
     if (!project) return;
-    if (!confirm('Delete this project?')) return;
-    await supabase.from('projects').delete().eq('id', project.id);
-    window.location.href = '/';
+    setBusy(true); setErr('');
+    try {
+      const { data: { session } } = await supabase.auth.getSession();
+      const r = await fetch('/api/delete', { method: 'POST', headers: { 'Content-Type': 'application/json', Authorization: 'Bearer ' + session.access_token }, body: JSON.stringify({ projectId: project.id }) });
+      const j = await r.json().catch(() => ({}));
+      if (!r.ok) throw new Error(j.error || 'Delete failed');
+      window.location.href = '/';
+    } catch (e) {
+      setErr((e && e.message) || String(e));
+      setBusy(false);
+      setConfirmAction(null);
+    }
+  }
+
+  async function doFreeSpace() {
+    if (!project) return;
+    setBusy(true); setErr('');
+    try {
+      const { data: { session } } = await supabase.auth.getSession();
+      const r = await fetch('/api/delete', { method: 'POST', headers: { 'Content-Type': 'application/json', Authorization: 'Bearer ' + session.access_token }, body: JSON.stringify({ projectId: project.id, action: 'free_space' }) });
+      const j = await r.json().catch(() => ({}));
+      if (!r.ok) throw new Error(j.error || 'Free space failed');
+      showToast('Source video removed. Clips are still here.');
+      setConfirmAction(null);
+      await load();
+    } catch (e) {
+      setErr((e && e.message) || String(e));
+    }
+    setBusy(false);
   }
 
   function toggleGenFormat(f) {
@@ -226,7 +253,8 @@ export default function ProjectPage() {
                 {project.status === 'failed' && !project.source_blob_url && project.source_type === 'youtube' && (
                   <span className='tiny' style={{ alignSelf: 'center' }}>Tip: use “Download on my phone” from the New project screen.</span>
                 )}
-                <button className='btn ghost small' onClick={removeProject}>Delete</button>
+                {project.source_blob_url && <button className='btn ghost small' onClick={() => setConfirmAction('free_space')} disabled={busy}>Free space</button>}
+                <button className='btn ghost small' onClick={() => setConfirmAction('delete')} disabled={busy}>Delete</button>
               </div>
             </div>
 
@@ -306,6 +334,30 @@ export default function ProjectPage() {
             {tab === 'insights' && <InsightsTab project={project} />}
             {tab === 'activity' && <ActivityTab project={project} job={job} />}
           </>
+        )}
+        {confirmAction === 'delete' && (
+          <div style={{ position: 'fixed', inset: 0, background: 'rgba(0,0,0,.55)', display: 'flex', alignItems: 'flex-end', justifyContent: 'center', zIndex: 1000 }} onClick={() => !busy && setConfirmAction(null)}>
+            <div style={{ width: 'min(680px, 100%)', background: '#141416', border: '1px solid #2a2a2f', borderRadius: '16px 16px 0 0', padding: 20 }} onClick={(e) => e.stopPropagation()}>
+              <div style={{ fontSize: 18, fontWeight: 800, marginBottom: 8 }}>Delete project?</div>
+              <div className='muted' style={{ marginBottom: 16, lineHeight: 1.5 }}>This will delete this project, its clips, transcript, and stored source video.</div>
+              <div style={{ display: 'flex', gap: 10, justifyContent: 'flex-end', flexWrap: 'wrap' }}>
+                <button className='btn ghost' onClick={() => setConfirmAction(null)} disabled={busy}>Cancel</button>
+                <button className='btn danger' onClick={doDeleteProject} disabled={busy}>{busy ? 'Working...' : 'Delete'}</button>
+              </div>
+            </div>
+          </div>
+        )}
+        {confirmAction === 'free_space' && (
+          <div style={{ position: 'fixed', inset: 0, background: 'rgba(0,0,0,.55)', display: 'flex', alignItems: 'flex-end', justifyContent: 'center', zIndex: 1000 }} onClick={() => !busy && setConfirmAction(null)}>
+            <div style={{ width: 'min(680px, 100%)', background: '#141416', border: '1px solid #2a2a2f', borderRadius: '16px 16px 0 0', padding: 20 }} onClick={(e) => e.stopPropagation()}>
+              <div style={{ fontSize: 18, fontWeight: 800, marginBottom: 8 }}>Free stored source video?</div>
+              <div className='muted' style={{ marginBottom: 16, lineHeight: 1.5 }}>This deletes the stored source video from Blob to save space. Generated clips stay. You will need to fetch/upload again before generating new clips.</div>
+              <div style={{ display: 'flex', gap: 10, justifyContent: 'flex-end', flexWrap: 'wrap' }}>
+                <button className='btn ghost' onClick={() => setConfirmAction(null)} disabled={busy}>Cancel</button>
+                <button className='btn' onClick={doFreeSpace} disabled={busy}>{busy ? 'Working...' : 'Free space'}</button>
+              </div>
+            </div>
+          </div>
         )}
       </main>
     </>

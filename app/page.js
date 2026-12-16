@@ -136,11 +136,25 @@ async function startJob(projectId, jobId, stage) {
   if (!r.ok) throw new Error(j.error || 'Start failed (' + r.status + ')');
   return j;
 }
+
+async function authedPost(url, body) {
+  const { data: { session } } = await supabase.auth.getSession();
+  const r = await fetch(url, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', Authorization: 'Bearer ' + (session?.access_token || '') },
+    body: JSON.stringify(body || {}),
+  });
+  const j = await r.json().catch(() => ({}));
+  if (!r.ok) throw new Error(j.error || 'Request failed (' + r.status + ')');
+  return j;
+}
 function Dashboard() {
   const [tab, setTab] = useState('home');
   const [projects, setProjects] = useState([]);
   const [loading, setLoading] = useState(true);
   const [health, setHealth] = useState(null);
+  const [confirm, setConfirm] = useState(null); // {type, project}
+  const [busyAction, setBusyAction] = useState(false);
   const { items: toasts, push: toast } = useToasts();
 
   const load = useCallback(async () => {
@@ -166,7 +180,34 @@ function Dashboard() {
   }, [load]);
 
   const recent = projects.slice(0, 4);
-  const activeCount = projects.filter((p) => !['done', 'failed'].includes(p.status)).length;
+  const activeCount = projects.filter((p) => !['done', 'failed', 'fetched'].includes(p.status)).length;
+  const storageBytes = projects.reduce((n, p) => n + (p.source_blob_url && p.source_size ? Number(p.source_size) : 0), 0);
+
+  async function doConfirm() {
+    if (!confirm) return;
+    setBusyAction(true);
+    try {
+      if (confirm.type === 'delete_project') {
+        await authedPost('/api/delete', { projectId: confirm.project.id });
+        toast('Project deleted', 'success');
+      } else if (confirm.type === 'delete_failed') {
+        const r = await authedPost('/api/delete', { action: 'delete_failed' });
+        toast(`Deleted ${r.deleted || 0} failed project(s)`, 'success');
+      } else if (confirm.type === 'free_space') {
+        // Free space for all projects that have stored source
+        const targets = projects.filter((p) => p.source_blob_url);
+        for (const p of targets) {
+          await authedPost('/api/delete', { projectId: p.id, action: 'free_space' });
+        }
+        toast(`Freed source storage for ${targets.length} project(s)`, 'success');
+      }
+      setConfirm(null);
+      await load();
+    } catch (e) {
+      toast((e && e.message) || String(e), 'error');
+    }
+    setBusyAction(false);
+  }
 
   return (
     <>
@@ -193,11 +234,21 @@ function Dashboard() {
           </div>
         )}
 
-        {tab === 'home' && <HomeTab projects={recent} all={projects} loading={loading} onNew={() => setTab('new')} onSeeAll={() => setTab('library')} />}
+        {tab === 'home' && <HomeTab projects={recent} all={projects} loading={loading} onNew={() => setTab('new')} onSeeAll={() => setTab('library')} onDelete={(p) => setConfirm({ type: 'delete_project', project: p })} />}
         {tab === 'new' && <NewProjectTab toast={toast} onCreated={() => { setTab('library'); load(); }} onGoLibrary={() => setTab('library')} />}
-        {tab === 'library' && <LibraryTab projects={projects} loading={loading} onNew={() => setTab('new')} />}
+        {tab === 'library' && <LibraryTab projects={projects} loading={loading} onNew={() => setTab('new')} onDelete={(p) => setConfirm({ type: 'delete_project', project: p })} onDeleteFailed={() => setConfirm({ type: 'delete_failed' })} onFreeSpace={() => setConfirm({ type: 'free_space' })} storageBytes={storageBytes} />}
 
       </main>
+
+      {confirm && confirm.type === 'delete_project' && (
+        <ConfirmSheet title='Delete project?' body={`This will delete "${confirm.project.video_title || confirm.project.title || 'this project'}", its clips, transcript, and stored source video.`} confirmLabel='Delete' danger busy={busyAction} onConfirm={doConfirm} onCancel={() => !busyAction && setConfirm(null)} />
+      )}
+      {confirm && confirm.type === 'delete_failed' && (
+        <ConfirmSheet title='Delete all failed projects?' body='This will delete every failed project, including their clips and stored source videos.' confirmLabel='Delete failed' danger busy={busyAction} onConfirm={doConfirm} onCancel={() => !busyAction && setConfirm(null)} />
+      )}
+      {confirm && confirm.type === 'free_space' && (
+        <ConfirmSheet title='Free stored source videos?' body='This will delete stored source videos from Blob for your projects (keeps generated clips). You will need to fetch/upload again to re-generate.' confirmLabel='Free space' busy={busyAction} onConfirm={doConfirm} onCancel={() => !busyAction && setConfirm(null)} />
+      )}
 
       <nav className='bottom-nav'>
         <button className={'nav-btn' + (tab === 'home' ? ' active' : '')} onClick={() => setTab('home')}>
@@ -214,7 +265,22 @@ function Dashboard() {
   );
 }
 
-function ProjectCard({ p }) {
+function ConfirmSheet({ title, body, confirmLabel, danger, onConfirm, onCancel, busy }) {
+  return (
+    <div style={{ position: 'fixed', inset: 0, background: 'rgba(0,0,0,.55)', display: 'flex', alignItems: 'flex-end', justifyContent: 'center', zIndex: 1000 }} onClick={onCancel}>
+      <div style={{ width: 'min(680px, 100%)', background: '#141416', border: '1px solid #2a2a2f', borderRadius: '16px 16px 0 0', padding: 20 }} onClick={(e) => e.stopPropagation()}>
+        <div style={{ fontSize: 18, fontWeight: 800, marginBottom: 8 }}>{title}</div>
+        <div className='muted' style={{ marginBottom: 16, lineHeight: 1.5 }}>{body}</div>
+        <div style={{ display: 'flex', gap: 10, justifyContent: 'flex-end', flexWrap: 'wrap' }}>
+          <button className='btn ghost' onClick={onCancel} disabled={busy}>Cancel</button>
+          <button className={'btn' + (danger ? ' danger' : '')} onClick={onConfirm} disabled={busy}>{busy ? 'Working...' : (confirmLabel || 'Confirm')}</button>
+        </div>
+      </div>
+    </div>
+  );
+}
+
+function ProjectCard({ p, onDelete }) {
   const clips = p.clips || [];
   const ready = clips.filter((c) => c.status === 'ready').length;
   const job = [...(p.jobs || [])].sort((a, b) => (a.created_at < b.created_at ? 1 : -1))[0];
@@ -223,22 +289,26 @@ function ProjectCard({ p }) {
   const isFetched = p.status === 'fetched';
   const resolution = (p.source_width && p.source_height) ? `${p.source_width}x${p.source_height}` : '';
   return (
-    <Link href={'/project/' + p.id} className='pcard' style={{ textDecoration: 'none', color: 'inherit', display: 'block' }}>
-      <div className='thumb'>
-        {p.thumbnail_url
-          ? <img src={p.thumbnail_url} alt='' loading='lazy' />
-          : <div className='thumb-fallback'>CF</div>}
-        <span className={'badge ' + (p.status || '')}>{isFetched ? 'Ready' : (p.status || 'queued')}</span>
-      </div>
-      <div className='pcard-body'>
-        <div className='pcard-title'>{p.video_title || p.title || 'Untitled project'}</div>
-        <div className='pcard-meta'>
-          {p.channel && <span>{p.channel}</span>}
-          {p.duration_seconds ? <span>{fmtDur(p.duration_seconds)}</span> : null}
-          {resolution && <span>{resolution}</span>}
-          {p.source_size ? <span>{fmtBytes(p.source_size)}</span> : null}
-          {!isFetched && <span>{qLabel(p.quality)}</span>}
+    <div className='pcard' style={{ display: 'block' }}>
+      <Link href={'/project/' + p.id} style={{ textDecoration: 'none', color: 'inherit', display: 'block' }}>
+        <div className='thumb'>
+          {p.thumbnail_url
+            ? <img src={p.thumbnail_url} alt='' loading='lazy' />
+            : <div className='thumb-fallback'>CF</div>}
+          <span className={'badge ' + (p.status || '')}>{isFetched ? 'Ready' : (p.status || 'queued')}</span>
         </div>
+      </Link>
+      <div className='pcard-body'>
+        <Link href={'/project/' + p.id} style={{ textDecoration: 'none', color: 'inherit' }}>
+          <div className='pcard-title'>{p.video_title || p.title || 'Untitled project'}</div>
+          <div className='pcard-meta'>
+            {p.channel && <span>{p.channel}</span>}
+            {p.duration_seconds ? <span>{fmtDur(p.duration_seconds)}</span> : null}
+            {resolution && <span>{resolution}</span>}
+            {p.source_size ? <span>{fmtBytes(p.source_size)}</span> : null}
+            {!isFetched && <span>{qLabel(p.quality)}</span>}
+          </div>
+        </Link>
         <div className='pcard-footer'>
           <div className='mini-stats'>
             <span>{ready}/{clips.length || 0} clips</span>
@@ -251,16 +321,15 @@ function ProjectCard({ p }) {
           )}
         </div>
         {active && <div className='bar'><div style={{ width: prog + '%' }} /></div>}
-        {isFetched && (
-          <div style={{ marginTop: 10 }}>
-            <span className='btn small' style={{ display: 'inline-block' }}>Generate clips</span>
-          </div>
-        )}
+        <div style={{ marginTop: 10, display: 'flex', gap: 8, alignItems: 'center', flexWrap: 'wrap' }}>
+          {isFetched && <Link href={'/project/' + p.id} className='btn small' style={{ textDecoration: 'none' }}>Generate clips</Link>}
+          {onDelete && <button className='btn ghost small' onClick={(e) => { e.preventDefault(); e.stopPropagation(); onDelete(p); }}>Delete</button>}
+        </div>
         {p.status === 'failed' && p.error && /Download on my phone/i.test(String(p.error)) && (
           <p className='tiny' style={{ marginTop: 8, color: '#f6c36a' }}>Cloud download blocked. Open project for the phone download command.</p>
         )}
       </div>
-    </Link>
+    </div>
   );
 }
 
@@ -289,7 +358,7 @@ function EmptyState({ title, body, action, onAction }) {
   );
 }
 
-function HomeTab({ projects, all, loading, onNew, onSeeAll }) {
+function HomeTab({ projects, all, loading, onNew, onSeeAll, onDelete }) {
   const done = all.filter((p) => p.status === 'done').length;
   const clips = all.reduce((n, p) => n + (p.clips || []).filter((c) => c.status === 'ready').length, 0);
   return (
@@ -317,12 +386,15 @@ function HomeTab({ projects, all, loading, onNew, onSeeAll }) {
 
       {loading ? <SkeletonGrid n={4} /> :
         projects.length === 0 ? <EmptyState title='No projects yet' body='Create your first project and turn a long video into shorts.' action='Create a project' onAction={onNew} /> :
-        <div className='grid'>{projects.map((p) => <ProjectCard key={p.id} p={p} />)}</div>}
+        <div className='grid'>{projects.map((p) => <ProjectCard key={p.id} p={p} onDelete={onDelete} />)}</div>}
     </>
   );
 }
 
-function LibraryTab({ projects, loading, onNew }) {
+function LibraryTab({ projects, loading, onNew, onDelete, onDeleteFailed, onFreeSpace, storageBytes }) {
+  const failed = projects.filter((p) => p.status === 'failed').length;
+  const used = Number(storageBytes || 0);
+  const warn = used > 800 * 1024 * 1024;
   return (
     <>
       <div className='row' style={{ marginBottom: 12 }}>
@@ -332,9 +404,24 @@ function LibraryTab({ projects, loading, onNew }) {
         </div>
         <button className='btn small' onClick={onNew}>+ New</button>
       </div>
+
+      <div className='card' style={{ marginBottom: 14, padding: 14 }}>
+        <div style={{ display: 'flex', justifyContent: 'space-between', gap: 12, alignItems: 'center', flexWrap: 'wrap' }}>
+          <div>
+            <div style={{ fontWeight: 700 }}>Storage</div>
+            <div className='muted' style={{ fontSize: 13 }}>{fmtBytes(used) || '0 MB'} stored in Vercel Blob sources{warn ? ' · over 800 MB, consider freeing space' : ''}</div>
+          </div>
+          <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
+            {onFreeSpace && <button className='btn ghost small' onClick={onFreeSpace}>Free space</button>}
+            {failed > 0 && <button className='btn ghost small' onClick={onDeleteFailed}>Delete all failed ({failed})</button>}
+          </div>
+        </div>
+        {warn && <p className='warn' style={{ marginTop: 10, marginBottom: 0 }}>You are using more than 800 MB of Blob storage. Free space to avoid hitting limits.</p>}
+      </div>
+
       {loading ? <SkeletonGrid n={6} /> :
         projects.length === 0 ? <EmptyState title='Your library is empty' body='Projects you create will show up here.' action='Create a project' onAction={onNew} /> :
-        <div className='grid'>{projects.map((p) => <ProjectCard key={p.id} p={p} />)}</div>}
+        <div className='grid'>{projects.map((p) => <ProjectCard key={p.id} p={p} onDelete={onDelete} />)}</div>}
     </>
   );
 }
