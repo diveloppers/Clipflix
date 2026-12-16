@@ -644,15 +644,45 @@ def caption_style_opts(options):
         return {'font': 'DejaVu Sans', 'size': 68, 'primary': '&H00FFFFFF&', 'outline': '&H00000000&', 'border': 5, 'shadow': 1, 'bold': -1, 'marginV': 620, 'highlight': None}
     return {'font': 'Anton', 'size': 84, 'primary': '&H00FFFFFF&', 'outline': '&H00000000&', 'border': 7, 'shadow': 3, 'bold': 0, 'marginV': 640, 'highlight': '&H00D4FF&'}
 
-def make_ass(words, off, hook_text, options):
+FORMAT_SPECS = {
+    '9:16': {'w': 1080, 'h': 1920},
+    '1:1':  {'w': 1080, 'h': 1080},
+    '4:5':  {'w': 1080, 'h': 1350},
+    '16:9': {'w': 1920, 'h': 1080},
+}
+
+def normalize_formats(v):
+    allowed = ['9:16','1:1','4:5','16:9']
+    if isinstance(v, str):
+        v = [v]
+    if not isinstance(v, list):
+        v = ['9:16']
+    out = []
+    for x in v:
+        s = str(x)
+        if s in allowed and s not in out:
+            out.append(s)
+    return out or ['9:16']
+
+def make_ass(words, off, hook_text, options, out_w=1080, out_h=1920):
     st = caption_style_opts(options)
     hook_on = not ((options or {}).get('hookOverlay') is False)
+    scale = out_h / 1920.0
+    font_size = max(28, int(round(st['size'] * (scale if out_h >= 1080 else 0.85))))
+    margin_v = max(40, int(round(st['marginV'] * scale)))
+    hook_margin_v = max(40, int(round(180 * scale)))
+    hook_font = max(28, int(round(62 * scale)))
+    if out_w > out_h:
+        font_size = max(30, int(round(st['size'] * 0.6)))
+        margin_v = max(50, int(round(out_h * 0.12)))
+        hook_margin_v = max(30, int(round(out_h * 0.08)))
+        hook_font = 48
     head = [
-        '[Script Info]', 'ScriptType: v4.00+', 'PlayResX: 1080', 'PlayResY: 1920', '',
+        '[Script Info]', 'ScriptType: v4.00+', f'PlayResX: {out_w}', f'PlayResY: {out_h}', '',
         '[V4+ Styles]',
         'Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding',
-        f"Style: Default,{st['font']},{st['size']},{st['primary']},{st['primary']},{st['outline']},&H80000000,{st['bold']},0,0,0,100,100,1,0,1,{st['border']},{st['shadow']},2,60,60,{st['marginV']},1",
-        "Style: Hook,DejaVu Sans,62,&H00FFFFFF&,&H00FFFFFF&,&H00000000&,&H64000000,-1,0,0,0,100,100,0,0,3,4,0,8,80,80,180,1",
+        f"Style: Default,{st['font']},{font_size},{st['primary']},{st['primary']},{st['outline']},&H80000000,{st['bold']},0,0,0,100,100,1,0,1,{st['border']},{st['shadow']},2,60,60,{margin_v},1",
+        f"Style: Hook,DejaVu Sans,{hook_font},&H00FFFFFF&,&H00FFFFFF&,&H00000000&,&H64000000,-1,0,0,0,100,100,0,0,3,4,0,8,80,80,{hook_margin_v},1",
         '', '[Events]',
         'Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text',
     ]
@@ -804,17 +834,15 @@ def smooth_positions(samples, alpha=0.25):
     return out
 
 def build_crop_expr(samples, src_w, src_h, out_w=1080, out_h=1920):
-    """Build ffmpeg crop filter string for 9:16 following face. Returns None for fallback."""
+    """Build ffmpeg crop filter string following face. Returns None for fallback."""
     if not samples or src_w <= 0 or src_h <= 0:
         return None
-    # compute crop size (9:16) that fits in source
     target_ar = out_w / out_h
     crop_h = src_h
     crop_w = int(crop_h * target_ar)
     if crop_w > src_w:
         crop_w = src_w
         crop_h = int(crop_w / target_ar)
-    # make even
     crop_w -= crop_w % 2
     crop_h -= crop_h % 2
     if crop_w <= 0 or crop_h <= 0 or crop_w > src_w or crop_h > src_h:
@@ -823,11 +851,11 @@ def build_crop_expr(samples, src_w, src_h, out_w=1080, out_h=1920):
     max_x = src_w - crop_w
     max_y = src_h - crop_h
 
-    # build keyframe points (time -> x)
+    y_bias = 0.38 if out_h >= out_w else 0.45
     pts = []
     for s in samples:
         desired_x = s['cx'] - crop_w / 2.0
-        desired_y = s['cy'] - crop_h * 0.38  # bias slightly above center for face
+        desired_y = s['cy'] - crop_h * y_bias
         x = max(0, min(max_x, desired_x))
         y = max(0, min(max_y, desired_y))
         pts.append((float(s['t']), x, y))
@@ -919,11 +947,10 @@ Dialogue: 0,0:00:00.00,0:00:00.50,D,,0,0,0,,TEST
     except Exception as e:
         log('subtitles verify error: ' + safe_msg(e))
         return False
-def build_smart_crop(source, cs, ce, use_absolute_time=False):
+def build_smart_crop(source, cs, ce, use_absolute_time=False, out_w=1080, out_h=1920):
     samples = detect_face_positions(source, cs, ce, step_s=0.5)
     if not samples:
         return None
-    # need src size
     import cv2
     cap = cv2.VideoCapture(source)
     if not cap.isOpened():
@@ -935,31 +962,36 @@ def build_smart_crop(source, cs, ce, use_absolute_time=False):
         return None
     samples = smooth_positions(samples, alpha=0.25)
     if use_absolute_time:
-        # shift sample times by clip start so expression matches absolute source time
         samples = [{**s, 't': s['t'] + cs} for s in samples]
-    crop = build_crop_expr(samples, src_w, src_h, 1080, 1920)
+    crop = build_crop_expr(samples, src_w, src_h, out_w, out_h)
     return crop
 
 def escape_filter_path(p):
     # escape for ffmpeg filter argument
     return p.replace('\\', '\\\\').replace(':', '\\:').replace("'", "\\'")
 
-def render_clip(source, cs, ce, words, hook_text, options, out_name, idx, subs_ok):
+def render_clip(source, cs, ce, words, hook_text, options, out_name, idx, subs_ok, fmt='9:16'):
+    spec = FORMAT_SPECS.get(fmt, FORMAT_SPECS['9:16'])
+    out_w, out_h = spec['w'], spec['h']
     hook_on = not ((options or {}).get('hookOverlay') is False)
     do_jump_cuts = bool((options or {}).get('jumpCuts'))
     smart_reframe = (options or {}).get('smartReframe', True)
+    if fmt == '16:9':
+        smart_reframe = False
     use_subs = subs_ok and len(words) > 0
 
     def write_ass(ass_words, label=''):
-        ass_name = f'clip_{idx}{label}.ass'
-        Path(ass_name).write_text(make_ass(ass_words, 0, hook_text, {**(options or {}), 'hookOverlay': hook_on}), encoding='utf-8')
+        ass_name = f'clip_{idx}{label}_{fmt.replace(":","x")}.ass'
+        Path(ass_name).write_text(make_ass(ass_words, 0, hook_text, {**(options or {}), 'hookOverlay': hook_on}, out_w=out_w, out_h=out_h), encoding='utf-8')
         return ass_name
 
     def blur_bg_filter(prefix='[0:v]'):
+        small_w = max(2, int(out_w * 0.2) // 2 * 2)
+        small_h = max(2, int(out_h * 0.2) // 2 * 2)
         return (
             f"{prefix}split=2[{idx}a][{idx}b];"
-            f"[{idx}a]scale=216:384:force_original_aspect_ratio=increase,crop=216:384,boxblur=6:2,scale=1080:1920[{idx}bg];"
-            f"[{idx}b]scale=1080:1920:force_original_aspect_ratio=decrease[{idx}fg];"
+            f"[{idx}a]scale={small_w}:{small_h}:force_original_aspect_ratio=increase,crop={small_w}:{small_h},boxblur=6:2,scale={out_w}:{out_h}[{idx}bg];"
+            f"[{idx}b]scale={out_w}:{out_h}:force_original_aspect_ratio=decrease[{idx}fg];"
             f"[{idx}bg][{idx}fg]overlay=(W-w)/2:(H-h)/2"
         )
 
@@ -967,22 +999,24 @@ def render_clip(source, cs, ce, words, hook_text, options, out_name, idx, subs_o
         if not crop_expr:
             return blur_bg_filter(prefix)
         return (
-            f"{prefix}{crop_expr},scale=1080:1920:force_original_aspect_ratio=increase,crop=1080:1920"
+            f"{prefix}{crop_expr},scale={out_w}:{out_h}:force_original_aspect_ratio=increase,crop={out_w}:{out_h}"
         )
 
-    # determine crop for smart reframe
+    def plain_landscape_filter(prefix='[0:v]'):
+        return f"{prefix}scale={out_w}:{out_h}:force_original_aspect_ratio=increase,crop={out_w}:{out_h}"
+
     crop_expr_abs = None
     crop_expr_rel = None
-    if smart_reframe:
+    if smart_reframe and fmt != '16:9':
         try:
-            crop_expr_abs = build_smart_crop(source, cs, ce, use_absolute_time=True)
-            crop_expr_rel = build_smart_crop(source, cs, ce, use_absolute_time=False)
+            crop_expr_abs = build_smart_crop(source, cs, ce, use_absolute_time=True, out_w=out_w, out_h=out_h)
+            crop_expr_rel = build_smart_crop(source, cs, ce, use_absolute_time=False, out_w=out_w, out_h=out_h)
             if crop_expr_abs or crop_expr_rel:
-                log(f'clip {idx}: smart reframe enabled')
+                log(f'clip {idx} {fmt}: smart reframe enabled')
             else:
-                log(f'clip {idx}: no face found, using blurred background')
+                log(f'clip {idx} {fmt}: no face found, using blurred background')
         except Exception as e:
-            log(f'clip {idx}: smart reframe failed, fallback: ' + safe_msg(e))
+            log(f'clip {idx} {fmt}: smart reframe failed, fallback: ' + safe_msg(e))
             crop_expr_abs = None
             crop_expr_rel = None
 
@@ -996,7 +1030,10 @@ def render_clip(source, cs, ce, words, hook_text, options, out_name, idx, subs_o
 
         if not segs_to_render:
             local_crop = crop_expr_rel
-            base = smart_filter('[0:v]', local_crop) if (smart_reframe and local_crop) else blur_bg_filter('[0:v]')
+            if fmt == '16:9':
+                base = plain_landscape_filter('[0:v]')
+            else:
+                base = smart_filter('[0:v]', local_crop) if (smart_reframe and local_crop) else blur_bg_filter('[0:v]')
             fg = base + (sub_filter + '[v]' if sub_filter else '[v]')
             cmd = [ffmpeg_bin(), '-y', '-ss', str(cs), '-t', str(ce - cs), '-i', source,
                    '-filter_complex', fg, '-map', '[v]', '-map', '0:a?',
@@ -1007,20 +1044,23 @@ def render_clip(source, cs, ce, words, hook_text, options, out_name, idx, subs_o
                 raise RuntimeError((err or out)[-800:])
             return
 
-        # jump cuts: no -ss, use trim filters (absolute times)
         parts_v = []
         parts_a = []
         fc = ''
         for n, seg in enumerate(segs_to_render):
             ss = f"{seg['s']:.3f}"
             to = f"{seg['e']:.3f}"
-            if smart_reframe and crop_expr_abs:
-                vchain = f"[0:v]{crop_expr_abs},trim=start={ss}:end={to},setpts=PTS-STARTPTS,scale=1080:1920:force_original_aspect_ratio=increase,crop=1080:1920[{n}v]"
+            if fmt == '16:9':
+                vchain = f"[0:v]trim=start={ss}:end={to},setpts=PTS-STARTPTS,scale={out_w}:{out_h}:force_original_aspect_ratio=increase,crop={out_w}:{out_h}[{n}v]"
+            elif smart_reframe and crop_expr_abs:
+                vchain = f"[0:v]{crop_expr_abs},trim=start={ss}:end={to},setpts=PTS-STARTPTS,scale={out_w}:{out_h}:force_original_aspect_ratio=increase,crop={out_w}:{out_h}[{n}v]"
             else:
+                small_w = max(2, int(out_w * 0.2) // 2 * 2)
+                small_h = max(2, int(out_h * 0.2) // 2 * 2)
                 vchain = (
                     f"[0:v]trim=start={ss}:end={to},setpts=PTS-STARTPTS,split=2[{n}a][{n}b];"
-                    f"[{n}a]scale=216:384:force_original_aspect_ratio=increase,crop=216:384,boxblur=6:2,scale=1080:1920[{n}bg];"
-                    f"[{n}b]scale=1080:1920:force_original_aspect_ratio=decrease[{n}fg];"
+                    f"[{n}a]scale={small_w}:{small_h}:force_original_aspect_ratio=increase,crop={small_w}:{small_h},boxblur=6:2,scale={out_w}:{out_h}[{n}bg];"
+                    f"[{n}b]scale={out_w}:{out_h}:force_original_aspect_ratio=decrease[{n}fg];"
                     f"[{n}bg][{n}fg]overlay=(W-w)/2:(H-h)/2[{n}v]"
                 )
             achain = f"[0:a]atrim=start={ss}:end={to},asetpts=PTS-STARTPTS[{n}aout]"
@@ -1040,7 +1080,6 @@ def render_clip(source, cs, ce, words, hook_text, options, out_name, idx, subs_o
         if code != 0:
             raise RuntimeError((err or out)[-800:])
 
-    # Try jump cuts if requested
     if do_jump_cuts:
         jc_segs = detect_jump_cuts(words, cs, ce)
         if jc_segs and len(jc_segs) > 1:
@@ -1055,6 +1094,7 @@ def render_clip(source, cs, ce, words, hook_text, options, out_name, idx, subs_o
 
     ass_words = [{'w': w['w'], 's': float(w['s']) - cs, 'e': float(w['e']) - cs} for w in words]
     run_render(None, ass_words, '')
+
 def fetch_main():
     # Stage 1: fetch/check source and store in Blob.
     options = cfg.get('options') if isinstance(cfg.get('options'), dict) else {}
@@ -1565,36 +1605,45 @@ def generate_main():
     except Exception:
         pass
 
+    output_formats = normalize_formats(cfg.get('outputFormats') or ['9:16'])
     for i, c in enumerate(clips):
-        step(65 + int(33 * i / max(1, len(clips))), f"Rendering clip {i+1} of {len(clips)}", 'rendering')
         try:
-            out = f'clip_{i}.mp4'
             cs = float(c['start_seconds'])
             ce = float(c['end_seconds'])
             cw = [w for w in words if float(w['s']) >= cs - 0.05 and float(w['e']) <= ce + 0.05]
-            render_clip(work_source, cs, ce, cw, c.get('hook') or '', options, out, i, subs_ok)
-
-            # upload
-            pth = cfg['userId'] + '/' + c['id'] + '.mp4'
-            with open(out, 'rb') as f:
-                up = requests.post(
-                    cfg['supabaseUrl'] + '/storage/v1/object/clips/' + pth,
-                    headers={
-                        'apikey': cfg['supabaseKey'],
-                        'Authorization': 'Bearer ' + cfg['jwt'],
-                        'Content-Type': 'video/mp4',
-                        'x-upsert': 'true',
-                    },
-                    data=f,
-                    timeout=300,
-                )
-            if not up.ok:
-                raise RuntimeError('Upload ' + str(up.status_code) + ': ' + up.text[:200])
-            patch('clips', 'id=eq.' + c['id'], {'status': 'ready', 'output_path': pth})
-            try:
-                os.remove(out)
-            except Exception:
-                pass
+            outputs = {}
+            primary_path = None
+            for fi, fmt in enumerate(output_formats):
+                pct = 65 + int(33 * (i + (fi / max(1, len(output_formats)))) / max(1, len(clips)))
+                step(pct, f"Rendering clip {i+1} of {len(clips)} ({fmt})", 'rendering')
+                safe_fmt = fmt.replace(':', 'x')
+                out = f'clip_{i}_{safe_fmt}.mp4'
+                render_clip(work_source, cs, ce, cw, c.get('hook') or '', options, out, i, subs_ok, fmt=fmt)
+                pth = cfg['userId'] + '/' + c['id'] + '_' + safe_fmt + '.mp4'
+                with open(out, 'rb') as f:
+                    up = requests.post(
+                        cfg['supabaseUrl'] + '/storage/v1/object/clips/' + pth,
+                        headers={
+                            'apikey': cfg['supabaseKey'],
+                            'Authorization': 'Bearer ' + cfg['jwt'],
+                            'Content-Type': 'video/mp4',
+                            'x-upsert': 'true',
+                        },
+                        data=f,
+                        timeout=300,
+                    )
+                if not up.ok:
+                    raise RuntimeError('Upload ' + str(up.status_code) + ': ' + up.text[:200])
+                outputs[fmt] = pth
+                if primary_path is None or fmt == '9:16':
+                    primary_path = pth
+                try:
+                    os.remove(out)
+                except Exception:
+                    pass
+            if not primary_path and outputs:
+                primary_path = list(outputs.values())[0]
+            patch('clips', 'id=eq.' + c['id'], {'status': 'ready', 'output_path': primary_path, 'outputs': outputs})
         except Exception as e:
             log('render failed for clip: ' + safe_msg(e))
             try:

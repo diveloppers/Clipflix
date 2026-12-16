@@ -431,19 +431,30 @@ function CopyPost({ clip, onToast }) {
 }
 
 function ClipItem({ c, onToast }) {
-  const [urls, setUrls] = useState(null);
+  const outputs = (c.outputs && typeof c.outputs === 'object' && Object.keys(c.outputs).length) ? c.outputs : (c.output_path ? { '9:16': c.output_path } : {});
+  const formats = Object.keys(outputs);
+  const preferred = outputs['9:16'] ? '9:16' : (formats[0] || '9:16');
+  const [fmt, setFmt] = useState(preferred);
+  const [urls, setUrls] = useState({}); // fmt -> {view, dl}
+  const activePath = outputs[fmt] || c.output_path || null;
+
+  useEffect(() => { setFmt((prev) => (outputs[prev] ? prev : preferred)); }, [c.id, c.outputs, c.output_path]);
+
   useEffect(() => {
-    if (c.status !== 'ready' || !c.output_path) return undefined;
+    if (c.status !== 'ready' || !activePath) return undefined;
+    if (urls[fmt]) return undefined;
     let off = false;
     (async () => {
-      const a = await supabase.storage.from('clips').createSignedUrl(c.output_path, 3600);
-      const b = await supabase.storage.from('clips').createSignedUrl(c.output_path, 3600, { download: (c.title || 'clip') + '.mp4' });
-      if (!off) setUrls({ view: a.data && a.data.signedUrl, dl: b.data && b.data.signedUrl });
+      const a = await supabase.storage.from('clips').createSignedUrl(activePath, 3600);
+      const b = await supabase.storage.from('clips').createSignedUrl(activePath, 3600, { download: (c.title || 'clip') + '_' + fmt.replace(':','x') + '.mp4' });
+      if (!off) setUrls((m) => ({ ...m, [fmt]: { view: a.data && a.data.signedUrl, dl: b.data && b.data.signedUrl } }));
     })();
     return () => { off = true; };
-  }, [c.status, c.output_path, c.title]);
+  }, [c.status, activePath, c.title, fmt]);
 
   const dur = Math.max(0, Math.round((Number(c.end_seconds) || 0) - (Number(c.start_seconds) || 0)));
+  const view = urls[fmt]?.view;
+  const dl = urls[fmt]?.dl;
   return (
     <div className='clip-card'>
       <div className='clip-top'>
@@ -461,14 +472,41 @@ function ClipItem({ c, onToast }) {
 
       <ScoreBars breakdown={c.breakdown} />
 
-      {urls && urls.view && <video className='clip-video' src={urls.view} controls playsInline preload='metadata' />}
+      {formats.length > 1 && (
+        <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap', margin: '10px 0' }}>
+          {formats.map((f) => (
+            <button key={f} className={'btn ghost small' + (fmt === f ? ' active' : '')} style={fmt === f ? { borderColor: '#fff' } : undefined} onClick={() => setFmt(f)}>{f}</button>
+          ))}
+        </div>
+      )}
+
+      {view && <video className='clip-video' src={view} controls playsInline preload='metadata' />}
 
       <div className='clip-actions'>
-        {urls && urls.dl && <a className='btn small' href={urls.dl} style={{ textDecoration: 'none' }}>Download</a>}
+        {dl && <a className='btn small' href={dl} style={{ textDecoration: 'none' }}>Download {fmt}</a>}
+        {formats.filter((f) => f !== fmt).map((f) => (
+          <DownloadFormatLink key={f} clip={c} fmt={f} />
+        ))}
         <CopyPost clip={c} onToast={onToast} />
       </div>
     </div>
   );
+}
+
+function DownloadFormatLink({ clip, fmt }) {
+  const [href, setHref] = useState('');
+  const path = clip.outputs?.[fmt];
+  useEffect(() => {
+    if (!path) return;
+    let off = false;
+    (async () => {
+      const b = await supabase.storage.from('clips').createSignedUrl(path, 3600, { download: (clip.title || 'clip') + '_' + fmt.replace(':','x') + '.mp4' });
+      if (!off) setHref(b.data?.signedUrl || '');
+    })();
+    return () => { off = true; };
+  }, [clip.id, fmt, path, clip.title]);
+  if (!href) return null;
+  return <a className='btn ghost small' href={href} style={{ textDecoration: 'none' }}>Download {fmt}</a>;
 }
 
 function ClipsTab({ clips, onToast }) {
