@@ -176,9 +176,25 @@ function Auth() {
   );
 }
 
+async function fetchWithRetry(url, opts, retries = 2) {
+  let last;
+  for (let i = 0; i <= retries; i++) {
+    try {
+      return await fetch(url, opts);
+    } catch (e) {
+      last = e;
+      const msg = String(e && e.message || e);
+      const retryable = e instanceof TypeError || /failed to fetch|network|load failed/i.test(msg);
+      if (!retryable || i === retries) throw e;
+      await new Promise((r) => setTimeout(r, 800 * (i + 1)));
+    }
+  }
+  throw last;
+}
+
 async function startJob(projectId, jobId, stage) {
   const { data: { session } } = await supabase.auth.getSession();
-  const r = await fetch('/api/start', {
+  const r = await fetchWithRetry('/api/start', {
     method: 'POST',
     headers: { 'Content-Type': 'application/json', Authorization: 'Bearer ' + session.access_token },
     body: JSON.stringify({ projectId, jobId, stage }),
@@ -190,7 +206,7 @@ async function startJob(projectId, jobId, stage) {
 
 async function authedPost(url, body) {
   const { data: { session } } = await supabase.auth.getSession();
-  const r = await fetch(url, {
+  const r = await fetchWithRetry(url, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json', Authorization: 'Bearer ' + (session?.access_token || '') },
     body: JSON.stringify(body || {}),
