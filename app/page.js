@@ -45,6 +45,13 @@ function projectThumb(p) {
   return '';
 }
 
+function Thumb({ src, alt = '', loading }) {
+  const [bad, setBad] = useState(false);
+  useEffect(() => { setBad(false); }, [src]);
+  if (!src || bad) return <div className='thumb-fallback'>CF</div>;
+  return <img src={src} alt={alt} loading={loading} onError={() => setBad(true)} />;
+}
+
 function friendlyErr(raw) {
   const s = String(raw || '').trim();
   if (!s) return 'Something went wrong. Please try again.';
@@ -366,9 +373,7 @@ function ProjectCard({ p, onDelete, onRetry }) {
     <div className='pcard' style={{ display: 'block' }}>
       <Link href={'/project/' + p.id} style={{ textDecoration: 'none', color: 'inherit', display: 'block' }}>
         <div className='thumb'>
-          {projectThumb(p)
-            ? <img src={projectThumb(p)} alt='' loading='lazy' />
-            : <div className='thumb-fallback'>CF</div>}
+          <Thumb src={projectThumb(p)} loading='lazy' />
           <span className={'badge ' + (p.status || '')}>{isFetched ? 'Ready' : (p.status || 'queued')}</span>
         </div>
       </Link>
