@@ -313,7 +313,7 @@ export default function ProjectPage() {
                 <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap', marginTop: 8 }}>
                   {chips.map((c) => <button key={c} type='button' className='btn ghost small' onClick={() => setGenQuery(c)}>{c}</button>)}
                 </div>
-                <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 10, marginTop: 12 }}>
+                <div className='field-grid'>
                   <div>
                     <label>Quality</label>
                     <select value={genQuality} onChange={(e) => setGenQuality(e.target.value)}>
@@ -336,7 +336,7 @@ export default function ProjectPage() {
                   </div>
                 </div>
                 {genOutputType === 'long_cut' ? (
-                  <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 10, marginTop: 10 }}>
+                  <div className='field-grid' style={{ marginTop: 10 }}>
                     <div>
                       <label>Long cut length</label>
                       <select value={genLongLength} onChange={(e) => setGenLongLength(e.target.value)}>
@@ -375,17 +375,17 @@ export default function ProjectPage() {
                 )}
                 <div style={{ marginTop: 10 }}>
                   <label>Output formats</label>
-                  <div style={{ display: 'flex', gap: 10, flexWrap: 'wrap' }}>
+                  <div className='format-grid'>
                     {formatOptions.map(([val, label]) => (
-                      <label key={val} style={{ display: 'flex', gap: 6, alignItems: 'center', fontSize: 14 }}>
+                      <label key={val} className={'format-card' + (genFormats.includes(val) ? ' active' : '')}>
                         <input type='checkbox' checked={genFormats.includes(val)} onChange={() => toggleGenFormat(val)} />
                         <span>{label}</span>
                       </label>
                     ))}
                   </div>
-                  <p className='tiny' style={{ marginTop: 6 }}>More formats take longer to render.</p>
+                  <p className='tiny' style={{ marginTop: 6 }}>Pick at least one format. More formats take longer to render.</p>
                 </div>
-                <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 10, marginTop: 12 }}>
+                <div className='field-grid'>
                   <div>
                     <label>Language</label>
                     <select value={genLanguage} onChange={(e) => setGenLanguage(e.target.value)}>

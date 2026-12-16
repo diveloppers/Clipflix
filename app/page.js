@@ -635,29 +635,32 @@ function NewProjectTab({ toast, onCreated, onGoLibrary }) {
       {sourceTab === 'youtube' && (
         <div>
           <label>YouTube link</label>
-          <input placeholder='https://www.youtube.com/watch?v=...' value={yt} onChange={(e) => setYt(e.target.value)} inputMode='url' />
-          <div style={{ display: 'grid', gap: 10, marginTop: 12 }}>
-            <label className='pick-row' style={{ display: 'flex', gap: 10, alignItems: 'flex-start', padding: 12, border: '1px solid #2a2a2f', borderRadius: 10, cursor: 'pointer', background: ytMode === 'cloud' ? '#17171a' : 'transparent' }}>
-              <input type='radio' name='ytmode' checked={ytMode === 'cloud'} onChange={() => setYtMode('cloud')} style={{ marginTop: 3 }} />
-              <div>
-                <div style={{ fontWeight: 700 }}>Try cloud download</div>
-                <div className='tiny'>Runs on Vercel. May fail on some YouTube videos due to bot checks.</div>
+          <div className='input-wrap'>
+            <input placeholder='https://www.youtube.com/watch?v=...' value={yt} onChange={(e) => setYt(e.target.value)} inputMode='url' />
+            {yt ? <button type='button' className='clear-btn' aria-label='Clear link' onClick={() => setYt('')}>×</button> : null}
+          </div>
+          <div className='choice-grid' style={{ marginTop: 12 }}>
+            <label className={'choice-card' + (ytMode === 'cloud' ? ' active' : '')}>
+              <input type='radio' name='ytmode' checked={ytMode === 'cloud'} onChange={() => setYtMode('cloud')} />
+              <div className='choice-body'>
+                <div className='choice-title'>Try cloud download</div>
+                <div className='choice-desc'>Runs on Vercel. May fail on some YouTube videos due to bot checks.</div>
               </div>
             </label>
-            <label className='pick-row' style={{ display: 'flex', gap: 10, alignItems: 'flex-start', padding: 12, border: '1px solid #2a2a2f', borderRadius: 10, cursor: 'pointer', background: ytMode === 'phone' ? '#17171a' : 'transparent' }}>
-              <input type='radio' name='ytmode' checked={ytMode === 'phone'} onChange={() => setYtMode('phone')} style={{ marginTop: 3 }} />
-              <div style={{ minWidth: 0, flex: 1 }}>
-                <div style={{ fontWeight: 700 }}>Download on my phone (recommended)</div>
-                <div className='tiny'>Most reliable. Runs yt-dlp on your phone (Termux) and uploads the video to ClipFlix.</div>
+            <label className={'choice-card' + (ytMode === 'phone' ? ' active' : '')}>
+              <input type='radio' name='ytmode' checked={ytMode === 'phone'} onChange={() => setYtMode('phone')} />
+              <div className='choice-body'>
+                <div className='choice-title'>Download on my phone (recommended)</div>
+                <div className='choice-desc'>Most reliable. Runs yt-dlp on your phone (Termux) and uploads the video to ClipFlix.</div>
               </div>
             </label>
           </div>
           {ytMode === 'phone' && (
-            <div style={{ marginTop: 12, padding: 12, background: '#111114', border: '1px solid #2a2a2f', borderRadius: 10 }}>
+            <div style={{ marginTop: 12, padding: 12, background: '#111114', border: '1px solid #2a2a2f', borderRadius: 12 }}>
               <div className='tiny' style={{ marginBottom: 8 }}>Run this in Termux:</div>
-              <div style={{ display: 'flex', gap: 8, alignItems: 'stretch' }}>
-                <code style={{ display: 'block', flex: 1, padding: 10, background: '#0a0a0c', borderRadius: 8, fontSize: 12, overflowX: 'auto', whiteSpace: 'pre-wrap', wordBreak: 'break-all' }}>{phoneCmd}</code>
-                <button className='btn ghost small' type='button' onClick={copyCmd}>{copied ? 'Copied' : 'Copy'}</button>
+              <div style={{ display: 'flex', gap: 8, alignItems: 'stretch', minWidth: 0 }}>
+                <code style={{ display: 'block', flex: 1, minWidth: 0, padding: 10, background: '#0a0a0c', borderRadius: 8, fontSize: 12, overflowX: 'auto', whiteSpace: 'pre-wrap', wordBreak: 'break-word' }}>{phoneCmd}</code>
+                <button className='btn ghost small' type='button' onClick={copyCmd} style={{ flexShrink: 0 }}>{copied ? 'Copied' : 'Copy'}</button>
               </div>
               <p className='tiny' style={{ marginTop: 8, marginBottom: 0 }}>After it finishes, open the printed project link to generate clips.</p>
             </div>
@@ -674,7 +677,10 @@ function NewProjectTab({ toast, onCreated, onGoLibrary }) {
       {sourceTab === 'link' && (
         <div>
           <label>Direct video link</label>
-          <input placeholder='https://... (direct .mp4 or video URL)' value={link} onChange={(e) => setLink(e.target.value)} inputMode='url' />
+          <div className='input-wrap'>
+            <input placeholder='https://... (direct .mp4 or video URL)' value={link} onChange={(e) => setLink(e.target.value)} inputMode='url' />
+            {link ? <button type='button' className='clear-btn' aria-label='Clear link' onClick={() => setLink('')}>×</button> : null}
+          </div>
           <p className='tiny' style={{ marginTop: 6 }}>Direct file links work best. YouTube links are also accepted here.</p>
         </div>
       )}
@@ -686,7 +692,7 @@ function NewProjectTab({ toast, onCreated, onGoLibrary }) {
         {chips.map((c) => <button key={c} type='button' className='btn ghost small' onClick={() => setAiQuery(c)}>{c}</button>)}
       </div>
 
-      <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 10, marginTop: 12 }}>
+      <div className='field-grid'>
         <div>
           <label>Quality</label>
           <select value={quality} onChange={(e) => setQuality(e.target.value)}>
@@ -713,15 +719,15 @@ function NewProjectTab({ toast, onCreated, onGoLibrary }) {
 
       <div style={{ marginTop: 10 }}>
         <label>Output formats</label>
-        <div style={{ display: 'flex', gap: 10, flexWrap: 'wrap' }}>
+        <div className='format-grid'>
           {formatOptions.map(([val, label]) => (
-            <label key={val} style={{ display: 'flex', gap: 6, alignItems: 'center', fontSize: 14 }}>
+            <label key={val} className={'format-card' + (outputFormats.includes(val) ? ' active' : '')}>
               <input type='checkbox' checked={outputFormats.includes(val)} onChange={() => toggleFormat(val)} />
               <span>{label}</span>
             </label>
           ))}
         </div>
-        <p className='tiny' style={{ marginTop: 6 }}>More formats take longer to render.</p>
+        <p className='tiny' style={{ marginTop: 6 }}>Pick at least one format. More formats take longer to render.</p>
       </div>
 
       <details className='advanced' style={{ marginTop: 10 }}>
