@@ -192,7 +192,8 @@ export async function POST(req) {
     const bootstrap = [
       'set -e',
       'export PYTHONUNBUFFERED=1',
-      snapshotId ? 'echo "using snapshot"; python3 -m pip install -q fonttools >>/tmp/pip.log 2>&1 || true' : 'python3 -m pip install --upgrade pip >/tmp/pip.log 2>&1 && python3 -m pip install -r requirements.txt >>/tmp/pip.log 2>&1',
+      'python3 -c "import sys; assert sys.version_info >= (3, 10), \\"Sandbox Python 3.10+ required\\""',
+      snapshotId ? 'echo "using snapshot"; python3 -m pip install -q fonttools "vercel==0.13.6" >>/tmp/pip.log 2>&1' : 'python3 -m pip install --upgrade pip >/tmp/pip.log 2>&1 && python3 -m pip install -r requirements.txt >>/tmp/pip.log 2>&1',
       "python3 - <<'PY'",
       "import imageio_ffmpeg, json, os",
       "p=imageio_ffmpeg.get_ffmpeg_exe()",
