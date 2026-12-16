@@ -28,3 +28,6 @@ Next.js 15 (App Router), Supabase (Postgres, Auth, Realtime, Storage), Vercel Bl
 - Only process content you own or have permission to use.
 - After creating your account, disable public signups in Supabase (Authentication > Sign In / Providers).
 - Free OpenRouter models are rate limited; set `OPENROUTER_MODELS` (comma-separated) in Vercel to override the fallback list, or edit `settings.model_chain` in the database.
+
+## Live app
+https://clipflix-diveloppers.vercel.app
