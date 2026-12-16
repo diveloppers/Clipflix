@@ -324,7 +324,7 @@ async function llm(user, opts = {}) {
       const a = text.indexOf('{');
       const b = text.lastIndexOf('}');
       const parsed = a >= 0 && b > a ? JSON.parse(text.slice(a, b + 1)) : JSON.parse(text);
-      await insert('ai_logs', { project_id: cfg.projectId, model: (isDeepSeek ? 'deepseek/' : '') + item.model, prompt_tokens: j.usage && j.usage.prompt_tokens, completion_tokens: j.usage && j.usage.completion_tokens, latency_ms: Date.now() - t0, success: true, error: opts.tag || null }).catch(() => {});
+      await insert('ai_logs', { project_id: cfg.projectId, model: (isDeepSeek ? 'deepseek/' : '') + item.model, prompt_tokens: j.usage && j.usage.prompt_tokens, completion_tokens: j.usage && j.usage.completion_tokens, latency_ms: Date.now() - t0, success: true, error: null }).catch(() => {});
       return parsed;
     } catch (e) {
       last = item.model + ': ' + e.message;
@@ -535,7 +535,8 @@ async function main() {
   }
   if (!segs.length) throw new Error('No speech found in this video');
   const fullText = segs.map((s) => s.t).join(' ');
-  await insert('transcripts', { project_id: cfg.projectId, language, words, segments: segs, full_text: fullText });
+  const segRows = segs.map((s) => ({ start: s.s, end: s.e, text: s.t, s: s.s, e: s.e, t: s.t }));
+  await insert('transcripts', { project_id: cfg.projectId, language, words, segments: segRows, full_text: fullText });
 
   // Insights (Part B) - map-reduce summary/chapters/topics
   await step(37, 'Building insights', 'analyzing');
