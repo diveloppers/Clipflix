@@ -14,12 +14,19 @@ async function deleteBlobUrl(url) {
 
 async function removeClipStorage(sb, userId, clips) {
   const paths = new Set();
+  const blobUrls = [];
   for (const c of (clips || [])) {
     if (c.output_path) paths.add(c.output_path);
     if (c.thumbnail_path) paths.add(c.thumbnail_path);
     if (c.outputs && typeof c.outputs === 'object') {
       for (const v of Object.values(c.outputs)) {
         if (typeof v === 'string' && v) paths.add(v);
+        else if (v && typeof v === 'object') {
+          if (v.storage === 'supabase' && v.path) paths.add(v.path);
+          if (v.storage === 'blob' && v.url) blobUrls.push(v.url);
+          if (!v.storage && v.path) paths.add(v.path);
+          if (!v.storage && v.url && String(v.url).includes('blob.vercel-storage.com')) blobUrls.push(v.url);
+        }
       }
     }
   }
@@ -45,6 +52,9 @@ async function removeClipStorage(sb, userId, clips) {
   if (arr.length > 0) {
     const { error } = await sb.storage.from('clips').remove(arr);
     if (error) console.error('storage remove failed', error.message);
+  }
+  for (const url of blobUrls) {
+    await deleteBlobUrl(url);
   }
 }
 

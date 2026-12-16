@@ -1463,6 +1463,148 @@ def escape_filter_path(p):
     # escape for ffmpeg filter argument
     return p.replace('\\', '\\\\').replace(':', '\\:').replace("'", "\\'")
 
+def render_stitch_clip(source, segments, words, hook_text, options, out_name, idx, subs_ok, fmt='9:16', caption_state=None, caption_words=None):
+    # segments: [{s,e}, ...] in source timeline
+    spec = FORMAT_SPECS.get(fmt, FORMAT_SPECS['9:16'])
+    out_w, out_h = spec['w'], spec['h']
+    hook_on = not ((options or {}).get('hookOverlay') is False)
+    smart_reframe = (options or {}).get('smartReframe', True)
+    if fmt == '16:9':
+        smart_reframe = False
+    caption_state = caption_state or {}
+    caption_words = caption_words if caption_words is not None else words
+    segs_clean = []
+    for sg in segments:
+        ss = float(sg.get('s', 0)); ee = float(sg.get('e', 0))
+        if ee - ss >= 0.5:
+            segs_clean.append({'s': ss, 'e': ee})
+    if not segs_clean:
+        raise RuntimeError('No valid segments for highlights reel')
+
+    # Build remapped caption words to stitched timeline (accounting for 0.3s crossfades)
+    fade = 0.3 if len(segs_clean) > 1 else 0.0
+    remapped = []
+    out_cursor = 0.0
+    for si, sg in enumerate(segs_clean):
+        ss, ee = sg['s'], sg['e']
+        dur_s = ee - ss
+        for w in caption_words:
+            ws = float(w.get('s', 0)); we = float(w.get('e', 0))
+            if we <= ss or ws >= ee:
+                continue
+            nws = max(ws, ss) - ss + out_cursor
+            nwe = min(we, ee) - ss + out_cursor
+            if nwe > nws:
+                remapped.append({'w': w.get('w', ''), 's': nws, 'e': nwe})
+        out_cursor += dur_s
+        if si < len(segs_clean) - 1:
+            out_cursor -= fade
+    total_dur = max(1.0, out_cursor)
+
+    use_subs = bool(subs_ok) and len(remapped) > 0
+    caption_font_info = None
+    if use_subs:
+        sample_text = ' '.join(str(w.get('w','')) for w in remapped[:80]) + ' ' + str(hook_text or '')
+        caption_font_info = caption_font_for_text(sample_text, options)
+        if not caption_font_info.get('family'):
+            use_subs = False
+            caption_state.setdefault('warnings', []).append(f"Captions disabled for highlights reel {idx+1} ({fmt}): no font for script '{caption_font_info.get('script')}' .")
+
+    ass_name = None
+    if use_subs:
+        ass_name = f'clip_{idx}_stitch_{fmt.replace(":","x")}.ass'
+        Path(ass_name).write_text(make_ass(remapped, 0, hook_text, {**(options or {}), 'hookOverlay': hook_on}, out_w=out_w, out_h=out_h, caption_font_info=caption_font_info), encoding='utf-8')
+    sub_filter = f",subtitles={escape_filter_path(ass_name)}:fontsdir=fonts" if (use_subs and ass_name) else ''
+
+    # If single segment, just render normally
+    if len(segs_clean) == 1:
+        return render_clip(source, segs_clean[0]['s'], segs_clean[0]['e'], words, hook_text, options, out_name, idx, subs_ok, fmt=fmt, caption_state=caption_state, caption_words=caption_words)
+
+    # Build filter_complex with xfade/acrossfade
+    fc = ''
+    vlabels = []
+    alabels = []
+    for n, sg in enumerate(segs_clean):
+        ss = f"{sg['s']:.3f}"; to = f"{sg['e']:.3f}"
+        if fmt == '16:9':
+            vchain = f"[0:v]trim=start={ss}:end={to},setpts=PTS-STARTPTS,scale={out_w}:{out_h}:force_original_aspect_ratio=increase,crop={out_w}:{out_h},setsar=1[v{n}]"
+        elif smart_reframe:
+            crop_expr = build_smart_crop(source, sg['s'], sg['e'], use_absolute_time=True, out_w=out_w, out_h=out_h)
+            if crop_expr:
+                vchain = f"[0:v]{crop_expr},trim=start={ss}:end={to},setpts=PTS-STARTPTS,scale={out_w}:{out_h}:force_original_aspect_ratio=increase,crop={out_w}:{out_h},setsar=1[v{n}]"
+            else:
+                small_w = max(2, int(out_w * 0.2) // 2 * 2)
+                small_h = max(2, int(out_h * 0.2) // 2 * 2)
+                vchain = (f"[0:v]trim=start={ss}:end={to},setpts=PTS-STARTPTS,split=2[v{n}a][v{n}b];"
+                          f"[v{n}a]scale={small_w}:{small_h}:force_original_aspect_ratio=increase,crop={small_w}:{small_h},boxblur=6:2,scale={out_w}:{out_h}[v{n}bg];"
+                          f"[v{n}b]scale={out_w}:{out_h}:force_original_aspect_ratio=decrease[v{n}fg];"
+                          f"[v{n}bg][v{n}fg]overlay=(W-w)/2:(H-h)/2,setsar=1[v{n}]")
+        else:
+            small_w = max(2, int(out_w * 0.2) // 2 * 2)
+            small_h = max(2, int(out_h * 0.2) // 2 * 2)
+            vchain = (f"[0:v]trim=start={ss}:end={to},setpts=PTS-STARTPTS,split=2[v{n}a][v{n}b];"
+                      f"[v{n}a]scale={small_w}:{small_h}:force_original_aspect_ratio=increase,crop={small_w}:{small_h},boxblur=6:2,scale={out_w}:{out_h}[v{n}bg];"
+                      f"[v{n}b]scale={out_w}:{out_h}:force_original_aspect_ratio=decrease[v{n}fg];"
+                      f"[v{n}bg][v{n}fg]overlay=(W-w)/2:(H-h)/2,setsar=1[v{n}]")
+        achain = f"[0:a]atrim=start={ss}:end={to},asetpts=PTS-STARTPTS[a{n}]"
+        fc += vchain + ';' + achain + ';'
+        vlabels.append(f"[v{n}]")
+        alabels.append(f"[a{n}]")
+
+    # chain xfade/acrossfade
+    cur_v = vlabels[0]
+    cur_a = alabels[0]
+    cum = segs_clean[0]['e'] - segs_clean[0]['s']
+    for n in range(1, len(segs_clean)):
+        dur_n = segs_clean[n]['e'] - segs_clean[n]['s']
+        offset = max(0.0, cum - fade)
+        out_v = f"[vx{n}]" if n < len(segs_clean) - 1 else "[vxf]"
+        out_a = f"[ax{n}]" if n < len(segs_clean) - 1 else "[axf]"
+        fc += f"{cur_v}{vlabels[n]}xfade=transition=fade:duration={fade:.2f}:offset={offset:.3f}{out_v};"
+        fc += f"{cur_a}{alabels[n]}acrossfade=d={fade:.2f}:c1=tri:c2=tri{out_a};"
+        cur_v, cur_a = out_v, out_a
+        cum = offset + dur_n
+
+    if sub_filter:
+        fc += f"{cur_v}{sub_filter.lstrip(',')}[vout]"
+    else:
+        fc += f"{cur_v}null[vout]"
+
+    cmd = [ffmpeg_bin(), '-y', '-i', source, '-filter_complex', fc,
+           '-map', '[vout]', '-map', cur_a,
+           '-c:v', 'libx264', '-preset', 'veryfast', '-crf', '23', '-maxrate', '3500k', '-bufsize', '7000k', '-pix_fmt', 'yuv420p',
+           '-c:a', 'aac', '-b:a', '128k', '-movflags', '+faststart', out_name]
+    code, out, err = run_cmd(cmd, capture=True)
+    if code != 0:
+        # fallback: no crossfade concat
+        log('xfade stitch failed, falling back to hard cuts: ' + safe_msg((err or out)[-300:]))
+        fc2 = ''
+        for n, sg in enumerate(segs_clean):
+            ss = f"{sg['s']:.3f}"; to = f"{sg['e']:.3f}"
+            if fmt == '16:9':
+                vchain = f"[0:v]trim=start={ss}:end={to},setpts=PTS-STARTPTS,scale={out_w}:{out_h}:force_original_aspect_ratio=increase,crop={out_w}:{out_h},setsar=1[v{n}]"
+            else:
+                small_w = max(2, int(out_w * 0.2) // 2 * 2)
+                small_h = max(2, int(out_h * 0.2) // 2 * 2)
+                vchain = (f"[0:v]trim=start={ss}:end={to},setpts=PTS-STARTPTS,split=2[v{n}a][v{n}b];"
+                          f"[v{n}a]scale={small_w}:{small_h}:force_original_aspect_ratio=increase,crop={small_w}:{small_h},boxblur=6:2,scale={out_w}:{out_h}[v{n}bg];"
+                          f"[v{n}b]scale={out_w}:{out_h}:force_original_aspect_ratio=decrease[v{n}fg];"
+                          f"[v{n}bg][v{n}fg]overlay=(W-w)/2:(H-h)/2,setsar=1[v{n}]")
+            achain = f"[0:a]atrim=start={ss}:end={to},asetpts=PTS-STARTPTS[a{n}]"
+            fc2 += vchain + ';' + achain + ';'
+        fc2 += ''.join([f"[v{n}]" for n in range(len(segs_clean))]) + ''.join([f"[a{n}]" for n in range(len(segs_clean))]) + f"concat=n={len(segs_clean)}:v=1:a=1[cv][ca];"
+        if sub_filter:
+            fc2 += f"[cv]{sub_filter.lstrip(',')}[vout]"
+        else:
+            fc2 += "[cv]null[vout]"
+        cmd2 = [ffmpeg_bin(), '-y', '-i', source, '-filter_complex', fc2,
+               '-map', '[vout]', '-map', '[ca]',
+               '-c:v', 'libx264', '-preset', 'veryfast', '-crf', '23', '-maxrate', '3500k', '-bufsize', '7000k', '-pix_fmt', 'yuv420p',
+               '-c:a', 'aac', '-b:a', '128k', '-movflags', '+faststart', out_name]
+        code2, out2, err2 = run_cmd(cmd2, capture=True)
+        if code2 != 0:
+            raise RuntimeError((err2 or out2)[-800:])
+
 def render_clip(source, cs, ce, words, hook_text, options, out_name, idx, subs_ok, fmt='9:16', caption_state=None, caption_words=None):
     spec = FORMAT_SPECS.get(fmt, FORMAT_SPECS['9:16'])
     out_w, out_h = spec['w'], spec['h']
@@ -1544,7 +1686,7 @@ def render_clip(source, cs, ce, words, hook_text, options, out_name, idx, subs_o
             fg = base + (sub_filter + '[v]' if sub_filter else '[v]')
             cmd = [ffmpeg_bin(), '-y', '-ss', str(cs), '-t', str(ce - cs), '-i', source,
                    '-filter_complex', fg, '-map', '[v]', '-map', '0:a?',
-                   '-c:v', 'libx264', '-preset', 'veryfast', '-crf', '23', '-pix_fmt', 'yuv420p',
+                   '-c:v', 'libx264', '-preset', 'veryfast', '-crf', '23', '-maxrate', '4500k', '-bufsize', '9000k', '-pix_fmt', 'yuv420p',
                    '-c:a', 'aac', '-b:a', '128k', '-movflags', '+faststart', out_name]
             code, out, err = run_cmd(cmd, capture=True)
             if code != 0:
@@ -1581,7 +1723,7 @@ def render_clip(source, cs, ce, words, hook_text, options, out_name, idx, subs_o
             fc += "[cv]null[v]"
         cmd = [ffmpeg_bin(), '-y', '-i', source, '-filter_complex', fc,
                '-map', '[v]', '-map', '[ca]',
-               '-c:v', 'libx264', '-preset', 'veryfast', '-crf', '23', '-pix_fmt', 'yuv420p',
+               '-c:v', 'libx264', '-preset', 'veryfast', '-crf', '23', '-maxrate', '4500k', '-bufsize', '9000k', '-pix_fmt', 'yuv420p',
                '-c:a', 'aac', '-b:a', '128k', '-movflags', '+faststart', out_name]
         code, out, err = run_cmd(cmd, capture=True)
         if code != 0:
@@ -1986,6 +2128,19 @@ def generate_main():
     lens = str(cfg.get('clipLen') or '30-60').split('-')
     min_l = float(lens[0]) if len(lens) > 0 else 30
     max_l = float(lens[1]) if len(lens) > 1 else 60
+    output_type = str(options.get('outputType') or 'shorts').strip().lower()
+    long_length = str(options.get('longLength') or '10-15').strip()
+    long_mode = str(options.get('longMode') or 'best_segment').strip().lower()
+    long_min_l, long_max_l = 600.0, 900.0
+    try:
+        parts_ll = [float(x) for x in long_length.split('-') if x.strip()]
+        if len(parts_ll) == 2:
+            long_min_l, long_max_l = parts_ll[0] * 60, parts_ll[1] * 60
+    except Exception:
+        long_min_l, long_max_l = 600.0, 900.0
+    if output_type == 'long_cut':
+        # For long cut we still gather candidates (used by highlights mode) but selection differs.
+        pass
     win = 900
     ov = 60
     cands = []
@@ -2097,30 +2252,178 @@ def generate_main():
     judged = [c for c in trimmed_judged if c['end'] > c['start'] and c['end'] <= dur + 1]
 
     judged.sort(key=lambda c: float(c.get('score') or 0), reverse=True)
-    picked = []
-    def bucket_count(cand):
-        b = int(((cand['start'] + cand['end']) / 2) // 600)
-        return sum(1 for p in picked if int(((p['start'] + p['end']) / 2) // 600) == b)
-    for c in judged:
-        if len(picked) >= int(cfg.get('maxClips') or 5):
-            break
-        clash = any((min(p['end'], c['end']) - max(p['start'], c['start'])) > 0.3 * min(p['end'] - p['start'], c['end'] - c['start']) for p in picked)
-        if clash:
-            continue
-        if bucket_count(c) >= 2:
-            continue
-        picked.append(c)
-    if len(picked) < min(2, int(cfg.get('maxClips') or 5)):
-        for c in judged:
-            if len(picked) >= int(cfg.get('maxClips') or 5):
+
+    def non_overlapping_best(candidates, limit):
+        out = []
+        def bucket_count(cand):
+            b = int(((cand['start'] + cand['end']) / 2) // 600)
+            return sum(1 for p in out if int(((p['start'] + p['end']) / 2) // 600) == b)
+        for c in candidates:
+            if len(out) >= limit:
                 break
-            if c in picked:
+            clash = any((min(p['end'], c['end']) - max(p['start'], c['start'])) > 0.3 * min(p['end'] - p['start'], c['end'] - c['start']) for p in out)
+            if clash:
                 continue
-            clash = any((min(p['end'], c['end']) - max(p['start'], c['start'])) > 0.3 * min(p['end'] - p['start'], c['end'] - c['start']) for p in picked)
-            if not clash:
-                picked.append(c)
+            if bucket_count(c) >= 2:
+                continue
+            out.append(c)
+        if len(out) < min(2, limit):
+            for c in candidates:
+                if len(out) >= limit:
+                    break
+                if c in out:
+                    continue
+                clash = any((min(p['end'], c['end']) - max(p['start'], c['start'])) > 0.3 * min(p['end'] - p['start'], c['end'] - c['start']) for p in out)
+                if not clash:
+                    out.append(c)
+        return out
+
+    picked = []
+    if output_type == 'long_cut' and long_mode == 'best_segment':
+        step(58, 'Selecting best long segment', 'analyzing')
+        chapter_lines = NL.join([f"[{int(ch.get('start',0))}] {str(ch.get('title') or '')}" for ch in (insights.get('chapters') or [])])[:4000]
+        transcript_map = NL.join(f"[{int(s['s'])}] {s['t']}" for s in segs)[:12000]
+        try:
+            pass1 = llm(
+                'Find up to 5 candidate CONTINUOUS stretches from this video that would make a strong standalone long cut. Each must be between ' + str(int(long_min_l)) + ' and ' + str(int(long_max_l)) + ' seconds, have a clear beginning and end, and work as one continuous segment (no stitching). Return JSON {"candidates":[{"start":<seconds>,"end":<seconds>,"title":"...","hook":"...","reason":"..."}]}. Use chapters/summary to find strong sections.' + ai_guidance() + lang_instr + hook_lang_instr
+                + NL + 'Summary: ' + str(insights.get('summary') or '')[:1500]
+                + NL + 'Chapters:' + NL + (chapter_lines or '(none)')
+                + NL + 'Transcript map:' + NL + transcript_map,
+                system='You are an expert video editor selecting the best continuous long-form segment. Reply with ONLY valid JSON.' + ai_guidance() + lang_instr,
+                tag='longcut-pass1',
+                temperature=0.3,
+            )
+            cand_long = []
+            for c in ((pass1 or {}).get('candidates') or []):
+                try:
+                    stt = near(float(c.get('start')), 's')
+                    enn = near(float(c.get('end')), 'e')
+                except Exception:
+                    continue
+                if enn - stt > long_max_l + 30:
+                    enn = stt + long_max_l
+                if enn - stt < long_min_l * 0.7:
+                    continue
+                if stt < 0: stt = 0.0
+                if enn > dur: enn = dur
+                if enn - stt < 60:
+                    continue
+                # snap boundaries to sentence-ish ends using nearby segment boundaries
+                stt = near(stt, 's')
+                enn = near(enn, 'e')
+                cand_long.append({**c, 'start': stt, 'end': enn})
+            # pass 2 judging
+            if cand_long:
+                pack = []
+                for i, c in enumerate(cand_long[:8]):
+                    snip = ' '.join(sg['t'] for sg in segs if sg['e'] > c['start'] and sg['s'] < c['end'])[:900]
+                    pack.append({'i': i, 'start': round(c['start'],1), 'end': round(c['end'],1), 'duration': round(c['end']-c['start'],1), 'title': str(c.get('title') or '')[:120], 'hook': str(c.get('hook') or '')[:180], 'reason': str(c.get('reason') or '')[:200], 'transcript': snip})
+                scored = llm(
+                    'Score these long-cut candidates 0-100 for a standalone long video (hook, emotion, completeness, shareability, clear beginning/end). Return JSON {"clips":[{"i":0,"hook":0-100,"emotion":0-100,"completeness":0-100,"shareability":0-100,"title":"...","hookText":"...","reason":"..."}]}.' + ai_guidance() + lang_instr + hook_lang_instr + NL + json.dumps(pack),
+                    system='You judge long-form clip candidates. Reply with ONLY valid JSON.' + ai_guidance() + lang_instr,
+                    tag='longcut-judge', temperature=0.2)
+                by_i = {}
+                for sc in ((scored or {}).get('clips') or []):
+                    try: by_i[int(sc.get('i'))] = sc
+                    except Exception: pass
+                judged_long = []
+                for i, c in enumerate(cand_long):
+                    sc = by_i.get(i, {})
+                    hs = clamp_score(sc.get('hook'), 60)
+                    es = clamp_score(sc.get('emotion'), 60)
+                    cs = clamp_score(sc.get('completeness'), 60)
+                    ss = clamp_score(sc.get('shareability'), 60)
+                    final = int(round(hs*0.25 + es*0.2 + cs*0.35 + ss*0.2))
+                    judged_long.append({**c, 'score': final, 'hookScore': hs, 'emotionScore': es, 'completenessScore': cs, 'shareabilityScore': ss, 'title': sc.get('title') or c.get('title') or 'Long cut', 'hook': sc.get('hookText') or c.get('hook') or '', 'reason': sc.get('reason') or c.get('reason') or ''})
+                judged_long.sort(key=lambda x: x['score'], reverse=True)
+                picked = non_overlapping_best(judged_long, min(3, int(cfg.get('maxClips') or 3)))
+        except Exception as e:
+            log('long cut selection failed: ' + safe_msg(e))
+        if not picked:
+            # fallback: use full middle segment
+            stt = max(0.0, dur * 0.1)
+            enn = min(dur, stt + long_max_l)
+            if enn - stt < 60 and dur > 60:
+                stt, enn = 0.0, min(dur, long_max_l)
+            if enn - stt >= 30:
+                picked = [{'start': stt, 'end': enn, 'score': 60, 'hookScore':60,'emotionScore':60,'completenessScore':60,'shareabilityScore':60,'title':'Best segment','hook':'','reason':'Fallback best segment'}]
+
+    elif output_type == 'long_cut' and long_mode == 'highlights_reel':
+        step(58, 'Building highlights reel', 'analyzing')
+        # take top scored moments, order chronologically, stitch to target length
+        source_candidates = sorted(judged, key=lambda c: float(c.get('score') or 0), reverse=True)
+        # use more candidates than shorts
+        source_candidates = source_candidates[:max(20, int(cfg.get('maxClips') or 5) * 4)]
+        source_candidates = sorted(source_candidates, key=lambda c: c['start'])
+        reel = []
+        total = 0.0
+        target = long_max_l
+        min_target = long_min_l
+        for c in source_candidates:
+            dur_c = max(0, c['end'] - c['start'])
+            if dur_c < 3:
+                continue
+            # avoid overlap
+            if reel and c['start'] < reel[-1]['end'] - 1:
+                continue
+            reel.append(c)
+            total += dur_c
+            if total >= target:
+                break
+        # if too short, relax overlap rule
+        if total < min_target:
+            reel = []
+            total = 0.0
+            for c in source_candidates:
+                dur_c = max(0, c['end'] - c['start'])
+                if dur_c < 3:
+                    continue
+                reel.append(c)
+                total += dur_c
+                if total >= target:
+                    break
+        if not reel:
+            # fallback: single window
+            stt = 0.0; enn = min(dur, long_max_l)
+            reel = [{'start': stt, 'end': enn, 'score': 60, 'hookScore':60,'emotionScore':60,'completenessScore':60,'shareabilityScore':60,'title':'Highlights reel','hook':'','reason':'Fallback highlights reel'}]
+        # Represent as one clip with stitch plan
+        best_title = 'Highlights reel'
+        best_hook = ''
+        best_reason = 'Stitched top moments in chronological order'
+        if reel:
+            best_hook = str(reel[0].get('hook') or '')
+            # keep title/hook from top scored in reel
+            top = max(reel, key=lambda x: float(x.get('score') or 0))
+            best_title = str(top.get('title') or 'Highlights reel')
+            best_reason = str(top.get('reason') or best_reason)
+        picked = [{
+            'start': float(reel[0]['start']),
+            'end': float(reel[-1]['end']),
+            'score': int(round(sum(float(x.get('score') or 60) for x in reel) / max(1, len(reel)))),
+            'hookScore': int(round(sum(float(x.get('hookScore') or 60) for x in reel) / max(1, len(reel)))),
+            'emotionScore': int(round(sum(float(x.get('emotionScore') or 60) for x in reel) / max(1, len(reel)))),
+            'completenessScore': int(round(sum(float(x.get('completenessScore') or 60) for x in reel) / max(1, len(reel)))),
+            'shareabilityScore': int(round(sum(float(x.get('shareabilityScore') or 60) for x in reel) / max(1, len(reel)))),
+            'title': best_title,
+            'hook': best_hook,
+            'reason': best_reason,
+            '_stitch_segments': [{'s': float(x['start']), 'e': float(x['end'])} for x in reel],
+        }]
+        # limit outputs
+        picked = picked[:1]
+
+    else:
+        picked = non_overlapping_best(judged, int(cfg.get('maxClips') or 5))
     if not picked:
         raise RuntimeError('The AI found no usable clips in this video')
+
+    # limit long cut outputs to 3 per run
+    if output_type == 'long_cut':
+        picked = picked[:3]
+    stitch_plans = {}
+    for _i, _p in enumerate(picked):
+        if _p.get('_stitch_segments'):
+            stitch_plans[_i] = _p['_stitch_segments']
     clips = insert('clips', [{
         'project_id': cfg['projectId'],
         'start_seconds': c['start'],
@@ -2184,31 +2487,60 @@ def generate_main():
                 step(pct, f"Rendering clip {i+1} of {len(clips)}, {fmt}", 'rendering')
                 safe_fmt = fmt.replace(':', 'x')
                 out = f'clip_{i}_{safe_fmt}.mp4'
-                render_clip(work_source, cs, ce, cw, c.get('hook') or '', options, out, i, subs_ok, fmt=fmt, caption_state=caption_state, caption_words=(cw_caps if cw_caps else cw))
+                stitch = stitch_plans.get(i)
+                if stitch:
+                    render_stitch_clip(work_source, stitch, cw, c.get('hook') or '', options, out, i, subs_ok, fmt=fmt, caption_state=caption_state, caption_words=(cw_caps if cw_caps else cw))
+                else:
+                    render_clip(work_source, cs, ce, cw, c.get('hook') or '', options, out, i, subs_ok, fmt=fmt, caption_state=caption_state, caption_words=(cw_caps if cw_caps else cw))
                 pth = cfg['userId'] + '/' + c['id'] + '_' + safe_fmt + '.mp4'
-                with open(out, 'rb') as f:
-                    up = requests.post(
-                        cfg['supabaseUrl'] + '/storage/v1/object/clips/' + pth,
-                        headers={
-                            'apikey': cfg['supabaseKey'],
-                            'Authorization': 'Bearer ' + cfg['jwt'],
-                            'Content-Type': 'video/mp4',
-                            'x-upsert': 'true',
-                        },
-                        data=f,
-                        timeout=300,
-                    )
-                if not up.ok:
-                    raise RuntimeError('Upload ' + str(up.status_code) + ': ' + up.text[:200])
-                outputs[fmt] = pth
+                file_size = os.path.getsize(out) if os.path.exists(out) else 0
+                output_ref = None
+                if file_size > 45 * 1024 * 1024:
+                    blob = upload_to_blob(out, pth, content_type='video/mp4')
+                    output_ref = {'storage': 'blob', 'url': blob.get('url'), 'pathname': blob.get('pathname') or pth, 'size': file_size, 'contentType': 'video/mp4'}
+                    log(f'uploaded large clip to blob ({file_size} bytes): {fmt}')
+                else:
+                    with open(out, 'rb') as f:
+                        up = requests.post(
+                            cfg['supabaseUrl'] + '/storage/v1/object/clips/' + pth,
+                            headers={
+                                'apikey': cfg['supabaseKey'],
+                                'Authorization': 'Bearer ' + cfg['jwt'],
+                                'Content-Type': 'video/mp4',
+                                'x-upsert': 'true',
+                            },
+                            data=f,
+                            timeout=300,
+                        )
+                    if not up.ok:
+                        # Fallback to blob if Supabase storage rejects (e.g. size limit)
+                        if up.status_code in (400, 413) or 'too large' in (up.text or '').lower() or 'payload' in (up.text or '').lower():
+                            log('supabase upload rejected, falling back to blob: ' + safe_msg(up.text[:200]))
+                            blob = upload_to_blob(out, pth, content_type='video/mp4')
+                            output_ref = {'storage': 'blob', 'url': blob.get('url'), 'pathname': blob.get('pathname') or pth, 'size': file_size, 'contentType': 'video/mp4'}
+                        else:
+                            raise RuntimeError('Upload ' + str(up.status_code) + ': ' + up.text[:200])
+                    else:
+                        output_ref = {'storage': 'supabase', 'path': pth, 'size': file_size}
+                outputs[fmt] = output_ref
                 if primary_path is None or fmt == '9:16':
-                    primary_path = pth
+                    primary_path = pth if (output_ref and output_ref.get('storage') == 'supabase') else primary_path
                 try:
                     os.remove(out)
                 except Exception:
                     pass
             if not primary_path and outputs:
-                primary_path = list(outputs.values())[0]
+                # prefer any supabase path
+                for _fmt, _ref in outputs.items():
+                    if isinstance(_ref, dict) and _ref.get('storage') == 'supabase' and _ref.get('path'):
+                        primary_path = _ref['path']
+                        break
+                if not primary_path:
+                    first = list(outputs.values())[0]
+                    if isinstance(first, dict) and first.get('storage') == 'supabase':
+                        primary_path = first.get('path')
+                    elif isinstance(first, str):
+                        primary_path = first
 
             # Thumbnail (frame ~1s in)
             thumb_path = None

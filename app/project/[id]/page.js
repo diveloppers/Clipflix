@@ -67,6 +67,9 @@ export default function ProjectPage() {
   const [genLanguage, setGenLanguage] = useState('auto');
   const [genCaptionLang, setGenCaptionLang] = useState('original');
   const [genCopyLang, setGenCopyLang] = useState('same');
+  const [genOutputType, setGenOutputType] = useState('shorts');
+  const [genLongLength, setGenLongLength] = useState('10-15');
+  const [genLongMode, setGenLongMode] = useState('best_segment');
 
   const showToast = (msg) => { setToast(msg); setTimeout(() => setToast(''), 2200); };
 
@@ -109,6 +112,9 @@ export default function ProjectPage() {
       if (o.language) setGenLanguage(o.language);
       if (o.captionLanguage) setGenCaptionLang(o.captionLanguage);
       if (o.copyLanguage) setGenCopyLang(o.copyLanguage);
+      if (o.outputType) setGenOutputType(o.outputType);
+      if (o.longLength) setGenLongLength(o.longLength);
+      if (o.longMode) setGenLongMode(o.longMode);
     }
     setLoading(false);
   }, [id]);
@@ -141,7 +147,7 @@ export default function ProjectPage() {
           quality: String(genQuality),
           ai_query: genQuery.trim() || null,
           output_formats: genFormats,
-          options: { jumpCuts: genJumpCuts, hookOverlay: genHookOverlay, smartReframe: genSmartReframe, captionStyle: genCaptionStyle, language: genLanguage, captionLanguage: genCaptionLang, copyLanguage: genCopyLang },
+          options: { jumpCuts: genJumpCuts, hookOverlay: genHookOverlay, smartReframe: genSmartReframe, captionStyle: genCaptionStyle, language: genLanguage, captionLanguage: genCaptionLang, copyLanguage: genCopyLang, outputType: genOutputType, longLength: genLongLength, longMode: genLongMode },
           error: null,
         }).eq('id', project.id);
       } else {
@@ -318,6 +324,38 @@ export default function ProjectPage() {
                     </select>
                   </div>
                   <div>
+                    <label>Output type</label>
+                    <select value={genOutputType} onChange={(e) => {
+                      const v = e.target.value;
+                      setGenOutputType(v);
+                      if (v === 'long_cut') setGenFormats((cur) => (cur.length === 1 && cur[0] === '9:16' ? ['16:9'] : cur));
+                    }}>
+                      <option value='shorts'>Shorts (many short clips)</option>
+                      <option value='long_cut'>Long cut (10-15 min style)</option>
+                    </select>
+                  </div>
+                </div>
+                {genOutputType === 'long_cut' ? (
+                  <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 10, marginTop: 10 }}>
+                    <div>
+                      <label>Long cut length</label>
+                      <select value={genLongLength} onChange={(e) => setGenLongLength(e.target.value)}>
+                        <option value='3-5'>3-5 min</option>
+                        <option value='5-10'>5-10 min</option>
+                        <option value='10-15'>10-15 min</option>
+                      </select>
+                    </div>
+                    <div>
+                      <label>Long cut mode</label>
+                      <select value={genLongMode} onChange={(e) => setGenLongMode(e.target.value)}>
+                        <option value='best_segment'>Best segment (one continuous stretch)</option>
+                        <option value='highlights_reel'>Highlights reel (stitched moments)</option>
+                      </select>
+                    </div>
+                    <p className='tiny' style={{ gridColumn: '1 / -1', margin: 0 }}>Long cuts are limited to 3 outputs per run. 16:9 is recommended. Large files (&gt;45 MB) are stored in Blob.</p>
+                  </div>
+                ) : (
+                  <div style={{ marginTop: 10 }}>
                     <label>Clip length</label>
                     <select value={genLen} onChange={(e) => setGenLen(e.target.value)}>
                       <option value='15-30'>15-30 sec</option>
@@ -325,11 +363,16 @@ export default function ProjectPage() {
                       <option value='60-90'>60-90 sec</option>
                     </select>
                   </div>
-                </div>
+                )}
+                {genOutputType !== 'long_cut' && (<>
                 <label>Clips per video</label>
                 <select value={genMax} onChange={(e) => setGenMax(Number(e.target.value))}>
                   {[3,5,8,10].map((n) => <option key={n} value={n}>{n} clips</option>)}
                 </select>
+                </>)}
+                {genOutputType === 'long_cut' && (
+                  <p className='warn' style={{ marginTop: 10 }}>Long cuts can take longer to render and may hit the 45-minute sandbox limit. Keep formats to 1-2 for best results.</p>
+                )}
                 <div style={{ marginTop: 10 }}>
                   <label>Output formats</label>
                   <div style={{ display: 'flex', gap: 10, flexWrap: 'wrap' }}>
@@ -506,15 +549,35 @@ function CopyPost({ clip, onToast }) {
   );
 }
 
+function normalizeOutputRef(ref) {
+  if (!ref) return null;
+  if (typeof ref === 'string') return { storage: 'supabase', path: ref };
+  if (typeof ref === 'object') {
+    if (ref.storage === 'blob' && ref.url) return { storage: 'blob', url: ref.url, pathname: ref.pathname || '', size: ref.size || 0 };
+    if (ref.path) return { storage: 'supabase', path: ref.path, size: ref.size || 0 };
+    if (ref.url) return { storage: 'blob', url: ref.url, pathname: ref.pathname || '', size: ref.size || 0 };
+  }
+  return null;
+}
+
+async function resolveOutputUrl(ref, downloadName) {
+  const n = normalizeOutputRef(ref);
+  if (!n) return '';
+  if (n.storage === 'blob') return n.url || '';
+  const a = await supabase.storage.from('clips').createSignedUrl(n.path, 3600, downloadName ? { download: downloadName } : undefined);
+  return a.data?.signedUrl || '';
+}
+
 function ClipItem({ c, onToast }) {
-  const outputs = (c.outputs && typeof c.outputs === 'object' && Object.keys(c.outputs).length) ? c.outputs : (c.output_path ? { '9:16': c.output_path } : {});
+  const rawOutputs = (c.outputs && typeof c.outputs === 'object' && Object.keys(c.outputs).length) ? c.outputs : (c.output_path ? { '9:16': c.output_path } : {});
+  const outputs = rawOutputs;
   const formats = Object.keys(outputs);
   const preferred = outputs['9:16'] ? '9:16' : (formats[0] || '9:16');
   const [fmt, setFmt] = useState(preferred);
   const [urls, setUrls] = useState({}); // fmt -> {view, dl}
   const [poster, setPoster] = useState('');
   const [sharing, setSharing] = useState(false);
-  const activePath = outputs[fmt] || c.output_path || null;
+  const activeRef = outputs[fmt] || c.output_path || null;
 
   useEffect(() => { setFmt((prev) => (outputs[prev] ? prev : preferred)); }, [c.id, c.outputs, c.output_path]);
 
@@ -529,16 +592,17 @@ function ClipItem({ c, onToast }) {
   }, [c.thumbnail_path]);
 
   useEffect(() => {
-    if (c.status !== 'ready' || !activePath) return undefined;
+    if (c.status !== 'ready' || !activeRef) return undefined;
     if (urls[fmt]) return undefined;
     let off = false;
     (async () => {
-      const a = await supabase.storage.from('clips').createSignedUrl(activePath, 3600);
-      const b = await supabase.storage.from('clips').createSignedUrl(activePath, 3600, { download: (c.title || 'clip') + '_' + fmt.replace(':','x') + '.mp4' });
-      if (!off) setUrls((m) => ({ ...m, [fmt]: { view: a.data && a.data.signedUrl, dl: b.data && b.data.signedUrl } }));
+      const dlName = (c.title || 'clip') + '_' + fmt.replace(':','x') + '.mp4';
+      const view = await resolveOutputUrl(activeRef);
+      const dl = await resolveOutputUrl(activeRef, dlName);
+      if (!off) setUrls((m) => ({ ...m, [fmt]: { view, dl: dl || view } }));
     })();
     return () => { off = true; };
-  }, [c.status, activePath, c.title, fmt]);
+  }, [c.status, activeRef, c.title, fmt]);
 
   async function shareClip() {
     const viewUrl = urls[fmt]?.view;
@@ -549,7 +613,6 @@ function ClipItem({ c, onToast }) {
     setSharing(true);
     try {
       if (navigator.share) {
-        // Try sharing the video file when supported
         try {
           const resp = await fetch(viewUrl);
           if (resp.ok) {
@@ -572,7 +635,6 @@ function ClipItem({ c, onToast }) {
         window.prompt('Copy this clip link:', viewUrl);
       }
     } catch (e) {
-      // Ignore user-cancelled share; surface only real errors
       if (!(e && e.name === 'AbortError')) {
         try {
           await navigator.clipboard.writeText(viewUrl);
@@ -588,6 +650,10 @@ function ClipItem({ c, onToast }) {
   const dur = Math.max(0, Math.round((Number(c.end_seconds) || 0) - (Number(c.start_seconds) || 0)));
   const view = urls[fmt]?.view;
   const dl = urls[fmt]?.dl;
+  const size = (() => {
+    const r = normalizeOutputRef(outputs[fmt]);
+    return r && r.size ? fmtBytes(r.size) : '';
+  })();
   return (
     <div className='clip-card'>
       <div className='clip-top'>
@@ -596,7 +662,7 @@ function ClipItem({ c, onToast }) {
         </div>
         <div style={{ flex: 1, minWidth: 0 }}>
           <div className='clip-title'>{c.title || 'Untitled clip'}</div>
-          <div className='muted'>{fmtClock(c.start_seconds)} - {fmtClock(c.end_seconds)} ({dur}s) · {c.status}</div>
+          <div className='muted'>{fmtClock(c.start_seconds)} - {fmtClock(c.end_seconds)} ({dur}s) · {c.status}{size ? ` · ${size}` : ''}</div>
         </div>
       </div>
 
@@ -616,7 +682,7 @@ function ClipItem({ c, onToast }) {
       {view && <video className='clip-video' src={view} controls playsInline preload='metadata' poster={poster || undefined} />}
 
       <div className='clip-actions'>
-        {dl && <a className='btn small' href={dl} style={{ textDecoration: 'none' }}>Download {fmt}</a>}
+        {dl && <a className='btn small' href={dl} style={{ textDecoration: 'none' }} target='_blank' rel='noreferrer'>Download {fmt}</a>}
         {formats.filter((f) => f !== fmt).map((f) => (
           <DownloadFormatLink key={f} clip={c} fmt={f} />
         ))}
@@ -629,18 +695,19 @@ function ClipItem({ c, onToast }) {
 
 function DownloadFormatLink({ clip, fmt }) {
   const [href, setHref] = useState('');
-  const path = clip.outputs?.[fmt];
+  const ref = clip.outputs?.[fmt];
   useEffect(() => {
-    if (!path) return;
+    if (!ref) return;
     let off = false;
     (async () => {
-      const b = await supabase.storage.from('clips').createSignedUrl(path, 3600, { download: (clip.title || 'clip') + '_' + fmt.replace(':','x') + '.mp4' });
-      if (!off) setHref(b.data?.signedUrl || '');
+      const dlName = (clip.title || 'clip') + '_' + fmt.replace(':','x') + '.mp4';
+      const u = await resolveOutputUrl(ref, dlName);
+      if (!off) setHref(u || '');
     })();
     return () => { off = true; };
-  }, [clip.id, fmt, path, clip.title]);
+  }, [clip.id, fmt, ref, clip.title]);
   if (!href) return null;
-  return <a className='btn ghost small' href={href} style={{ textDecoration: 'none' }}>Download {fmt}</a>;
+  return <a className='btn ghost small' href={href} style={{ textDecoration: 'none' }} target='_blank' rel='noreferrer'>Download {fmt}</a>;
 }
 
 function ClipsTab({ clips, onToast }) {
