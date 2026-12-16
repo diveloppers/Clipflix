@@ -28,8 +28,12 @@ export async function POST(req) {
 
   const groqKey = process.env.GROQ_API_KEY || (st && st.groq_key) || '';
   const openrouterKey = process.env.OPENROUTER_API_KEY || (st && st.openrouter_key) || '';
-  if (!groqKey || !openrouterKey) {
-    return fail('Missing GROQ_API_KEY or OPENROUTER_API_KEY in Vercel environment variables.');
+  const deepseekKey = process.env.DEEPSEEK_API_KEY || '';
+  if (!groqKey) {
+    return fail('Missing GROQ_API_KEY in Vercel environment variables.');
+  }
+  if (!openrouterKey && !deepseekKey) {
+    return fail('Missing OPENROUTER_API_KEY or DEEPSEEK_API_KEY in Vercel environment variables.');
   }
 
   let models;
@@ -38,6 +42,8 @@ export async function POST(req) {
   } else {
     models = (st && st.model_chain) || [];
   }
+
+  const options = (project && project.options && typeof project.options === 'object') ? project.options : {};
 
   try {
     const script = fs.readFileSync(path.join(process.cwd(), 'pipeline', 'pipeline.mjs'), 'utf8');
@@ -55,10 +61,15 @@ export async function POST(req) {
       userId: user.id,
       sourceUrl: project.source_url,
       sourceType: project.source_type,
-      clipLen: project.clip_length,
+      projectTitle: project.title || project.source_url || '',
+      clipLen: project.clip_length || '30-60',
+      quality: project.quality || '1080',
+      options,
       maxClips: (st && st.max_clips) || 5,
       groqKey,
       openrouterKey,
+      deepseekKey,
+      deepseekModel: process.env.DEEPSEEK_MODEL || 'deepseek-chat',
       models,
       appUrl: new URL(req.url).origin,
       sandboxId: sandbox.sandboxId,

@@ -184,6 +184,7 @@ function Dashboard() {
   const [yt, setYt] = useState('');
   const [link, setLink] = useState('');
   const [len, setLen] = useState('30-60');
+  const [quality, setQuality] = useState('1080');
   const [busy, setBusy] = useState(false);
   const [pct, setPct] = useState(0);
   const [err, setErr] = useState('');
@@ -221,7 +222,9 @@ function Dashboard() {
       const { data: { session } } = await supabase.auth.getSession();
       const ytTrim = yt.trim();
       const linkTrim = link.trim();
-      const isYt = /^https?:\/\/(www\.)?(youtube\.com\/(watch\?v=|shorts\/|embed\/)|youtu\.be\/)/i.test(ytTrim);
+      const ytRe = /^https?:\/\/(www\.)?(youtube\.com\/(watch\?v=|shorts\/|embed\/)|youtu\.be\/)/i;
+      const isYt = ytRe.test(ytTrim);
+      const linkIsYt = ytRe.test(linkTrim);
       let src = '';
       let title = '';
       let type = 'url';
@@ -244,12 +247,13 @@ function Dashboard() {
         title = ytTrim;
         type = 'youtube';
       } else {
+        if (!/^https?:\/\//i.test(linkTrim)) throw new Error('Paste a valid URL.');
         src = linkTrim;
         title = linkTrim;
-        type = 'url';
+        type = linkIsYt ? 'youtube' : 'url';
       }
 
-      const { data: p, error } = await supabase.from('projects').insert({ source_type: type, source_url: src, title, clip_length: len }).select().single();
+      const { data: p, error } = await supabase.from('projects').insert({ source_type: type, source_url: src, title, clip_length: len, quality: String(quality) || '1080' }).select().single();
       if (error) throw error;
       const { data: j, error: e2 } = await supabase.from('jobs').insert({ project_id: p.id }).select().single();
       if (e2) throw e2;
@@ -286,8 +290,9 @@ function Dashboard() {
 
   const ytTrim = yt.trim();
   const linkTrim = link.trim();
-  const isYt = /^https?:\/\/(www\.)?(youtube\.com\/(watch\?v=|shorts\/|embed\/)|youtu\.be\/)/i.test(ytTrim);
-  const canGo = !busy && (Boolean(file) || isYt || /^https?:[/][/]/.test(linkTrim));
+  const ytRe2 = /^https?:\/\/(www\.)?(youtube\.com\/(watch\?v=|shorts\/|embed\/)|youtu\.be\/)/i;
+  const isYt = ytRe2.test(ytTrim);
+  const canGo = !busy && (Boolean(file) || isYt || /^https?:\/\//.test(linkTrim));
 
   return (
     <main className='wrap'>
@@ -316,7 +321,15 @@ function Dashboard() {
         <label>Or paste a YouTube link</label>
         <input placeholder='https://www.youtube.com/watch?v=...' value={yt} onChange={(e) => setYt(e.target.value)} disabled={!!file || !!linkTrim} />
         <label>Or paste a direct video file link (.mp4)</label>
-        <input placeholder='https://...' value={link} onChange={(e) => setLink(e.target.value)} disabled={!!file || !!ytTrim} />
+        <input placeholder='https://... (YouTube links also work here)' value={link} onChange={(e) => setLink(e.target.value)} disabled={!!file || !!ytTrim} />
+        <label>Quality</label>
+        <select value={quality} onChange={(e) => setQuality(e.target.value)}>
+          <option value='720'>720p</option>
+          <option value='1080'>1080p (default)</option>
+          <option value='1440'>1440p</option>
+          <option value='2160'>4K</option>
+        </select>
+        <label>Clip length</label>
         <select value={len} onChange={(e) => setLen(e.target.value)}>
           <option value='15-30'>Clips 15-30 sec</option>
           <option value='30-60'>Clips 30-60 sec</option>
@@ -335,10 +348,12 @@ function Dashboard() {
         const stuck = job && (job.status === 'queued' || (job.status === 'running' && Date.now() - new Date(job.updated_at).getTime() > 20 * 60 * 1000));
         return (
           <div className='card' key={p.id}>
-            <div className='row'>
+            <div className='row' style={{ alignItems: 'flex-start' }}>
+              {p.thumbnail_url && <img src={p.thumbnail_url} alt='' style={{ width: 96, height: 54, objectFit: 'cover', borderRadius: 8, flexShrink: 0, background: '#000' }} />}
               <div style={{ minWidth: 0, flex: 1 }}>
-                <div style={{ fontWeight: 600, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>{p.title || p.source_url}</div>
-                <div className='muted'>{new Date(p.created_at).toLocaleString()} - {p.clip_length}s clips</div>
+                <div style={{ fontWeight: 600, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>{p.video_title || p.title || p.source_url}</div>
+                {p.channel && <div className='muted'>{p.channel}</div>}
+                <div className='muted'>{new Date(p.created_at).toLocaleString()} - {p.clip_length}s clips{p.quality ? ' - ' + (p.quality === '2160' ? '4K' : p.quality + 'p') : ''}</div>
               </div>
               <span className={'badge ' + (p.status === 'done' ? 'done' : p.status === 'failed' ? 'failed' : '')}>{p.status}</span>
             </div>
@@ -348,7 +363,17 @@ function Dashboard() {
                 <div className='muted'>{job.stage || job.status} - {job.progress || 0}%</div>
               </>
             )}
-            {p.error && <p className={p.status === 'failed' ? 'err' : 'warn'}>{p.error}</p>}
+            {p.error && (
+              <div className={p.status === 'failed' ? 'err' : 'warn'} style={{ marginTop: 6 }}>
+                <div>{String(p.error).split(' | detail:')[0]}</div>
+                {String(p.error).includes(' | detail:') && (
+                  <details style={{ marginTop: 4 }}>
+                    <summary style={{ cursor: 'pointer' }}>Details</summary>
+                    <div style={{ whiteSpace: 'pre-wrap', marginTop: 4, fontSize: 12, opacity: 0.9 }}>{String(p.error).split(' | detail:').slice(1).join(' | detail:')}</div>
+                  </details>
+                )}
+              </div>
+            )}
             <div style={{ marginTop: 8, display: 'flex', gap: 8 }}>
               {job && (p.status === 'failed' || stuck) && <button onClick={() => retry(p, job)}>Retry</button>}
               <button className='ghost' onClick={() => remove(p.id)}>Delete</button>
