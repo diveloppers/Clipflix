@@ -6,7 +6,7 @@ import subprocess
 import sys
 import time
 import math
-import mimetypes
+import threading
 from pathlib import Path
 
 import requests
@@ -71,10 +71,15 @@ def step(progress, stage, status):
         log('step update failed: ' + safe_msg(e))
 
 TIMINGS = {}
+TIMINGS_LOCK = threading.Lock()
 
 def push_timings():
     try:
-        patch('jobs', 'id=eq.' + cfg['jobId'], {'timings': TIMINGS})
+        with TIMINGS_LOCK:
+            tcopy = dict(TIMINGS)
+            if 'renders' in TIMINGS:
+                tcopy['renders'] = list(TIMINGS.get('renders') or [])
+        patch('jobs', 'id=eq.' + cfg['jobId'], {'timings': tcopy})
     except Exception as e:
         log('timings push failed: ' + safe_msg(e))
 
@@ -210,13 +215,9 @@ def upload_to_blob(file_path, pathname, content_type='video/mp4'):
     log(f'uploading source to blob: {pathname} ({size} bytes)')
     # Try python SDK first (supports multipart for large files)
     try:
-        from vercel.blob import put as blob_put
         from vercel.blob import BlobServiceOptions
         from vercel.api import session as vercel_session
-        import vercel.blob as _vb
-        # Use sync API in this sync context
         from vercel.blob.sync import put_blob
-        # Build credentials from token
         from vercel.blob import BlobCredentials
         options = BlobServiceOptions(credentials_factory=lambda: BlobCredentials(token=token))
         with vercel_session(service_options=[options]):
@@ -1233,7 +1234,6 @@ def detect_face_positions(source, start, end, step_s=0.5):
         log('OpenCV could not open source')
         return []
     fps = cap.get(cv2.CAP_PROP_FPS) or 30.0
-    total = cap.get(cv2.CAP_PROP_FRAME_COUNT) or 0
     src_w = int(cap.get(cv2.CAP_PROP_FRAME_WIDTH) or 0)
     src_h = int(cap.get(cv2.CAP_PROP_FRAME_HEIGHT) or 0)
     if src_w <= 0 or src_h <= 0:
@@ -1465,7 +1465,6 @@ def verify_subtitles():
     # make sure bundled fonts exist (they should be written by start route)
     latin = ensure_font_file(BUNDLED_FONT_FILES['latin'])
     arabic = ensure_font_file(BUNDLED_FONT_FILES['arabic'])
-    anton = ensure_font_file(BUNDLED_FONT_FILES['latin_display'])
     if not latin or not arabic:
         missing = []
         if not latin: missing.append('NotoSans-Bold.ttf')
@@ -1582,7 +1581,6 @@ def render_stitch_clip(source, segments, words, hook_text, options, out_name, id
         out_cursor += dur_s
         if si < len(segs_clean) - 1:
             out_cursor -= fade
-    total_dur = max(1.0, out_cursor)
 
     use_subs = bool(subs_ok) and len(remapped) > 0
     caption_font_info = None
@@ -1829,7 +1827,6 @@ def render_clip(source, cs, ce, words, hook_text, options, out_name, idx, subs_o
 
 def fetch_main():
     # Stage 1: fetch/check source and store in Blob.
-    options = cfg.get('options') if isinstance(cfg.get('options'), dict) else {}
     source_type = cfg.get('sourceType')
     source_url = cfg.get('sourceUrl') or ''
     project_id = cfg['projectId']
@@ -2114,9 +2111,20 @@ def generate_main():
             else:
                 log('language detection unavailable; transcribing with auto-detect')
 
-        for i, part in enumerate(parts):
-            step(12 + int(23 * i / len(parts)), f'Transcribing ({i+1}/{len(parts)})', 'transcribing')
+        from concurrent.futures import ThreadPoolExecutor, as_completed
+        def transcribe_one(i_part):
+            i, part = i_part
+            step(12 + int(23 * i / max(1, len(parts))), f'Transcribing ({i+1}/{len(parts)})', 'transcribing')
             t_res = groq_transcribe(part, i * 1200, language=transcribe_lang)
+            return i, t_res
+        results_by_i = {}
+        with ThreadPoolExecutor(max_workers=2) as ex:
+            futures = {ex.submit(transcribe_one, (i, part)): i for i, part in enumerate(parts)}
+            for fut in as_completed(futures):
+                i, t_res = fut.result()
+                results_by_i[i] = t_res
+        for i in sorted(results_by_i.keys()):
+            t_res = results_by_i[i]
             words.extend(t_res['words'])
             segs.extend(t_res['segs'])
             if not language:
@@ -2722,7 +2730,8 @@ def generate_main():
             except Exception as te:
                 log('thumbnail failed: ' + safe_msg(te))
                 thumb_path = None
-            TIMINGS['renders'].append({'clip': i + 1, 'render_ms': render_ms_total, 'upload_ms': upload_ms_total})
+            with TIMINGS_LOCK:
+                TIMINGS.setdefault('renders', []).append({'clip': i + 1, 'render_ms': render_ms_total, 'upload_ms': upload_ms_total})
             push_timings()
 
             patch_body = {'status': 'ready', 'output_path': primary_path, 'outputs': outputs}
