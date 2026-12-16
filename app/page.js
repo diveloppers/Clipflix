@@ -76,32 +76,24 @@ async function startJob(projectId, jobId) {
 
 function Settings() {
   const [open, setOpen] = useState(false);
-  const [st, setSt] = useState(null);
-  const [groq, setGroq] = useState('');
-  const [orKey, setOrKey] = useState('');
   const [max, setMax] = useState(5);
   const [msg, setMsg] = useState('');
 
   const loadSt = useCallback(async () => {
-    const { data } = await supabase.from('settings').select('*').maybeSingle();
-    setSt(data || {});
+    const { data } = await supabase.from('settings').select('max_clips').maybeSingle();
     if (data && data.max_clips) setMax(data.max_clips);
     return data;
   }, []);
 
   useEffect(() => {
-    loadSt().then((d) => setOpen(!(d && d.groq_key && d.openrouter_key)));
+    loadSt();
   }, [loadSt]);
 
   async function save() {
     const { data: { user } } = await supabase.auth.getUser();
     const row = { user_id: user.id, max_clips: Number(max) || 5 };
-    if (groq.trim()) row.groq_key = groq.trim();
-    if (orKey.trim()) row.openrouter_key = orKey.trim();
     const { error } = await supabase.from('settings').upsert(row, { onConflict: 'user_id' });
     setMsg(error ? error.message : 'Saved');
-    setGroq('');
-    setOrKey('');
     loadSt();
   }
 
@@ -109,16 +101,10 @@ function Settings() {
     <div className='card'>
       <div className='row' onClick={() => setOpen(!open)} style={{ cursor: 'pointer' }}>
         <h2 style={{ margin: 0 }}>Settings</h2>
-        <span className='muted'>
-          Groq {st && st.groq_key ? 'saved' : 'missing'} - OpenRouter {st && st.openrouter_key ? 'saved' : 'missing'} - {open ? 'hide' : 'show'}
-        </span>
+        <span className='muted'>Clips per video: {max} - {open ? 'hide' : 'show'}</span>
       </div>
       {open && (
         <div style={{ marginTop: 12 }}>
-          <label>Groq API key (free, used for speech to text) - console.groq.com</label>
-          <input type='password' placeholder={st && st.groq_key ? 'Saved. Paste to replace.' : 'gsk_...'} value={groq} onChange={(e) => setGroq(e.target.value)} />
-          <label>OpenRouter API key (free models) - openrouter.ai/keys</label>
-          <input type='password' placeholder={st && st.openrouter_key ? 'Saved. Paste to replace.' : 'sk-or-...'} value={orKey} onChange={(e) => setOrKey(e.target.value)} />
           <label>Clips per video</label>
           <select value={max} onChange={(e) => setMax(e.target.value)}>
             {[3, 5, 8, 10].map((n) => <option key={n} value={n}>{n}</option>)}
@@ -167,6 +153,7 @@ function Dashboard() {
   const [busy, setBusy] = useState(false);
   const [pct, setPct] = useState(0);
   const [err, setErr] = useState('');
+  const [health, setHealth] = useState(null);
 
   const load = useCallback(async () => {
     const { data, error } = await supabase
@@ -179,6 +166,7 @@ function Dashboard() {
 
   useEffect(() => {
     load();
+    fetch('/api/health').then((r) => r.json()).then(setHealth).catch(() => setHealth({ groq: false, openrouter: false }));
     const ch = supabase
       .channel('clipflix-live')
       .on('postgres_changes', { event: '*', schema: 'public', table: 'jobs' }, load)
@@ -196,8 +184,6 @@ function Dashboard() {
     setBusy(true);
     setErr('');
     try {
-      const { data: st } = await supabase.from('settings').select('groq_key,openrouter_key').maybeSingle();
-      if (!st || !st.groq_key || !st.openrouter_key) throw new Error('Add your Groq and OpenRouter keys in Settings first.');
       const { data: { session } } = await supabase.auth.getSession();
       let src = link.trim();
       let title = src;
@@ -257,6 +243,17 @@ function Dashboard() {
         <div className='logo'>CLIPFLIX</div>
         <button className='ghost' onClick={() => supabase.auth.signOut()}>Sign out</button>
       </div>
+
+      {health && (
+        <p className='muted' style={{ marginBottom: 8 }}>
+          Groq key: {health.groq ? 'set' : 'missing'}, OpenRouter key: {health.openrouter ? 'set' : 'missing'}
+        </p>
+      )}
+      {health && (!health.groq || !health.openrouter) && (
+        <p className='warn' style={{ marginBottom: 8 }}>
+          Missing env var{!health.groq && !health.openrouter ? 's' : ''}: {!health.groq ? 'GROQ_API_KEY' : ''}{!health.groq && !health.openrouter ? ' and ' : ''}{!health.openrouter ? 'OPENROUTER_API_KEY' : ''} (set in Vercel environment variables).
+        </p>
+      )}
 
       <Settings />
 

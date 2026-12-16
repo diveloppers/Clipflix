@@ -25,8 +25,18 @@ export async function POST(req) {
   const { data: project } = await sb.from('projects').select('*').eq('id', projectId).maybeSingle();
   if (!project) return Response.json({ error: 'Project not found' }, { status: 404 });
   const { data: st } = await sb.from('settings').select('*').eq('user_id', user.id).maybeSingle();
-  if (!st || !st.groq_key || !st.openrouter_key) {
-    return fail('Add your Groq and OpenRouter keys in Settings, then press Retry.');
+
+  const groqKey = process.env.GROQ_API_KEY || (st && st.groq_key) || '';
+  const openrouterKey = process.env.OPENROUTER_API_KEY || (st && st.openrouter_key) || '';
+  if (!groqKey || !openrouterKey) {
+    return fail('Missing GROQ_API_KEY or OPENROUTER_API_KEY in Vercel environment variables.');
+  }
+
+  let models;
+  if (process.env.OPENROUTER_MODELS && process.env.OPENROUTER_MODELS.trim()) {
+    models = process.env.OPENROUTER_MODELS.split(',').map((s) => s.trim()).filter(Boolean);
+  } else {
+    models = (st && st.model_chain) || [];
   }
 
   try {
@@ -45,10 +55,10 @@ export async function POST(req) {
       userId: user.id,
       sourceUrl: project.source_url,
       clipLen: project.clip_length,
-      maxClips: st.max_clips || 5,
-      groqKey: st.groq_key,
-      openrouterKey: st.openrouter_key,
-      models: st.model_chain,
+      maxClips: (st && st.max_clips) || 5,
+      groqKey,
+      openrouterKey,
+      models,
       appUrl: new URL(req.url).origin,
       sandboxId: sandbox.sandboxId,
     };

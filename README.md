@@ -16,11 +16,15 @@ Next.js 15 (App Router), Supabase (Postgres, Auth, Realtime, Storage), Vercel Bl
 1. `cp .env.example .env.local` (values are already filled for the `clipflix` Supabase project).
 2. Apply `supabase/migrations/*.sql` in order (already applied to the live project).
 3. Create a Vercel Blob store and connect it to the project (adds `BLOB_READ_WRITE_TOKEN`).
-4. Deploy: push to GitHub and import the repo in Vercel, or run `vercel --prod`.
-5. Open the app, sign up, then add your **Groq** and **OpenRouter** keys in Settings.
+4. In Vercel, set environment variables (no real values in repo):
+   - `GROQ_API_KEY`
+   - `OPENROUTER_API_KEY`
+   - Optional: `OPENROUTER_MODELS` (comma-separated model IDs to override the default chain)
+5. Deploy: push to GitHub and import the repo in Vercel, or run `vercel --prod`.
+6. Open the app and sign up.
 
 ## Notes
 - YouTube links are not supported (YouTube blocks cloud downloads). Upload the file instead.
 - Only process content you own or have permission to use.
 - After creating your account, disable public signups in Supabase (Authentication > Sign In / Providers).
-- Free OpenRouter models are rate limited; edit `settings.model_chain` to change the fallback list.
+- Free OpenRouter models are rate limited; set `OPENROUTER_MODELS` (comma-separated) in Vercel to override the fallback list, or edit `settings.model_chain` in the database.
