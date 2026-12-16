@@ -309,7 +309,10 @@ export default function ProjectPage() {
                 <h2 className='section-title' style={{ marginBottom: 4 }}>{isFetched ? 'Ready to generate' : 'Re-run with a new query'}</h2>
                 <p className='muted' style={{ marginTop: 0 }}>{isFetched ? 'Source is ready. Choose options, then generate clips.' : 'Uses the stored source and saved transcript. Only the AI and rendering steps run again.'}</p>
                 <label>AI query (optional)</label>
-                <textarea value={genQuery} onChange={(e) => setGenQuery(e.target.value)} placeholder='Example: Find funny moments about AI mistakes' rows={3} style={{ width: '100%', resize: 'vertical', background: '#111114', color: '#fff', border: '1px solid #2a2a2f', borderRadius: 10, padding: 12, font: 'inherit' }} />
+                <div className='input-wrap textarea'>
+                  <textarea value={genQuery} onChange={(e) => setGenQuery(e.target.value)} placeholder='Example: Find funny moments about AI mistakes' rows={3} style={{ width: '100%', resize: 'vertical', minHeight: 96 }} />
+                  {genQuery ? <button type='button' className='clear-btn' aria-label='Clear query' onClick={() => setGenQuery('')}>×</button> : null}
+                </div>
                 <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap', marginTop: 8 }}>
                   {chips.map((c) => <button key={c} type='button' className='btn ghost small' onClick={() => setGenQuery(c)}>{c}</button>)}
                 </div>
@@ -777,7 +780,10 @@ function TranscriptTab({ transcript, project }) {
         </div>
       </div>
 
-      <input className='search-input' placeholder='Search transcript...' value={q} onChange={(e) => setQ(e.target.value)} />
+      <div className='input-wrap' style={{ marginBottom: 12 }}>
+        <input className='search-input' placeholder='Search transcript...' value={q} onChange={(e) => setQ(e.target.value)} style={{ marginBottom: 0 }} />
+        {q ? <button type='button' className='clear-btn' aria-label='Clear search' onClick={() => setQ('')}>×</button> : null}
+      </div>
 
       {focus && (
         <div style={{ marginBottom: 12, padding: 12, background: '#1a1a20', borderRadius: 10, border: '1px solid #333' }}>

@@ -687,7 +687,10 @@ function NewProjectTab({ toast, onCreated, onGoLibrary }) {
 
       <div style={{ height: 12 }} />
       <label>AI query (optional)</label>
-      <textarea value={aiQuery} onChange={(e) => setAiQuery(e.target.value)} placeholder='Example: Find funny moments about AI mistakes' rows={3} style={{ width: '100%', resize: 'vertical', background: '#111114', color: '#fff', border: '1px solid #2a2a2f', borderRadius: 10, padding: 12, font: 'inherit' }} />
+      <div className='input-wrap textarea'>
+        <textarea value={aiQuery} onChange={(e) => setAiQuery(e.target.value)} placeholder='Example: Find funny moments about AI mistakes' rows={3} style={{ width: '100%', resize: 'vertical', minHeight: 96 }} />
+        {aiQuery ? <button type='button' className='clear-btn' aria-label='Clear query' onClick={() => setAiQuery('')}>×</button> : null}
+      </div>
       <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap', marginTop: 8 }}>
         {chips.map((c) => <button key={c} type='button' className='btn ghost small' onClick={() => setAiQuery(c)}>{c}</button>)}
       </div>
