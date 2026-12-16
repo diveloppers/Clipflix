@@ -23,6 +23,49 @@ function fmtBytes(n) {
   return (v / (1024 * 1024 * 1024)).toFixed(2) + ' GB';
 }
 
+function publicClipUrl(path) {
+  if (!path) return '';
+  try {
+    const { data } = supabase.storage.from('clips').getPublicUrl(path);
+    return data?.publicUrl || '';
+  } catch {
+    return '';
+  }
+}
+
+function projectThumb(p) {
+  if (p?.thumbnail_url) return p.thumbnail_url;
+  const clips = [...(p?.clips || [])].sort((a,b)=> (b.score||0)-(a.score||0));
+  for (const c of clips) {
+    if (c.thumbnail_path) {
+      const u = publicClipUrl(c.thumbnail_path);
+      if (u) return u;
+    }
+  }
+  return '';
+}
+
+function friendlyErr(raw) {
+  const s = String(raw || '').trim();
+  if (!s) return 'Something went wrong. Please try again.';
+  const lower = s.toLowerCase();
+  if (lower.includes('unsupported language') || lower.includes('invalid language')) return 'The selected language was not supported. We fixed this — please retry.';
+  if (lower.includes('groq') && lower.includes('429')) return 'Transcription is busy right now. Please retry in a moment.';
+  if (lower.includes('groq') && lower.includes('401')) return 'Transcription key is invalid. Check GROQ_API_KEY.';
+  if (lower.includes('youtube blocked')) return 'YouTube blocked the cloud download. Use “Download on my phone” instead.';
+  if (lower.includes('not signed in')) return 'Your session expired. Please sign in again.';
+  if (lower.includes('another job is already running')) return 'Another job is already running. Wait for it to finish, then retry.';
+  if (lower.includes('missing groq_api_key')) return 'Missing GROQ_API_KEY in Vercel settings.';
+  if (lower.includes('missing openrouter') || lower.includes('deepseek_api_key')) return 'Missing AI key in Vercel settings (OPENROUTER_API_KEY or DEEPSEEK_API_KEY).';
+  if (lower.includes('no speech found')) return 'No speech was detected in this video.';
+  if (lower.includes('could not start cloud worker')) return 'Could not start the cloud worker. Please retry.';
+  // strip noisy detail suffix
+  const main = s.split(' | detail:')[0].trim();
+  // avoid dumping raw JSON blobs
+  if ((main.startsWith('{') || main.startsWith('[')) && main.length > 140) return 'Something went wrong while processing this project. Tap Show details on the project page.';
+  return main.length > 180 ? main.slice(0, 177) + '...' : main;
+}
+
 function Toasts({ items }) {
   return (
     <div className='toast-wrap'>
@@ -183,6 +226,25 @@ function Dashboard() {
   const activeCount = projects.filter((p) => !['done', 'failed', 'fetched'].includes(p.status)).length;
   const storageBytes = projects.reduce((n, p) => n + (p.source_blob_url && p.source_size ? Number(p.source_size) : 0), 0);
 
+  async function retryProject(p) {
+    try {
+      const lastJob = [...(p.jobs || [])].sort((a,b)=> (a.created_at < b.created_at ? 1 : -1))[0];
+      const stage = (lastJob && lastJob.type === 'fetch') ? 'fetch' : (!p.source_blob_url ? 'fetch' : 'generate');
+      const { data: j, error: je } = await supabase.from('jobs').insert({ project_id: p.id, type: stage === 'fetch' ? 'fetch' : 'process_video' }).select().single();
+      if (je) throw je;
+      if (stage === 'generate') {
+        await supabase.from('projects').update({ status: 'queued', error: null }).eq('id', p.id);
+      } else {
+        await supabase.from('projects').update({ status: 'queued', error: null }).eq('id', p.id);
+      }
+      toast(stage === 'fetch' ? 'Retrying fetch...' : 'Retrying generation...', 'success');
+      await startJob(p.id, j.id, stage);
+      await load();
+    } catch (e) {
+      toast(friendlyErr((e && e.message) || String(e)), 'error');
+    }
+  }
+
   async function doConfirm() {
     if (!confirm) return;
     setBusyAction(true);
@@ -200,6 +262,11 @@ function Dashboard() {
           await authedPost('/api/delete', { projectId: p.id, action: 'free_space' });
         }
         toast(`Freed source storage for ${targets.length} project(s)`, 'success');
+      } else if (confirm.type === 'sign_out') {
+        await supabase.auth.signOut();
+        setConfirm(null);
+        setBusyAction(false);
+        return;
       }
       setConfirm(null);
       await load();
@@ -218,7 +285,9 @@ function Dashboard() {
         </div>
         <div className='top-actions'>
           <button className='btn ghost small hidden-mobile' onClick={() => setTab('new')}>+ New project</button>
-          <button className='btn ghost small' onClick={() => supabase.auth.signOut()}>Sign out</button>
+          <button className='btn ghost small' aria-label='Account' title='Account' onClick={() => setTab('account')} style={{ minWidth: 44, padding: '9px 10px' }}>
+            <svg width='20' height='20' viewBox='0 0 24 24' fill='none' aria-hidden='true'><path d='M20 21a8 8 0 0 0-16 0' stroke='currentColor' strokeWidth='1.8' strokeLinecap='round'/><circle cx='12' cy='8' r='4' stroke='currentColor' strokeWidth='1.8'/></svg>
+          </button>
         </div>
       </div>
 
@@ -234,9 +303,10 @@ function Dashboard() {
           </div>
         )}
 
-        {tab === 'home' && <HomeTab projects={recent} all={projects} loading={loading} onNew={() => setTab('new')} onSeeAll={() => setTab('library')} onDelete={(p) => setConfirm({ type: 'delete_project', project: p })} />}
+        {tab === 'home' && <HomeTab projects={recent} all={projects} loading={loading} onNew={() => setTab('new')} onSeeAll={() => setTab('library')} onDelete={(p) => setConfirm({ type: 'delete_project', project: p })} onRetry={retryProject} />}
         {tab === 'new' && <NewProjectTab toast={toast} onCreated={() => { setTab('library'); load(); }} onGoLibrary={() => setTab('library')} />}
-        {tab === 'library' && <LibraryTab projects={projects} loading={loading} onNew={() => setTab('new')} onDelete={(p) => setConfirm({ type: 'delete_project', project: p })} onDeleteFailed={() => setConfirm({ type: 'delete_failed' })} onFreeSpace={() => setConfirm({ type: 'free_space' })} storageBytes={storageBytes} />}
+        {tab === 'library' && <LibraryTab projects={projects} loading={loading} onNew={() => setTab('new')} onDelete={(p) => setConfirm({ type: 'delete_project', project: p })} onDeleteFailed={() => setConfirm({ type: 'delete_failed' })} onFreeSpace={() => setConfirm({ type: 'free_space' })} storageBytes={storageBytes} onRetry={retryProject} />}
+        {tab === 'account' && <AccountTab projects={projects} storageBytes={storageBytes} onSignOut={() => setConfirm({ type: 'sign_out' })} />}
 
       </main>
 
@@ -248,6 +318,9 @@ function Dashboard() {
       )}
       {confirm && confirm.type === 'free_space' && (
         <ConfirmSheet title='Free stored source videos?' body='This will delete stored source videos from Blob for your projects (keeps generated clips). You will need to fetch/upload again to re-generate.' confirmLabel='Free space' busy={busyAction} onConfirm={doConfirm} onCancel={() => !busyAction && setConfirm(null)} />
+      )}
+      {confirm && confirm.type === 'sign_out' && (
+        <ConfirmSheet title='Sign out?' body='You will need to sign in again to access your projects.' confirmLabel='Sign out' busy={busyAction} onConfirm={doConfirm} onCancel={() => !busyAction && setConfirm(null)} />
       )}
 
       <nav className='bottom-nav'>
@@ -280,20 +353,21 @@ function ConfirmSheet({ title, body, confirmLabel, danger, onConfirm, onCancel, 
   );
 }
 
-function ProjectCard({ p, onDelete }) {
+function ProjectCard({ p, onDelete, onRetry }) {
   const clips = p.clips || [];
   const ready = clips.filter((c) => c.status === 'ready').length;
   const job = [...(p.jobs || [])].sort((a, b) => (a.created_at < b.created_at ? 1 : -1))[0];
   const prog = job ? (job.progress || 0) : 0;
   const active = !['done', 'failed', 'fetched'].includes(p.status);
   const isFetched = p.status === 'fetched';
+  const isFailed = p.status === 'failed';
   const resolution = (p.source_width && p.source_height) ? `${p.source_width}x${p.source_height}` : '';
   return (
     <div className='pcard' style={{ display: 'block' }}>
       <Link href={'/project/' + p.id} style={{ textDecoration: 'none', color: 'inherit', display: 'block' }}>
         <div className='thumb'>
-          {p.thumbnail_url
-            ? <img src={p.thumbnail_url} alt='' loading='lazy' />
+          {projectThumb(p)
+            ? <img src={projectThumb(p)} alt='' loading='lazy' />
             : <div className='thumb-fallback'>CF</div>}
           <span className={'badge ' + (p.status || '')}>{isFetched ? 'Ready' : (p.status || 'queued')}</span>
         </div>
@@ -323,8 +397,12 @@ function ProjectCard({ p, onDelete }) {
         {active && <div className='bar'><div style={{ width: prog + '%' }} /></div>}
         <div style={{ marginTop: 10, display: 'flex', gap: 8, alignItems: 'center', flexWrap: 'wrap' }}>
           {isFetched && <Link href={'/project/' + p.id} className='btn small' style={{ textDecoration: 'none' }}>Generate clips</Link>}
+          {isFailed && onRetry && <button className='btn small' onClick={(e) => { e.preventDefault(); e.stopPropagation(); onRetry(p); }}>Retry</button>}
           {onDelete && <button className='btn ghost small' onClick={(e) => { e.preventDefault(); e.stopPropagation(); onDelete(p); }}>Delete</button>}
         </div>
+        {isFailed && p.error && (
+          <p className='tiny' style={{ marginTop: 8, color: '#f3a6a6', lineHeight: 1.4 }}>{friendlyErr(p.error)}</p>
+        )}
         {p.status === 'failed' && p.error && /Download on my phone/i.test(String(p.error)) && (
           <p className='tiny' style={{ marginTop: 8, color: '#f6c36a' }}>Cloud download blocked. Open project for the phone download command.</p>
         )}
@@ -358,7 +436,7 @@ function EmptyState({ title, body, action, onAction }) {
   );
 }
 
-function HomeTab({ projects, all, loading, onNew, onSeeAll, onDelete }) {
+function HomeTab({ projects, all, loading, onNew, onSeeAll, onDelete, onRetry }) {
   const done = all.filter((p) => p.status === 'done').length;
   const clips = all.reduce((n, p) => n + (p.clips || []).filter((c) => c.status === 'ready').length, 0);
   return (
@@ -386,12 +464,12 @@ function HomeTab({ projects, all, loading, onNew, onSeeAll, onDelete }) {
 
       {loading ? <SkeletonGrid n={4} /> :
         projects.length === 0 ? <EmptyState title='No projects yet' body='Create your first project and turn a long video into shorts.' action='Create a project' onAction={onNew} /> :
-        <div className='grid'>{projects.map((p) => <ProjectCard key={p.id} p={p} onDelete={onDelete} />)}</div>}
+        <div className='grid'>{projects.map((p) => <ProjectCard key={p.id} p={p} onDelete={onDelete} onRetry={onRetry} />)}</div>}
     </>
   );
 }
 
-function LibraryTab({ projects, loading, onNew, onDelete, onDeleteFailed, onFreeSpace, storageBytes }) {
+function LibraryTab({ projects, loading, onNew, onDelete, onDeleteFailed, onFreeSpace, storageBytes, onRetry }) {
   const failed = projects.filter((p) => p.status === 'failed').length;
   const used = Number(storageBytes || 0);
   const warn = used > 800 * 1024 * 1024;
@@ -421,10 +499,63 @@ function LibraryTab({ projects, loading, onNew, onDelete, onDeleteFailed, onFree
 
       {loading ? <SkeletonGrid n={6} /> :
         projects.length === 0 ? <EmptyState title='Your library is empty' body='Projects you create will show up here.' action='Create a project' onAction={onNew} /> :
-        <div className='grid'>{projects.map((p) => <ProjectCard key={p.id} p={p} onDelete={onDelete} />)}</div>}
+        <div className='grid'>{projects.map((p) => <ProjectCard key={p.id} p={p} onDelete={onDelete} onRetry={onRetry} />)}</div>}
     </>
   );
 }
+function AccountTab({ projects, storageBytes, onSignOut }) {
+  const [email, setEmail] = useState('');
+  useEffect(() => {
+    supabase.auth.getUser().then(({ data }) => setEmail(data?.user?.email || ''));
+  }, []);
+  const totalProjects = projects.length;
+  const totalClips = projects.reduce((n, p) => n + (p.clips || []).filter((c) => c.status === 'ready').length, 0);
+  const done = projects.filter((p) => p.status === 'done').length;
+  const failed = projects.filter((p) => p.status === 'failed').length;
+  return (
+    <>
+      <div className='card'>
+        <div style={{ color: 'var(--muted)', fontSize: 13, fontWeight: 700, marginBottom: 6 }}>ACCOUNT</div>
+        <h2 className='section-title' style={{ marginBottom: 4 }}>Your account</h2>
+        <p className='muted' style={{ marginTop: 0 }}>Manage your account and see your usage.</p>
+        <div style={{ marginTop: 14, padding: 14, background: '#101014', border: '1px solid var(--line)', borderRadius: 12 }}>
+          <div className='tiny' style={{ marginBottom: 4 }}>Email</div>
+          <div style={{ fontSize: 15, fontWeight: 700, wordBreak: 'break-word' }}>{email || '—'}</div>
+        </div>
+      </div>
+
+      <div className='card'>
+        <h3 className='section-title' style={{ marginBottom: 12 }}>Usage</h3>
+        <div style={{ display: 'grid', gridTemplateColumns: 'repeat(2, minmax(0,1fr))', gap: 10 }}>
+          <div style={{ padding: 14, background: '#101014', border: '1px solid var(--line)', borderRadius: 12 }}>
+            <div className='tiny'>Projects</div>
+            <div style={{ fontSize: 24, fontWeight: 900, marginTop: 4 }}>{totalProjects}</div>
+          </div>
+          <div style={{ padding: 14, background: '#101014', border: '1px solid var(--line)', borderRadius: 12 }}>
+            <div className='tiny'>Clips ready</div>
+            <div style={{ fontSize: 24, fontWeight: 900, marginTop: 4 }}>{totalClips}</div>
+          </div>
+          <div style={{ padding: 14, background: '#101014', border: '1px solid var(--line)', borderRadius: 12 }}>
+            <div className='tiny'>Completed</div>
+            <div style={{ fontSize: 24, fontWeight: 900, marginTop: 4 }}>{done}</div>
+          </div>
+          <div style={{ padding: 14, background: '#101014', border: '1px solid var(--line)', borderRadius: 12 }}>
+            <div className='tiny'>Storage used</div>
+            <div style={{ fontSize: 24, fontWeight: 900, marginTop: 4 }}>{fmtBytes(storageBytes) || '0 MB'}</div>
+          </div>
+        </div>
+        {failed > 0 && <p className='warn' style={{ marginTop: 12, marginBottom: 0 }}>{failed} failed project{failed === 1 ? '' : 's'} — you can retry them from the Library.</p>}
+      </div>
+
+      <div className='card'>
+        <h3 className='section-title' style={{ marginBottom: 8 }}>Session</h3>
+        <p className='muted' style={{ marginTop: 0 }}>Sign out of ClipFlix on this device.</p>
+        <button className='btn danger' onClick={onSignOut}>Sign out</button>
+      </div>
+    </>
+  );
+}
+
 function NewProjectTab({ toast, onCreated, onGoLibrary }) {
   const [sourceTab, setSourceTab] = useState('youtube');
   const [ytMode, setYtMode] = useState('cloud'); // cloud | phone
@@ -440,6 +571,8 @@ function NewProjectTab({ toast, onCreated, onGoLibrary }) {
   const [captionStyle, setCaptionStyle] = useState('bold');
   const [aiQuery, setAiQuery] = useState('');
   const [outputFormats, setOutputFormats] = useState(['9:16']);
+  const [videoLanguage, setVideoLanguage] = useState('auto');
+  const [captionLanguage, setCaptionLanguage] = useState('original');
   const [busy, setBusy] = useState(false);
   const [pct, setPct] = useState(0);
   const [err, setErr] = useState('');
@@ -532,7 +665,7 @@ function NewProjectTab({ toast, onCreated, onGoLibrary }) {
         src = v; title = v; type = ytMatch ? 'youtube' : 'url';
       }
 
-      const options = { jumpCuts, hookOverlay, captionStyle, smartReframe };
+      const options = { jumpCuts, hookOverlay, captionStyle, smartReframe, language: videoLanguage, captionLanguage, copyLanguage: captionLanguage === 'en' ? 'en' : 'same' };
       const { data: { user } } = await supabase.auth.getUser();
       await supabase.from('settings').upsert({ user_id: user.id, max_clips: Number(maxClips) || 5 }, { onConflict: 'user_id' });
 
@@ -590,29 +723,32 @@ function NewProjectTab({ toast, onCreated, onGoLibrary }) {
       {sourceTab === 'youtube' && (
         <div>
           <label>YouTube link</label>
-          <input placeholder='https://www.youtube.com/watch?v=...' value={yt} onChange={(e) => setYt(e.target.value)} inputMode='url' />
-          <div style={{ display: 'grid', gap: 10, marginTop: 12 }}>
-            <label className='pick-row' style={{ display: 'flex', gap: 10, alignItems: 'flex-start', padding: 12, border: '1px solid #2a2a2f', borderRadius: 10, cursor: 'pointer', background: ytMode === 'cloud' ? '#17171a' : 'transparent' }}>
-              <input type='radio' name='ytmode' checked={ytMode === 'cloud'} onChange={() => setYtMode('cloud')} style={{ marginTop: 3 }} />
-              <div>
-                <div style={{ fontWeight: 700 }}>Try cloud download</div>
-                <div className='tiny'>Runs on Vercel. May fail on some YouTube videos due to bot checks.</div>
+          <div className='input-wrap'>
+            <input placeholder='https://www.youtube.com/watch?v=...' value={yt} onChange={(e) => setYt(e.target.value)} inputMode='url' />
+            {yt ? <button type='button' className='clear-btn' aria-label='Clear link' onClick={() => setYt('')}>×</button> : null}
+          </div>
+          <div className='choice-grid' style={{ marginTop: 12 }}>
+            <label className={'choice-card' + (ytMode === 'cloud' ? ' active' : '')}>
+              <input type='radio' name='ytmode' checked={ytMode === 'cloud'} onChange={() => setYtMode('cloud')} />
+              <div className='choice-body'>
+                <div className='choice-title'>Try cloud download</div>
+                <div className='choice-desc'>Runs on Vercel. May fail on some YouTube videos due to bot checks.</div>
               </div>
             </label>
-            <label className='pick-row' style={{ display: 'flex', gap: 10, alignItems: 'flex-start', padding: 12, border: '1px solid #2a2a2f', borderRadius: 10, cursor: 'pointer', background: ytMode === 'phone' ? '#17171a' : 'transparent' }}>
-              <input type='radio' name='ytmode' checked={ytMode === 'phone'} onChange={() => setYtMode('phone')} style={{ marginTop: 3 }} />
-              <div style={{ minWidth: 0, flex: 1 }}>
-                <div style={{ fontWeight: 700 }}>Download on my phone (recommended)</div>
-                <div className='tiny'>Most reliable. Runs yt-dlp on your phone (Termux) and uploads the video to ClipFlix.</div>
+            <label className={'choice-card' + (ytMode === 'phone' ? ' active' : '')}>
+              <input type='radio' name='ytmode' checked={ytMode === 'phone'} onChange={() => setYtMode('phone')} />
+              <div className='choice-body'>
+                <div className='choice-title'>Download on my phone (recommended)</div>
+                <div className='choice-desc'>Most reliable. Runs yt-dlp on your phone (Termux) and uploads the video to ClipFlix.</div>
               </div>
             </label>
           </div>
           {ytMode === 'phone' && (
-            <div style={{ marginTop: 12, padding: 12, background: '#111114', border: '1px solid #2a2a2f', borderRadius: 10 }}>
+            <div style={{ marginTop: 12, padding: 12, background: '#111114', border: '1px solid #2a2a2f', borderRadius: 12 }}>
               <div className='tiny' style={{ marginBottom: 8 }}>Run this in Termux:</div>
-              <div style={{ display: 'flex', gap: 8, alignItems: 'stretch' }}>
-                <code style={{ display: 'block', flex: 1, padding: 10, background: '#0a0a0c', borderRadius: 8, fontSize: 12, overflowX: 'auto', whiteSpace: 'pre-wrap', wordBreak: 'break-all' }}>{phoneCmd}</code>
-                <button className='btn ghost small' type='button' onClick={copyCmd}>{copied ? 'Copied' : 'Copy'}</button>
+              <div style={{ display: 'flex', gap: 8, alignItems: 'stretch', minWidth: 0 }}>
+                <code style={{ display: 'block', flex: 1, minWidth: 0, padding: 10, background: '#0a0a0c', borderRadius: 8, fontSize: 12, overflowX: 'auto', whiteSpace: 'pre-wrap', wordBreak: 'break-word' }}>{phoneCmd}</code>
+                <button className='btn ghost small' type='button' onClick={copyCmd} style={{ flexShrink: 0 }}>{copied ? 'Copied' : 'Copy'}</button>
               </div>
               <p className='tiny' style={{ marginTop: 8, marginBottom: 0 }}>After it finishes, open the printed project link to generate clips.</p>
             </div>
@@ -629,19 +765,25 @@ function NewProjectTab({ toast, onCreated, onGoLibrary }) {
       {sourceTab === 'link' && (
         <div>
           <label>Direct video link</label>
-          <input placeholder='https://... (direct .mp4 or video URL)' value={link} onChange={(e) => setLink(e.target.value)} inputMode='url' />
+          <div className='input-wrap'>
+            <input placeholder='https://... (direct .mp4 or video URL)' value={link} onChange={(e) => setLink(e.target.value)} inputMode='url' />
+            {link ? <button type='button' className='clear-btn' aria-label='Clear link' onClick={() => setLink('')}>×</button> : null}
+          </div>
           <p className='tiny' style={{ marginTop: 6 }}>Direct file links work best. YouTube links are also accepted here.</p>
         </div>
       )}
 
       <div style={{ height: 12 }} />
       <label>AI query (optional)</label>
-      <textarea value={aiQuery} onChange={(e) => setAiQuery(e.target.value)} placeholder='Example: Find funny moments about AI mistakes' rows={3} style={{ width: '100%', resize: 'vertical', background: '#111114', color: '#fff', border: '1px solid #2a2a2f', borderRadius: 10, padding: 12, font: 'inherit' }} />
+      <div className='input-wrap textarea'>
+        <textarea value={aiQuery} onChange={(e) => setAiQuery(e.target.value)} placeholder='Example: Find funny moments about AI mistakes' rows={3} style={{ width: '100%', resize: 'vertical', minHeight: 96 }} />
+        {aiQuery ? <button type='button' className='clear-btn' aria-label='Clear query' onClick={() => setAiQuery('')}>×</button> : null}
+      </div>
       <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap', marginTop: 8 }}>
         {chips.map((c) => <button key={c} type='button' className='btn ghost small' onClick={() => setAiQuery(c)}>{c}</button>)}
       </div>
 
-      <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 10, marginTop: 12 }}>
+      <div className='field-grid'>
         <div>
           <label>Quality</label>
           <select value={quality} onChange={(e) => setQuality(e.target.value)}>
@@ -657,6 +799,37 @@ function NewProjectTab({ toast, onCreated, onGoLibrary }) {
             <option value='15-30'>15-30 sec</option>
             <option value='30-60'>30-60 sec</option>
             <option value='60-90'>60-90 sec</option>
+            <option value='90-180'>90 sec-3 min</option>
+          </select>
+        </div>
+      </div>
+
+      <div className='field-grid'>
+        <div>
+          <label>Video language</label>
+          <select value={videoLanguage} onChange={(e) => setVideoLanguage(e.target.value)}>
+            <option value='auto'>Auto (detect)</option>
+            <option value='en'>English</option>
+            <option value='ar'>Arabic</option>
+            <option value='sw'>Swahili</option>
+            <option value='fr'>French</option>
+            <option value='es'>Spanish</option>
+            <option value='pt'>Portuguese</option>
+            <option value='hi'>Hindi</option>
+            <option value='tr'>Turkish</option>
+            <option value='ru'>Russian</option>
+            <option value='de'>German</option>
+            <option value='id'>Indonesian</option>
+            <option value='ja'>Japanese</option>
+            <option value='ko'>Korean</option>
+            <option value='zh'>Chinese</option>
+          </select>
+        </div>
+        <div>
+          <label>Caption language</label>
+          <select value={captionLanguage} onChange={(e) => setCaptionLanguage(e.target.value)}>
+            <option value='original'>Original</option>
+            <option value='en'>English (translated)</option>
           </select>
         </div>
       </div>
@@ -668,15 +841,15 @@ function NewProjectTab({ toast, onCreated, onGoLibrary }) {
 
       <div style={{ marginTop: 10 }}>
         <label>Output formats</label>
-        <div style={{ display: 'flex', gap: 10, flexWrap: 'wrap' }}>
+        <div className='format-grid'>
           {formatOptions.map(([val, label]) => (
-            <label key={val} style={{ display: 'flex', gap: 6, alignItems: 'center', fontSize: 14 }}>
+            <label key={val} className={'format-card' + (outputFormats.includes(val) ? ' active' : '')}>
               <input type='checkbox' checked={outputFormats.includes(val)} onChange={() => toggleFormat(val)} />
               <span>{label}</span>
             </label>
           ))}
         </div>
-        <p className='tiny' style={{ marginTop: 6 }}>More formats take longer to render.</p>
+        <p className='tiny' style={{ marginTop: 6 }}>Pick at least one format. More formats take longer to render.</p>
       </div>
 
       <details className='advanced' style={{ marginTop: 10 }}>

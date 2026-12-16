@@ -28,6 +28,23 @@ function fmtBytes(n) {
   if (v < 1024 * 1024 * 1024) return (v / (1024 * 1024)).toFixed(1) + ' MB';
   return (v / (1024 * 1024 * 1024)).toFixed(2) + ' GB';
 }
+
+function publicClipUrl(path) {
+  if (!path) return '';
+  try {
+    const { data } = supabase.storage.from('clips').getPublicUrl(path);
+    return data?.publicUrl || '';
+  } catch { return ''; }
+}
+function projectThumb(p) {
+  if (p?.thumbnail_url) return p.thumbnail_url;
+  const clips = [...(p?.clips || [])].sort((a,b)=> (b.score||0)-(a.score||0));
+  for (const c of clips) {
+    if (c.thumbnail_path) { const u = publicClipUrl(c.thumbnail_path); if (u) return u; }
+  }
+  return '';
+}
+
 function fmtEta(job) {
   if (!job) return '';
   const p = Math.max(0, Math.min(100, Number(job.progress) || 0));
@@ -43,6 +60,25 @@ function fmtEta(job) {
   const mins = Math.ceil(remaining / 60);
   if (mins === 1) return 'About 1 min left';
   return 'About ' + mins + ' min left';
+}
+
+function friendlyErr(raw) {
+  const s = String(raw || '').trim();
+  if (!s) return 'Something went wrong. Please try again.';
+  const lower = s.toLowerCase();
+  if (lower.includes('unsupported language') || lower.includes('invalid language')) return 'The selected language was not supported. Please retry.';
+  if (lower.includes('groq') && lower.includes('429')) return 'Transcription is busy right now. Please retry in a moment.';
+  if (lower.includes('groq') && lower.includes('401')) return 'Transcription key is invalid. Check GROQ_API_KEY in Vercel.';
+  if (lower.includes('youtube blocked')) return 'YouTube blocked the cloud download. Use “Download on my phone” on the New project screen.';
+  if (lower.includes('not signed in')) return 'Your session expired. Please sign in again.';
+  if (lower.includes('another job is already running')) return 'Another job is already running. Wait for it to finish, then retry.';
+  if (lower.includes('missing groq_api_key')) return 'Missing GROQ_API_KEY in Vercel settings.';
+  if (lower.includes('missing openrouter') || lower.includes('deepseek_api_key')) return 'Missing AI key in Vercel settings.';
+  if (lower.includes('no speech found')) return 'No speech was detected in this video.';
+  if (lower.includes('could not start cloud worker')) return 'Could not start the cloud worker. Please retry.';
+  const main = s.split(' | detail:')[0].trim();
+  if ((main.startsWith('{') || main.startsWith('[')) && main.length > 140) return 'Something went wrong while processing this project.';
+  return main.length > 200 ? main.slice(0, 197) + '...' : main;
 }
 
 export default function ProjectPage() {
@@ -250,7 +286,7 @@ export default function ProjectPage() {
             <div className='card'>
               <div className='page-head'>
                 <div className='thumb'>
-                  {project.thumbnail_url ? <img src={project.thumbnail_url} alt='' /> : <div className='thumb-fallback'>CF</div>}
+                  {projectThumb(project) ? <img src={projectThumb(project)} alt='' /> : <div className='thumb-fallback'>CF</div>}
                 </div>
                 <div style={{ flex: 1, minWidth: 0 }}>
                   <div style={{ display: 'flex', gap: 8, alignItems: 'center', flexWrap: 'wrap', marginBottom: 8 }}>
@@ -284,16 +320,14 @@ export default function ProjectPage() {
               )}
               {project.error && (
                 <div className={project.status === 'failed' ? 'err' : 'warn'} style={{ marginTop: 10 }}>
-                  <div>{String(project.error).split(' | detail:')[0]}</div>
-                  {String(project.error).includes(' | detail:') && (
-                    <details style={{ marginTop: 4 }}>
-                      <summary style={{ cursor: 'pointer' }}>Details</summary>
-                      <div style={{ whiteSpace: 'pre-wrap', marginTop: 4, fontSize: 12, opacity: 0.9 }}>{String(project.error).split(' | detail:').slice(1).join(' | detail:')}</div>
-                    </details>
-                  )}
+                  <div>{friendlyErr(project.error)}</div>
+                  <details style={{ marginTop: 6 }}>
+                    <summary style={{ cursor: 'pointer', color: '#cfcfd6' }}>Show details</summary>
+                    <div style={{ whiteSpace: 'pre-wrap', marginTop: 6, fontSize: 12, opacity: 0.9, wordBreak: 'break-word' }}>{String(project.error)}</div>
+                  </details>
                 </div>
               )}
-              {err && <p className='err'>{err}</p>}
+              {err && <div className='err'><div>{friendlyErr(err)}</div><details style={{ marginTop: 6 }}><summary style={{ cursor: 'pointer', color: '#cfcfd6' }}>Show details</summary><div style={{ whiteSpace: 'pre-wrap', marginTop: 6, fontSize: 12, opacity: 0.9, wordBreak: 'break-word' }}>{String(err)}</div></details></div>}
               <div style={{ marginTop: 12, display: 'flex', gap: 8, flexWrap: 'wrap' }}>
                 {(project.status === 'failed' || stuck) && <button className='btn small' onClick={retry} disabled={busy}>{busy ? 'Working...' : ((job && job.type === 'fetch') || !project.source_blob_url ? 'Retry fetch' : 'Retry')}</button>}
                 {project.status === 'failed' && !project.source_blob_url && project.source_type === 'youtube' && (
@@ -309,11 +343,14 @@ export default function ProjectPage() {
                 <h2 className='section-title' style={{ marginBottom: 4 }}>{isFetched ? 'Ready to generate' : 'Re-run with a new query'}</h2>
                 <p className='muted' style={{ marginTop: 0 }}>{isFetched ? 'Source is ready. Choose options, then generate clips.' : 'Uses the stored source and saved transcript. Only the AI and rendering steps run again.'}</p>
                 <label>AI query (optional)</label>
-                <textarea value={genQuery} onChange={(e) => setGenQuery(e.target.value)} placeholder='Example: Find funny moments about AI mistakes' rows={3} style={{ width: '100%', resize: 'vertical', background: '#111114', color: '#fff', border: '1px solid #2a2a2f', borderRadius: 10, padding: 12, font: 'inherit' }} />
+                <div className='input-wrap textarea'>
+                  <textarea value={genQuery} onChange={(e) => setGenQuery(e.target.value)} placeholder='Example: Find funny moments about AI mistakes' rows={3} style={{ width: '100%', resize: 'vertical', minHeight: 96 }} />
+                  {genQuery ? <button type='button' className='clear-btn' aria-label='Clear query' onClick={() => setGenQuery('')}>×</button> : null}
+                </div>
                 <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap', marginTop: 8 }}>
                   {chips.map((c) => <button key={c} type='button' className='btn ghost small' onClick={() => setGenQuery(c)}>{c}</button>)}
                 </div>
-                <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 10, marginTop: 12 }}>
+                <div className='field-grid'>
                   <div>
                     <label>Quality</label>
                     <select value={genQuality} onChange={(e) => setGenQuality(e.target.value)}>
@@ -324,70 +361,82 @@ export default function ProjectPage() {
                     </select>
                   </div>
                   <div>
-                    <label>Output type</label>
-                    <select value={genOutputType} onChange={(e) => {
-                      const v = e.target.value;
-                      setGenOutputType(v);
-                      if (v === 'long_cut') setGenFormats((cur) => (cur.length === 1 && cur[0] === '9:16' ? ['16:9'] : cur));
-                    }}>
-                      <option value='shorts'>Shorts (many short clips)</option>
-                      <option value='long_cut'>Long cut (10-15 min style)</option>
-                    </select>
+                    <label>Clip length</label>
+                    {genOutputType === 'long_cut' ? (
+                      <div className='muted' style={{ minHeight: 48, display: 'flex', alignItems: 'center', padding: '0 4px' }}>Long form uses 10–15 min.</div>
+                    ) : (
+                      <select value={genLen} onChange={(e) => setGenLen(e.target.value)}>
+                        <option value='15-30'>15-30 sec</option>
+                        <option value='30-60'>30-60 sec</option>
+                        <option value='60-90'>60-90 sec</option>
+                        <option value='90-180'>90 sec–3 min</option>
+                      </select>
+                    )}
                   </div>
                 </div>
+
+                <div className='toggle-row' style={{ marginTop: 12, padding: '12px 0', borderTop: '1px solid #1f1f25', borderBottom: '1px solid #1f1f25' }}>
+                  <div>
+                    <div className='tlabel'>Long form (optional)</div>
+                    <div className='tdesc'>Make a 10–15 min cut. Defaults to 16:9. Off by default.</div>
+                    {project?.duration_seconds && project.duration_seconds < 600 && <div className='tiny' style={{ color: '#f6c36a', marginTop: 4 }}>Source is shorter than 10 minutes, so long form is unavailable.</div>}
+                  </div>
+                  <label className='switch'>
+                    <input type='checkbox' checked={genOutputType === 'long_cut'} disabled={!!(project?.duration_seconds && project.duration_seconds < 600)} onChange={(e) => {
+                      const on = e.target.checked;
+                      setGenOutputType(on ? 'long_cut' : 'shorts');
+                      if (on) {
+                        setGenLongLength('10-15');
+                        setGenFormats((cur) => (cur.length === 1 && cur[0] === '9:16' ? ['16:9'] : cur));
+                      }
+                    }} />
+                    <span className='slider' />
+                  </label>
+                </div>
+
                 {genOutputType === 'long_cut' ? (
-                  <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 10, marginTop: 10 }}>
+                  <div className='field-grid' style={{ marginTop: 10 }}>
                     <div>
-                      <label>Long cut length</label>
+                      <label>Long form length</label>
                       <select value={genLongLength} onChange={(e) => setGenLongLength(e.target.value)}>
-                        <option value='3-5'>3-5 min</option>
-                        <option value='5-10'>5-10 min</option>
-                        <option value='10-15'>10-15 min</option>
+                        <option value='10-15'>10–15 min</option>
                       </select>
                     </div>
                     <div>
-                      <label>Long cut mode</label>
+                      <label>Long form mode</label>
                       <select value={genLongMode} onChange={(e) => setGenLongMode(e.target.value)}>
                         <option value='best_segment'>Best segment (one continuous stretch)</option>
                         <option value='highlights_reel'>Highlights reel (stitched moments)</option>
                       </select>
                     </div>
-                    <p className='tiny' style={{ gridColumn: '1 / -1', margin: 0 }}>Long cuts are limited to 3 outputs per run. 16:9 is recommended. Large files (&gt;45 MB) are stored in Blob.</p>
+                    <p className='tiny' style={{ gridColumn: '1 / -1', margin: 0 }}>Long form is limited to 3 outputs per run. 16:9 is recommended. Files over 45 MB are stored in Blob.</p>
                   </div>
                 ) : (
-                  <div style={{ marginTop: 10 }}>
-                    <label>Clip length</label>
-                    <select value={genLen} onChange={(e) => setGenLen(e.target.value)}>
-                      <option value='15-30'>15-30 sec</option>
-                      <option value='30-60'>30-60 sec</option>
-                      <option value='60-90'>60-90 sec</option>
+                  <>
+                    <label>Clips per video</label>
+                    <select value={genMax} onChange={(e) => setGenMax(Number(e.target.value))}>
+                      {[3,5,8,10].map((n) => <option key={n} value={n}>{n} clips</option>)}
                     </select>
-                  </div>
+                  </>
                 )}
-                {genOutputType !== 'long_cut' && (<>
-                <label>Clips per video</label>
-                <select value={genMax} onChange={(e) => setGenMax(Number(e.target.value))}>
-                  {[3,5,8,10].map((n) => <option key={n} value={n}>{n} clips</option>)}
-                </select>
-                </>)}
                 {genOutputType === 'long_cut' && (
-                  <p className='warn' style={{ marginTop: 10 }}>Long cuts can take longer to render and may hit the 45-minute sandbox limit. Keep formats to 1-2 for best results.</p>
+                  <p className='warn' style={{ marginTop: 10 }}>Long form can take longer to render. Keep formats to 1–2 for best results.</p>
                 )}
                 <div style={{ marginTop: 10 }}>
                   <label>Output formats</label>
-                  <div style={{ display: 'flex', gap: 10, flexWrap: 'wrap' }}>
+                  <div className='format-grid'>
                     {formatOptions.map(([val, label]) => (
-                      <label key={val} style={{ display: 'flex', gap: 6, alignItems: 'center', fontSize: 14 }}>
+                      <label key={val} className={'format-card' + (genFormats.includes(val) ? ' active' : '')}>
                         <input type='checkbox' checked={genFormats.includes(val)} onChange={() => toggleGenFormat(val)} />
                         <span>{label}</span>
                       </label>
                     ))}
                   </div>
-                  <p className='tiny' style={{ marginTop: 6 }}>More formats take longer to render.</p>
+                  <p className='tiny' style={{ marginTop: 6 }}>Pick at least one format. More formats take longer to render.</p>
                 </div>
-                <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 10, marginTop: 12 }}>
+                <div className='field-grid'>
                   <div>
-                    <label>Language</label>
+                    <label>Video language</label>
                     <select value={genLanguage} onChange={(e) => setGenLanguage(e.target.value)}>
                       <option value='auto'>Auto (detect)</option>
                       <option value='en'>English</option>
@@ -407,10 +456,10 @@ export default function ProjectPage() {
                     </select>
                   </div>
                   <div>
-                    <label>Captions language</label>
+                    <label>Caption language</label>
                     <select value={genCaptionLang} onChange={(e) => setGenCaptionLang(e.target.value)}>
                       <option value='original'>Original</option>
-                      <option value='en'>English translation</option>
+                      <option value='en'>English (translated)</option>
                     </select>
                   </div>
                 </div>
@@ -573,6 +622,7 @@ function ClipItem({ c, onToast }) {
   const outputs = rawOutputs;
   const formats = Object.keys(outputs);
   const preferred = outputs['9:16'] ? '9:16' : (formats[0] || '9:16');
+  const formatMeta = { '9:16': '1080×1920', '16:9': '1920×1080', '1:1': '1080×1080', '4:5': '1080×1350' };
   const [fmt, setFmt] = useState(preferred);
   const [urls, setUrls] = useState({}); // fmt -> {view, dl}
   const [poster, setPoster] = useState('');
@@ -671,13 +721,13 @@ function ClipItem({ c, onToast }) {
 
       <ScoreBars breakdown={c.breakdown} />
 
-      {formats.length > 1 && (
-        <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap', margin: '10px 0' }}>
-          {formats.map((f) => (
-            <button key={f} className={'btn ghost small' + (fmt === f ? ' active' : '')} style={fmt === f ? { borderColor: '#fff' } : undefined} onClick={() => setFmt(f)}>{f}</button>
-          ))}
-        </div>
-      )}
+      <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap', margin: '10px 0', alignItems: 'center' }}>
+        <span className='tiny' style={{ fontWeight: 700 }}>Format:</span>
+        {formats.map((f) => (
+          <button key={f} className={'btn ghost small' + (fmt === f ? ' active' : '')} style={fmt === f ? { borderColor: '#fff', background: '#1a1a20' } : undefined} onClick={() => setFmt(f)}>{f}</button>
+        ))}
+        <span className='tiny'>{formatMeta[fmt] || ''}</span>
+      </div>
 
       {view && <video className='clip-video' src={view} controls playsInline preload='metadata' poster={poster || undefined} />}
 
@@ -777,7 +827,10 @@ function TranscriptTab({ transcript, project }) {
         </div>
       </div>
 
-      <input className='search-input' placeholder='Search transcript...' value={q} onChange={(e) => setQ(e.target.value)} />
+      <div className='input-wrap' style={{ marginBottom: 12 }}>
+        <input className='search-input' placeholder='Search transcript...' value={q} onChange={(e) => setQ(e.target.value)} style={{ marginBottom: 0 }} />
+        {q ? <button type='button' className='clear-btn' aria-label='Clear search' onClick={() => setQ('')}>×</button> : null}
+      </div>
 
       {focus && (
         <div style={{ marginBottom: 12, padding: 12, background: '#1a1a20', borderRadius: 10, border: '1px solid #333' }}>
