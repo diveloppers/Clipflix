@@ -518,7 +518,82 @@ def download_youtube():
     err.detail = short
     err.full_detail = detail
     raise err
+LANG_NAME_TO_CODE = {
+    'english':'en','en':'en','eng':'en',
+    'arabic':'ar','ar':'ar','ara':'ar',
+    'spanish':'es','es':'es','spa':'es',
+    'french':'fr','fr':'fr','fra':'fr','fre':'fr',
+    'german':'de','de':'de','ger':'de','deu':'de',
+    'portuguese':'pt','pt':'pt','por':'pt',
+    'italian':'it','it':'it','ita':'it',
+    'dutch':'nl','nl':'nl','dut':'nl','nld':'nl',
+    'russian':'ru','ru':'ru','rus':'ru',
+    'japanese':'ja','ja':'ja','jpn':'ja',
+    'korean':'ko','ko':'ko','kor':'ko',
+    'chinese':'zh','zh':'zh','chi':'zh','zho':'zh','mandarin':'zh',
+    'hindi':'hi','hi':'hi','hin':'hi',
+    'urdu':'ur','ur':'ur','urd':'ur',
+    'turkish':'tr','tr':'tr','tur':'tr',
+    'indonesian':'id','id':'id','ind':'id',
+    'malay':'ms','ms':'ms','msa':'ms',
+    'swahili':'sw','sw':'sw','swa':'sw',
+    'vietnamese':'vi','vi':'vi','vie':'vi',
+    'thai':'th','th':'th','tha':'th',
+    'polish':'pl','pl':'pl','pol':'pl',
+    'ukrainian':'uk','uk':'uk','ukr':'uk',
+    'romanian':'ro','ro':'ro','ron':'ro','rum':'ro',
+    'greek':'el','el':'el','gre':'el','ell':'el',
+    'czech':'cs','cs':'cs','ces':'cs','cze':'cs',
+    'swedish':'sv','sv':'sv','swe':'sv',
+    'hungarian':'hu','hu':'hu','hun':'hu',
+    'hebrew':'he','he':'he','heb':'he','iw':'he',
+    'persian':'fa','fa':'fa','fas':'fa','per':'fa','farsi':'fa',
+    'bengali':'bn','bn':'bn','ben':'bn',
+    'tamil':'ta','ta':'ta','tam':'ta',
+    'telugu':'te','te':'te','tel':'te',
+    'punjabi':'pa','pa':'pa','pan':'pa',
+    'marathi':'mr','mr':'mr','mar':'mr',
+    'gujarati':'gu','gu':'gu','guj':'gu',
+    'kannada':'kn','kn':'kn','kan':'kn',
+    'malayalam':'ml','ml':'ml','mal':'ml',
+    'filipino':'tl','tl':'tl','fil':'tl','tagalog':'tl',
+    'afrikaans':'af','af':'af','afr':'af',
+    'norwegian':'no','no':'no','nor':'no',
+    'danish':'da','da':'da','dan':'da',
+    'finnish':'fi','fi':'fi','fin':'fi',
+    'catalan':'ca','ca':'ca','cat':'ca',
+    'croatian':'hr','hr':'hr','hrv':'hr',
+    'serbian':'sr','sr':'sr','srp':'sr',
+    'slovak':'sk','sk':'sk','slk':'sk','slo':'sk',
+    'bulgarian':'bg','bg':'bg','bul':'bg',
+    'amharic':'am','am':'am','amh':'am',
+    'yoruba':'yo','yo':'yo','yor':'yo',
+    'igbo':'ig','ig':'ig','ibo':'ig',
+    'hausa':'ha','ha':'ha','hau':'ha',
+    'zulu':'zu','zu':'zu','zul':'zu',
+    'somali':'so','so':'so','som':'so',
+}
+
+def normalize_lang_code(value):
+    if value is None:
+        return None
+    s = str(value).strip().lower().replace('_', '-')
+    if not s or s in ('auto', 'detect', 'automatic', 'none', 'null', 'unknown'):
+        return None
+    # direct map
+    if s in LANG_NAME_TO_CODE:
+        return LANG_NAME_TO_CODE[s]
+    # try base of locale like en-US
+    base = s.split('-')[0].strip()
+    if base in LANG_NAME_TO_CODE:
+        return LANG_NAME_TO_CODE[base]
+    # if it's already a short plausible code (2-3 letters), return it
+    if re.fullmatch(r'[a-z]{2,3}', s):
+        return s
+    return None
+
 def groq_transcribe(file, offset, language=None):
+    lang_code = normalize_lang_code(language)
     for attempt in range(5):
         try:
             data = {
@@ -526,8 +601,8 @@ def groq_transcribe(file, offset, language=None):
                 'response_format': 'verbose_json',
                 'timestamp_granularities[]': ['word', 'segment'],
             }
-            if language:
-                data['language'] = language
+            if lang_code:
+                data['language'] = lang_code
             with open(file, 'rb') as f:
                 r = requests.post(
                     'https://api.groq.com/openai/v1/audio/transcriptions',
@@ -1980,9 +2055,9 @@ def generate_main():
         # Decide language for transcription
         transcribe_lang = None
         if requested_lang and requested_lang != 'auto':
-            transcribe_lang = requested_lang
-            language = requested_lang
-            log('using requested transcription language: ' + transcribe_lang)
+            transcribe_lang = normalize_lang_code(requested_lang) or requested_lang
+            language = transcribe_lang
+            log('using requested transcription language: ' + str(transcribe_lang))
         else:
             # Detect majority language across audio chunks, then pass explicitly to every call
             detect_samples = []
@@ -1997,10 +2072,11 @@ def generate_main():
                 probe_file = sample if (code_d == 0 and os.path.exists(sample) and os.path.getsize(sample) > 1000) else part
                 try:
                     dres = groq_transcribe(probe_file, 0, language=None)
-                    dlang = (dres.get('language') or '').strip().lower()
+                    dlang_raw = (dres.get('language') or '').strip().lower()
+                    dlang = normalize_lang_code(dlang_raw) or dlang_raw
                     if dlang:
                         detect_samples.append(dlang)
-                        log(f'detected language sample from chunk {si+1}: {dlang}')
+                        log(f'detected language sample from chunk {si+1}: {dlang_raw} -> {dlang}')
                 except Exception as de:
                     log('language detect probe failed: ' + safe_msg(de))
                 finally:
@@ -2012,8 +2088,9 @@ def generate_main():
                 for dl in detect_samples:
                     counts[dl] = counts.get(dl, 0) + 1
                 transcribe_lang = max(counts.items(), key=lambda kv: (kv[1], -list(counts.keys()).index(kv[0])))[0]
+                transcribe_lang = normalize_lang_code(transcribe_lang) or transcribe_lang
                 language = transcribe_lang
-                log('selected transcription language (majority): ' + transcribe_lang)
+                log('selected transcription language (majority): ' + str(transcribe_lang))
             else:
                 log('language detection unavailable; transcribing with auto-detect')
 
@@ -2023,7 +2100,7 @@ def generate_main():
             words.extend(t_res['words'])
             segs.extend(t_res['segs'])
             if not language:
-                language = t_res.get('language')
+                language = normalize_lang_code(t_res.get('language')) or t_res.get('language')
         if not segs:
             raise RuntimeError('No speech found in this video')
 

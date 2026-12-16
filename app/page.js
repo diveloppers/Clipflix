@@ -23,6 +23,27 @@ function fmtBytes(n) {
   return (v / (1024 * 1024 * 1024)).toFixed(2) + ' GB';
 }
 
+function friendlyErr(raw) {
+  const s = String(raw || '').trim();
+  if (!s) return 'Something went wrong. Please try again.';
+  const lower = s.toLowerCase();
+  if (lower.includes('unsupported language') || lower.includes('invalid language')) return 'The selected language was not supported. We fixed this — please retry.';
+  if (lower.includes('groq') && lower.includes('429')) return 'Transcription is busy right now. Please retry in a moment.';
+  if (lower.includes('groq') && lower.includes('401')) return 'Transcription key is invalid. Check GROQ_API_KEY.';
+  if (lower.includes('youtube blocked')) return 'YouTube blocked the cloud download. Use “Download on my phone” instead.';
+  if (lower.includes('not signed in')) return 'Your session expired. Please sign in again.';
+  if (lower.includes('another job is already running')) return 'Another job is already running. Wait for it to finish, then retry.';
+  if (lower.includes('missing groq_api_key')) return 'Missing GROQ_API_KEY in Vercel settings.';
+  if (lower.includes('missing openrouter') || lower.includes('deepseek_api_key')) return 'Missing AI key in Vercel settings (OPENROUTER_API_KEY or DEEPSEEK_API_KEY).';
+  if (lower.includes('no speech found')) return 'No speech was detected in this video.';
+  if (lower.includes('could not start cloud worker')) return 'Could not start the cloud worker. Please retry.';
+  // strip noisy detail suffix
+  const main = s.split(' | detail:')[0].trim();
+  // avoid dumping raw JSON blobs
+  if ((main.startsWith('{') || main.startsWith('[')) && main.length > 140) return 'Something went wrong while processing this project. Tap Show details on the project page.';
+  return main.length > 180 ? main.slice(0, 177) + '...' : main;
+}
+
 function Toasts({ items }) {
   return (
     <div className='toast-wrap'>
@@ -183,6 +204,25 @@ function Dashboard() {
   const activeCount = projects.filter((p) => !['done', 'failed', 'fetched'].includes(p.status)).length;
   const storageBytes = projects.reduce((n, p) => n + (p.source_blob_url && p.source_size ? Number(p.source_size) : 0), 0);
 
+  async function retryProject(p) {
+    try {
+      const lastJob = [...(p.jobs || [])].sort((a,b)=> (a.created_at < b.created_at ? 1 : -1))[0];
+      const stage = (lastJob && lastJob.type === 'fetch') ? 'fetch' : (!p.source_blob_url ? 'fetch' : 'generate');
+      const { data: j, error: je } = await supabase.from('jobs').insert({ project_id: p.id, type: stage === 'fetch' ? 'fetch' : 'process_video' }).select().single();
+      if (je) throw je;
+      if (stage === 'generate') {
+        await supabase.from('projects').update({ status: 'queued', error: null }).eq('id', p.id);
+      } else {
+        await supabase.from('projects').update({ status: 'queued', error: null }).eq('id', p.id);
+      }
+      toast(stage === 'fetch' ? 'Retrying fetch...' : 'Retrying generation...', 'success');
+      await startJob(p.id, j.id, stage);
+      await load();
+    } catch (e) {
+      toast(friendlyErr((e && e.message) || String(e)), 'error');
+    }
+  }
+
   async function doConfirm() {
     if (!confirm) return;
     setBusyAction(true);
@@ -234,9 +274,9 @@ function Dashboard() {
           </div>
         )}
 
-        {tab === 'home' && <HomeTab projects={recent} all={projects} loading={loading} onNew={() => setTab('new')} onSeeAll={() => setTab('library')} onDelete={(p) => setConfirm({ type: 'delete_project', project: p })} />}
+        {tab === 'home' && <HomeTab projects={recent} all={projects} loading={loading} onNew={() => setTab('new')} onSeeAll={() => setTab('library')} onDelete={(p) => setConfirm({ type: 'delete_project', project: p })} onRetry={retryProject} />}
         {tab === 'new' && <NewProjectTab toast={toast} onCreated={() => { setTab('library'); load(); }} onGoLibrary={() => setTab('library')} />}
-        {tab === 'library' && <LibraryTab projects={projects} loading={loading} onNew={() => setTab('new')} onDelete={(p) => setConfirm({ type: 'delete_project', project: p })} onDeleteFailed={() => setConfirm({ type: 'delete_failed' })} onFreeSpace={() => setConfirm({ type: 'free_space' })} storageBytes={storageBytes} />}
+        {tab === 'library' && <LibraryTab projects={projects} loading={loading} onNew={() => setTab('new')} onDelete={(p) => setConfirm({ type: 'delete_project', project: p })} onDeleteFailed={() => setConfirm({ type: 'delete_failed' })} onFreeSpace={() => setConfirm({ type: 'free_space' })} storageBytes={storageBytes} onRetry={retryProject} />}
 
       </main>
 
@@ -280,13 +320,14 @@ function ConfirmSheet({ title, body, confirmLabel, danger, onConfirm, onCancel, 
   );
 }
 
-function ProjectCard({ p, onDelete }) {
+function ProjectCard({ p, onDelete, onRetry }) {
   const clips = p.clips || [];
   const ready = clips.filter((c) => c.status === 'ready').length;
   const job = [...(p.jobs || [])].sort((a, b) => (a.created_at < b.created_at ? 1 : -1))[0];
   const prog = job ? (job.progress || 0) : 0;
   const active = !['done', 'failed', 'fetched'].includes(p.status);
   const isFetched = p.status === 'fetched';
+  const isFailed = p.status === 'failed';
   const resolution = (p.source_width && p.source_height) ? `${p.source_width}x${p.source_height}` : '';
   return (
     <div className='pcard' style={{ display: 'block' }}>
@@ -323,8 +364,12 @@ function ProjectCard({ p, onDelete }) {
         {active && <div className='bar'><div style={{ width: prog + '%' }} /></div>}
         <div style={{ marginTop: 10, display: 'flex', gap: 8, alignItems: 'center', flexWrap: 'wrap' }}>
           {isFetched && <Link href={'/project/' + p.id} className='btn small' style={{ textDecoration: 'none' }}>Generate clips</Link>}
+          {isFailed && onRetry && <button className='btn small' onClick={(e) => { e.preventDefault(); e.stopPropagation(); onRetry(p); }}>Retry</button>}
           {onDelete && <button className='btn ghost small' onClick={(e) => { e.preventDefault(); e.stopPropagation(); onDelete(p); }}>Delete</button>}
         </div>
+        {isFailed && p.error && (
+          <p className='tiny' style={{ marginTop: 8, color: '#f3a6a6', lineHeight: 1.4 }}>{friendlyErr(p.error)}</p>
+        )}
         {p.status === 'failed' && p.error && /Download on my phone/i.test(String(p.error)) && (
           <p className='tiny' style={{ marginTop: 8, color: '#f6c36a' }}>Cloud download blocked. Open project for the phone download command.</p>
         )}
@@ -358,7 +403,7 @@ function EmptyState({ title, body, action, onAction }) {
   );
 }
 
-function HomeTab({ projects, all, loading, onNew, onSeeAll, onDelete }) {
+function HomeTab({ projects, all, loading, onNew, onSeeAll, onDelete, onRetry }) {
   const done = all.filter((p) => p.status === 'done').length;
   const clips = all.reduce((n, p) => n + (p.clips || []).filter((c) => c.status === 'ready').length, 0);
   return (
@@ -386,12 +431,12 @@ function HomeTab({ projects, all, loading, onNew, onSeeAll, onDelete }) {
 
       {loading ? <SkeletonGrid n={4} /> :
         projects.length === 0 ? <EmptyState title='No projects yet' body='Create your first project and turn a long video into shorts.' action='Create a project' onAction={onNew} /> :
-        <div className='grid'>{projects.map((p) => <ProjectCard key={p.id} p={p} onDelete={onDelete} />)}</div>}
+        <div className='grid'>{projects.map((p) => <ProjectCard key={p.id} p={p} onDelete={onDelete} onRetry={onRetry} />)}</div>}
     </>
   );
 }
 
-function LibraryTab({ projects, loading, onNew, onDelete, onDeleteFailed, onFreeSpace, storageBytes }) {
+function LibraryTab({ projects, loading, onNew, onDelete, onDeleteFailed, onFreeSpace, storageBytes, onRetry }) {
   const failed = projects.filter((p) => p.status === 'failed').length;
   const used = Number(storageBytes || 0);
   const warn = used > 800 * 1024 * 1024;
@@ -421,7 +466,7 @@ function LibraryTab({ projects, loading, onNew, onDelete, onDeleteFailed, onFree
 
       {loading ? <SkeletonGrid n={6} /> :
         projects.length === 0 ? <EmptyState title='Your library is empty' body='Projects you create will show up here.' action='Create a project' onAction={onNew} /> :
-        <div className='grid'>{projects.map((p) => <ProjectCard key={p.id} p={p} onDelete={onDelete} />)}</div>}
+        <div className='grid'>{projects.map((p) => <ProjectCard key={p.id} p={p} onDelete={onDelete} onRetry={onRetry} />)}</div>}
     </>
   );
 }
