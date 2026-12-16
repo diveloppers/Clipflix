@@ -28,6 +28,22 @@ function fmtBytes(n) {
   if (v < 1024 * 1024 * 1024) return (v / (1024 * 1024)).toFixed(1) + ' MB';
   return (v / (1024 * 1024 * 1024)).toFixed(2) + ' GB';
 }
+function fmtEta(job) {
+  if (!job) return '';
+  const p = Math.max(0, Math.min(100, Number(job.progress) || 0));
+  if (p <= 0 || p >= 100) return '';
+  const start = new Date(job.created_at || job.updated_at || Date.now()).getTime();
+  if (!Number.isFinite(start)) return '';
+  const elapsed = (Date.now() - start) / 1000;
+  if (elapsed < 15) return 'Estimating time left...';
+  const total = elapsed * (100 / p);
+  const remaining = Math.max(0, total - elapsed);
+  if (!Number.isFinite(remaining)) return '';
+  if (remaining < 60) return 'About ' + Math.max(1, Math.round(remaining / 5) * 5) + 's left';
+  const mins = Math.ceil(remaining / 60);
+  if (mins === 1) return 'About 1 min left';
+  return 'About ' + mins + ' min left';
+}
 
 export default function ProjectPage() {
   const params = useParams();
@@ -233,7 +249,10 @@ export default function ProjectPage() {
               {job && project.status !== 'done' && project.status !== 'failed' && project.status !== 'fetched' && (
                 <div style={{ marginTop: 10 }}>
                   <div className='bar'><div style={{ width: (job.progress || 0) + '%' }} /></div>
-                  <div className='muted'>{job.stage || job.status} - {job.progress || 0}%</div>
+                  <div className='muted' style={{ display: 'flex', justifyContent: 'space-between', gap: 12, flexWrap: 'wrap' }}>
+                    <span>{job.stage || job.status} - {job.progress || 0}%</span>
+                    <span>{fmtEta(job)}</span>
+                  </div>
                 </div>
               )}
               {project.error && (

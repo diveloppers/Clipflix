@@ -4,24 +4,30 @@ Turn long videos into viral vertical shorts. Runs entirely on Vercel + Supabase,
 
 ## What it does
 - Add a video by **YouTube link**, **file upload**, or **direct video link**.
+- Prevents duplicate YouTube projects for the same account (offers to open the existing project).
+- Fetches/checks the source first, then generates clips on demand.
 - Downloads YouTube videos inside the Vercel Sandbox with `yt-dlp` (Python library, quality selectable: 720p / 1080p / 1440p / 4K).
-- Transcribes with Groq Whisper and saves timestamped transcript segments.
+- Transcribes with Groq Whisper and saves timestamped transcript segments (reused on reruns).
 - Uses AI to generate summary/chapters/topics and pick the best viral clip moments.
-- Scores clips (hook, emotion, completeness, shareability), renders vertical 9:16 clips with captions/hook overlay, and generates post copy.
-- Optional smart reframe (OpenCV face tracking) crops to follow the speaker; falls back to blurred background when no face is found.
+- Supports an optional AI query (e.g. “Funny moments”, “Key lessons”) to guide clip selection and insights.
+- Scores clips (hook, emotion, completeness, shareability), renders clips in selected formats (9:16, 1:1, 4:5, 16:9) with captions/hook overlay, and generates post copy.
+- Generates a thumbnail for each clip and supports sharing (Web Share API, with file share when supported).
+- Optional smart reframe (OpenCV face tracking) crops to follow the speaker for portrait/square formats; falls back to blurred background when no face is found.
+- Project/library management: delete projects, delete all failed projects, and free stored source space while keeping generated clips.
 
 ## How it works
 1. Add a video in the **New** tab (YouTube, Upload, or Link).
 2. **Fetch stage** (`/api/start`, stage `fetch`) downloads/checks the source and stores it in Vercel Blob. YouTube cloud fetch may be blocked; the phone helper is the reliable path.
-3. When the source is ready, choose options and tap **Generate clips**.
+3. When the source is ready, choose options (AI query, quality, clip length, output formats, caption/reframe options) and tap **Generate clips**.
 4. **Generate stage** (`/api/start`, stage `generate`) runs in a Vercel Sandbox (Python runtime):
    - downloads the stored source from Blob
    - extracts audio + transcribes (Groq Whisper) (reuses saved transcript on re-run)
    - generates insights (summary/chapters/topics)
-   - picks and scores clips with AI
-   - renders vertical clips (smart reframe or blurred background) with captions/hook overlay
-   - uploads clips to Supabase Storage
-5. The project page shows clips, transcript, insights, and activity in realtime.
+   - picks and scores clips with AI (guided by your AI query when provided)
+   - renders clips for each selected format (smart reframe/blur for 9:16/1:1/4:5; trim+captions for 16:9)
+   - uploads clips/thumbnails to Supabase Storage
+5. The project page shows clips, transcript, insights, and activity in realtime with specific progress and a time estimate while processing.
+6. Finished projects can be rerun with a new AI query; reruns reuse the stored source and transcript and only redo AI + rendering.
 
 ## Stack
 Next.js 15 (App Router), Supabase (Postgres, Auth, Realtime, Storage), Vercel Blob, Vercel Sandbox (Python), FFmpeg (imageio-ffmpeg), yt-dlp, OpenCV, Groq, DeepSeek/OpenRouter.

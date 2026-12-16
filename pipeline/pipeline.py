@@ -1615,7 +1615,7 @@ def generate_main():
             primary_path = None
             for fi, fmt in enumerate(output_formats):
                 pct = 65 + int(33 * (i + (fi / max(1, len(output_formats)))) / max(1, len(clips)))
-                step(pct, f"Rendering clip {i+1} of {len(clips)} ({fmt})", 'rendering')
+                step(pct, f"Rendering clip {i+1} of {len(clips)}, {fmt}", 'rendering')
                 safe_fmt = fmt.replace(':', 'x')
                 out = f'clip_{i}_{safe_fmt}.mp4'
                 render_clip(work_source, cs, ce, cw, c.get('hook') or '', options, out, i, subs_ok, fmt=fmt)
