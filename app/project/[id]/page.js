@@ -913,10 +913,19 @@ function InsightsTab({ project }) {
   );
 }
 
+function fmtMs(ms) {
+  const n = Number(ms || 0);
+  if (!Number.isFinite(n) || n <= 0) return '—';
+  if (n < 1000) return `${n} ms`;
+  if (n < 60000) return `${(n/1000).toFixed(1)} s`;
+  return `${(n/60000).toFixed(1)} min`;
+}
+
 function ActivityTab({ project, job }) {
   const logs = Array.isArray(project?.ai_logs) ? [...project.ai_logs].sort((a,b) => String(a.created_at || '').localeCompare(String(b.created_at || ''))) : [];
   const clips = Array.isArray(project?.clips) ? project.clips : [];
   const hasError = !!(project?.error || (job && job.error));
+  const timings = job?.timings || {};
 
   return (
     <div className='card'>
@@ -969,6 +978,29 @@ function ActivityTab({ project, job }) {
           </div>
         </div>
       </div>
+
+      {(timings && (timings.download_ms || timings.transcription_ms || timings.ai_ms || timings.fetch_download_ms || (timings.renders && timings.renders.length))) && (
+        <div style={{ marginTop: 16, padding: 12, background: '#111114', border: '1px solid #2a2a2f', borderRadius: 10 }}>
+          <h4 style={{ margin: '0 0 10px', fontSize: 14 }}>Timings</h4>
+          <div style={{ fontSize: 13, lineHeight: 1.8 }}>
+            {typeof timings.download_ms === 'number' && <div>Download (source): <b>{fmtMs(timings.download_ms)}</b></div>}
+            {typeof timings.fetch_download_ms === 'number' && <div>Fetch download (YouTube/URL): <b>{fmtMs(timings.fetch_download_ms)}</b></div>}
+            {typeof timings.fetch_upload_ms === 'number' && <div>Fetch upload (to storage): <b>{fmtMs(timings.fetch_upload_ms)}</b></div>}
+            {typeof timings.transcription_ms === 'number' && <div>Transcription: <b>{fmtMs(timings.transcription_ms)}{timings.transcription_reused ? ' (reused)' : ''}</b></div>}
+            {typeof timings.ai_ms === 'number' && <div>AI (insights + selection + post copy): <b>{fmtMs(timings.ai_ms)}</b></div>}
+            {Array.isArray(timings.renders) && timings.renders.length > 0 && (
+              <div style={{ marginTop: 8 }}>
+                <div style={{ fontWeight: 700, marginBottom: 4 }}>Renders per clip</div>
+                {timings.renders.map((r, idx) => (
+                  <div key={idx} className='tiny' style={{ paddingLeft: 8 }}>
+                    Clip {r.clip}: render {fmtMs(r.render_ms)}, upload {fmtMs(r.upload_ms)}
+                  </div>
+                ))}
+              </div>
+            )}
+          </div>
+        </div>
+      )}
 
       {hasError && (
         <div style={{ marginTop: 16 }}>

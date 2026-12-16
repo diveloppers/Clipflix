@@ -575,6 +575,7 @@ function NewProjectTab({ toast, onCreated, onGoLibrary }) {
   const [captionLanguage, setCaptionLanguage] = useState('original');
   const [busy, setBusy] = useState(false);
   const [pct, setPct] = useState(0);
+  const [uploadInfo, setUploadInfo] = useState('');
   const [err, setErr] = useState('');
   const [copied, setCopied] = useState(false);
 
@@ -626,16 +627,33 @@ function NewProjectTab({ toast, onCreated, onGoLibrary }) {
       if (sourceTab === 'upload') {
         if (!file) throw new Error('Pick a video file first.');
         const safe = file.name.replace(/[^a-zA-Z0-9._-]/g, '_');
+        const uploadStart = Date.now();
+        const uploadSize = file.size || 0;
+        setUploadInfo('');
         const blob = await upload('videos/' + safe, file, {
           access: 'public',
           handleUploadUrl: '/api/blob',
           clientPayload: session.access_token,
           multipart: true,
-          onUploadProgress: (p) => setPct(Math.round(p.percentage)),
+          onUploadProgress: (p) => {
+            const pctv = Math.round(p.percentage || 0);
+            setPct(pctv);
+            const elapsed = (Date.now() - uploadStart) / 1000;
+            if (elapsed > 0.8 && pctv > 0 && uploadSize > 0) {
+              const loaded = uploadSize * (pctv / 100);
+              const speed = loaded / elapsed;
+              const remain = Math.max(0, uploadSize - loaded);
+              const eta = speed > 0 ? remain / speed : 0;
+              const speedStr = speed > 1024 * 1024 ? (speed / (1024 * 1024)).toFixed(1) + ' MB/s' : (speed / 1024).toFixed(1) + ' KB/s';
+              const etaStr = eta > 60 ? Math.ceil(eta / 60) + ' min left' : Math.max(1, Math.round(eta)) + 's left';
+              setUploadInfo(`${speedStr}, ${etaStr}`);
+            }
+          },
         });
         src = blob.url;
         title = file.name;
         type = 'upload';
+        setUploadInfo('');
       } else if (sourceTab === 'youtube') {
         const v = yt.trim();
         if (!ytRe.test(v)) throw new Error('Paste a valid YouTube link (youtube.com or youtu.be).');
@@ -678,15 +696,24 @@ function NewProjectTab({ toast, onCreated, onGoLibrary }) {
         options,
         ai_query: aiQuery.trim() || null,
         output_formats: outputFormats,
+        ...(type === 'upload' ? { source_blob_url: src } : {}),
       }).select().single();
       if (error) throw error;
-      const { data: j, error: e2 } = await supabase.from('jobs').insert({ project_id: p.id, type: 'fetch' }).select().single();
-      if (e2) throw e2;
-
-      setFile(null); setYt(''); setLink(''); setPct(0);
-      toast('Project created. Fetching the video...', 'success');
-      onCreated && onCreated(p);
-      await startJob(p.id, j.id, 'fetch');
+      if (type === 'upload') {
+        const { data: j, error: e2 } = await supabase.from('jobs').insert({ project_id: p.id, type: 'process_video' }).select().single();
+        if (e2) throw e2;
+        setFile(null); setYt(''); setLink(''); setPct(0);
+        toast('Upload complete. Starting processing...', 'success');
+        onCreated && onCreated(p);
+        await startJob(p.id, j.id, 'generate');
+      } else {
+        const { data: j, error: e2 } = await supabase.from('jobs').insert({ project_id: p.id, type: 'fetch' }).select().single();
+        if (e2) throw e2;
+        setFile(null); setYt(''); setLink(''); setPct(0);
+        toast('Project created. Fetching the video...', 'success');
+        onCreated && onCreated(p);
+        await startJob(p.id, j.id, 'fetch');
+      }
     } catch (e) {
       const m = (e && e.message) || String(e);
       setErr(m);
@@ -901,7 +928,7 @@ function NewProjectTab({ toast, onCreated, onGoLibrary }) {
         <p className='muted' style={{ margin: 0 }}>Copy the command above and run it on your phone. No cloud fetch needed.</p>
       ) : (
         <button className='btn block' onClick={create} disabled={!canGo}>
-          {busy ? (pct > 0 && pct < 100 ? `Uploading ${pct}%` : 'Fetching video...') : 'Fetch video'}
+          {busy ? (pct > 0 && pct < 100 ? `Uploading ${pct}%${uploadInfo ? ' · ' + uploadInfo : ''}` : (sourceTab === 'upload' ? 'Starting processing...' : 'Fetching video...')) : (sourceTab === 'upload' ? 'Upload & generate' : 'Fetch video')}
         </button>
       )}
       {busy && pct > 0 && pct < 100 && <div className='bar'><div style={{ width: pct + '%' }} /></div>}
