@@ -4,6 +4,7 @@ import { useEffect, useState, useCallback, useRef } from 'react';
 import Link from 'next/link';
 import { upload } from '@vercel/blob/client';
 import { supabase } from '../lib/supabase';
+import { THEMES, DEFAULT_THEME, getStoredTheme, applyTheme, THEME_KEY } from '../lib/theme';
 
 function fmtDur(s) {
   const n = Math.max(0, Math.round(Number(s) || 0));
@@ -510,9 +511,17 @@ function LibraryTab({ projects, loading, onNew, onDelete, onDeleteFailed, onFree
 }
 function AccountTab({ projects, storageBytes, onSignOut }) {
   const [email, setEmail] = useState('');
+  const [theme, setTheme] = useState(DEFAULT_THEME);
   useEffect(() => {
     supabase.auth.getUser().then(({ data }) => setEmail(data?.user?.email || ''));
+    setTheme(getStoredTheme());
   }, []);
+
+  function pickTheme(id) {
+    const next = applyTheme(id);
+    setTheme(next);
+    try { window.localStorage.setItem(THEME_KEY, next); } catch {}
+  }
   const totalProjects = projects.length;
   const totalClips = projects.reduce((n, p) => n + (p.clips || []).filter((c) => c.status === 'ready').length, 0);
   const done = projects.filter((p) => p.status === 'done').length;
@@ -526,6 +535,19 @@ function AccountTab({ projects, storageBytes, onSignOut }) {
         <div style={{ marginTop: 14, padding: 14, background: '#101014', border: '1px solid var(--line)', borderRadius: 12 }}>
           <div className='tiny' style={{ marginBottom: 4 }}>Email</div>
           <div style={{ fontSize: 15, fontWeight: 700, wordBreak: 'break-word' }}>{email || '—'}</div>
+        </div>
+      </div>
+
+      <div className='card'>
+        <h3 className='section-title' style={{ marginBottom: 8 }}>Theme</h3>
+        <p className='muted' style={{ marginTop: 0 }}>Choose an accent color. It is saved on this device.</p>
+        <div className='theme-grid'>
+          {THEMES.map((t) => (
+            <button key={t.id} type='button' className={'theme-card' + (theme === t.id ? ' active' : '')} onClick={() => pickTheme(t.id)} aria-pressed={theme === t.id}>
+              <span className='theme-dot' style={{ background: t.accent }} />
+              <span>{t.label}</span>
+            </button>
+          ))}
         </div>
       </div>
 

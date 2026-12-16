@@ -156,6 +156,7 @@ export default function ProjectPage() {
       if (o.captionLanguage) setGenCaptionLang(o.captionLanguage);
       if (o.copyLanguage) setGenCopyLang(o.copyLanguage);
       if (o.outputType) setGenOutputType(o.outputType);
+      if (o.outputType === 'long_cut') setGenFormats(['16:9']);
       if (o.longLength) setGenLongLength(o.longLength);
       if (o.longMode) setGenLongMode(o.longMode);
     }
@@ -185,11 +186,13 @@ export default function ProjectPage() {
       const { data: j, error: je } = await supabase.from('jobs').insert({ project_id: project.id, type: stage === 'fetch' ? 'fetch' : 'process_video' }).select().single();
       if (je) throw je;
       if (stage === 'generate') {
+        const formatsToSave = genOutputType === 'long_cut' ? ['16:9'] : genFormats;
+        if (genOutputType === 'long_cut') setGenFormats(['16:9']);
         await supabase.from('projects').update({
           clip_length: genLen,
           quality: String(genQuality),
           ai_query: genQuery.trim() || null,
-          output_formats: genFormats,
+          output_formats: formatsToSave,
           options: { jumpCuts: genJumpCuts, hookOverlay: genHookOverlay, smartReframe: genSmartReframe, captionStyle: genCaptionStyle, language: genLanguage, captionLanguage: genCaptionLang, copyLanguage: genCopyLang, outputType: genOutputType, longLength: genLongLength, longMode: genLongMode },
           error: null,
         }).eq('id', project.id);
@@ -255,6 +258,7 @@ export default function ProjectPage() {
   }
 
   function toggleGenFormat(f) {
+    if (genOutputType === 'long_cut') return;
     setGenFormats((cur) => {
       if (cur.includes(f)) { const n = cur.filter(x => x !== f); return n.length ? n : cur; }
       return [...cur, f];
@@ -385,7 +389,7 @@ export default function ProjectPage() {
                 <div className='toggle-row' style={{ marginTop: 12, padding: '12px 0', borderTop: '1px solid #1f1f25', borderBottom: '1px solid #1f1f25' }}>
                   <div>
                     <div className='tlabel'>Long form (optional)</div>
-                    <div className='tdesc'>Make a 10–15 min cut. Defaults to 16:9. Off by default.</div>
+                    <div className='tdesc'>Make a 10–15 min cut in 16:9. Off by default.</div>
                     {project?.duration_seconds && project.duration_seconds < 600 && <div className='tiny' style={{ color: '#f6c36a', marginTop: 4 }}>Source is shorter than 10 minutes, so long form is unavailable.</div>}
                   </div>
                   <label className='switch'>
@@ -394,7 +398,7 @@ export default function ProjectPage() {
                       setGenOutputType(on ? 'long_cut' : 'shorts');
                       if (on) {
                         setGenLongLength('10-15');
-                        setGenFormats((cur) => (cur.length === 1 && cur[0] === '9:16' ? ['16:9'] : cur));
+                        setGenFormats(['16:9']);
                       }
                     }} />
                     <span className='slider' />
@@ -416,7 +420,7 @@ export default function ProjectPage() {
                         <option value='highlights_reel'>Highlights reel (stitched moments)</option>
                       </select>
                     </div>
-                    <p className='tiny' style={{ gridColumn: '1 / -1', margin: 0 }}>Long form is limited to 3 outputs per run. 16:9 is recommended. Files over 45 MB are stored in Blob.</p>
+                    <p className='tiny' style={{ gridColumn: '1 / -1', margin: 0 }}>Long form is 16:9 only, limited to 3 outputs per run, and lasts 10–15 min. Files over 45 MB are stored in Blob.</p>
                   </div>
                 ) : (
                   <>
@@ -434,7 +438,7 @@ export default function ProjectPage() {
                   <div className='format-grid'>
                     {formatOptions.map(([val, label]) => (
                       <label key={val} className={'format-card' + (genFormats.includes(val) ? ' active' : '')}>
-                        <input type='checkbox' checked={genFormats.includes(val)} onChange={() => toggleGenFormat(val)} />
+                        <input type='checkbox' checked={genFormats.includes(val)} disabled={genOutputType === 'long_cut' && val !== '16:9'} onChange={() => toggleGenFormat(val)} />
                         <span>{label}</span>
                       </label>
                     ))}
@@ -844,7 +848,7 @@ function TranscriptTab({ transcript, project }) {
           <div className='tiny' style={{ marginBottom: 4 }}>Context around {fmtClock(focus.start)}</div>
           <div style={{ fontSize: 14, lineHeight: 1.6 }}>
             {segs.filter((s) => Math.abs(s.start - focus.start) <= 45).map((s) => (
-              <span key={s.start + '-' + s.text.slice(0,10)} style={{ background: s === focus ? 'rgba(229,9,20,.2)' : 'transparent', padding: '2px 0' }}>{s.text} </span>
+              <span key={s.start + '-' + s.text.slice(0,10)} style={{ background: s === focus ? 'var(--accent-glow2)' : 'transparent', padding: '2px 0' }}>{s.text} </span>
             ))}
           </div>
           <button className='btn ghost small' style={{ marginTop: 8 }} onClick={() => setFocus(null)}>Close</button>
@@ -931,7 +935,9 @@ function fmtMs(ms) {
 function ActivityTab({ project, job }) {
   const logs = Array.isArray(project?.ai_logs) ? [...project.ai_logs].sort((a,b) => String(a.created_at || '').localeCompare(String(b.created_at || ''))) : [];
   const clips = Array.isArray(project?.clips) ? project.clips : [];
-  const hasError = !!(project?.error || (job && job.error));
+  const failedClips = clips.filter((c) => c.status === 'failed' && c.error);
+  const activityError = project?.error || job?.error || (failedClips[0] && failedClips[0].error) || '';
+  const hasError = !!activityError;
   const timings = job?.timings || {};
 
   return (
@@ -1013,15 +1019,29 @@ function ActivityTab({ project, job }) {
         <div style={{ marginTop: 16 }}>
           <h4 style={{ margin: '0 0 8px', fontSize: 14 }}>Error details</h4>
           <div className='err' style={{ padding: 12, background: '#1a1010', borderRadius: 10, border: '1px solid #3a1a1a' }}>
-            <div>{String(project?.error || job?.error || '').split(' | detail:')[0]}</div>
-            {String(project?.error || job?.error || '').includes(' | detail:') && (
+            <div>{String(activityError).split(' | detail:')[0]}</div>
+            {String(activityError).includes(' | detail:') && (
               <details style={{ marginTop: 6 }}>
                 <summary style={{ cursor: 'pointer' }}>Details</summary>
                 <div style={{ whiteSpace: 'pre-wrap', marginTop: 6, fontSize: 12, opacity: 0.9 }}>
-                  {String(project?.error || job?.error || '').split(' | detail:').slice(1).join(' | detail:')}
+                  {String(activityError).split(' | detail:').slice(1).join(' | detail:')}
                 </div>
               </details>
             )}
+          </div>
+        </div>
+      )}
+
+      {failedClips.length > 0 && (
+        <div style={{ marginTop: 16 }}>
+          <h4 style={{ margin: '0 0 8px', fontSize: 14 }}>Failed clips</h4>
+          <div style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
+            {failedClips.slice(-8).map((c) => (
+              <div key={c.id || c.start_seconds} style={{ padding: 10, background: '#1a1010', borderRadius: 8, border: '1px solid #3a1a1a' }}>
+                <div style={{ fontSize: 12, fontWeight: 700 }}>{c.title || 'Untitled clip'}</div>
+                <div className='tiny' style={{ marginTop: 4, whiteSpace: 'pre-wrap', wordBreak: 'break-word' }}>{String(c.error)}</div>
+              </div>
+            ))}
           </div>
         </div>
       )}

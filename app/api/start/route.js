@@ -1,10 +1,27 @@
 import { Sandbox } from '@vercel/sandbox';
+import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import { userClient, bearer } from '../../../lib/server';
 
 export const runtime = 'nodejs';
 export const maxDuration = 300;
+
+// Bundled caption fonts must be real font binaries. A downloaded HTML page or
+// a truncated file would make libass report "no usable font" in the pipeline.
+const BUNDLED_FONT_SHA256 = {
+  'Anton-Regular.ttf': 'a4ba3a92350ebb031da0cb47630ac49eb265082ca1bc0450442f4a83ab947cab',
+  'NotoSans-Bold.ttf': '1df075a380fc7cb898acf64c1f7b3b4dd780de3caa860178bf929de35817a913',
+  'NotoSansArabic-Bold.ttf': '4e5462d2e8be880317b9f49b5b2da109ddb6a3563d91cc604b67f3535832a555',
+};
+
+function isFontBinary(buf) {
+  const sig = buf.subarray(0, 4);
+  return sig.equals(Buffer.from([0x00, 0x01, 0x00, 0x00])) ||
+    sig.toString('ascii') === 'OTTO' ||
+    sig.toString('ascii') === 'ttcf' ||
+    sig.toString('ascii') === 'true';
+}
 
 export async function POST(req) {
   const token = bearer(req);
@@ -87,11 +104,21 @@ export async function POST(req) {
     const script = fs.readFileSync(path.join(process.cwd(), 'pipeline', 'pipeline.py'), 'utf8');
     const requirements = fs.readFileSync(path.join(process.cwd(), 'pipeline', 'requirements.txt'), 'utf8');
     const fontsDir = path.join(process.cwd(), 'pipeline', 'fonts');
+    const fontSha256 = {};
     const fontFiles = fs.existsSync(fontsDir)
-      ? fs.readdirSync(fontsDir).filter((n) => /\.(ttf|otf|ttc)$/i.test(n)).map((name) => ({
-          path: 'fonts/' + name,
-          content: fs.readFileSync(path.join(fontsDir, name)),
-        }))
+      ? fs.readdirSync(fontsDir).filter((n) => /\.(ttf|otf|ttc)$/i.test(n)).map((name) => {
+          const content = fs.readFileSync(path.join(fontsDir, name));
+          const sha256 = crypto.createHash('sha256').update(content).digest('hex');
+          if (content.length < 10000 || !isFontBinary(content)) {
+            throw new Error('Caption font is not a usable font binary: ' + name);
+          }
+          const expected = BUNDLED_FONT_SHA256[name];
+          if (expected && expected !== sha256) {
+            throw new Error('Caption font checksum mismatch: ' + name);
+          }
+          fontSha256[name] = sha256;
+          return { path: 'fonts/' + name, content };
+        })
       : [];
     if (!fontFiles.length) {
       console.warn('[start] No caption font files found in pipeline/fonts - captions will be disabled');
@@ -133,6 +160,7 @@ export async function POST(req) {
       ytCookies: process.env.YT_COOKIES || '',
       ytdlpProxy: process.env.YTDLP_PROXY || '',
       blobToken: process.env.BLOB_READ_WRITE_TOKEN || '',
+      fontSha256,
       jobType,
       stage: requestedStage,
       aiQuery: project.ai_query || '',
