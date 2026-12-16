@@ -9,7 +9,6 @@ import time
 import math
 import hashlib
 import threading
-import urllib.parse
 from pathlib import Path
 
 import requests
@@ -216,164 +215,71 @@ def head_info(url):
         log('HEAD check failed: ' + safe_msg(e))
         return {'content_type': '', 'size': None, 'status': 0}
 
-def blob_api_base():
-    return (os.environ.get('VERCEL_BLOB_API_URL') or 'https://vercel.com/api/blob').rstrip('/')
-
-def blob_headers(token, content_type=None):
-    # The read-write token is vercel_blob_rw_<storeId>_<secret>; the store id is
-    # required by the current Blob API for every control-plane request.
-    parts = str(token or '').split('_')
-    store_id = parts[2] if len(parts) > 2 else ''
-    headers = {
-        'authorization': 'Bearer ' + token,
-        'x-api-version': '13',
-        'x-vercel-blob-access': 'public',
-        'x-api-blob-request-id': store_id + ':' + str(int(time.time() * 1000)) + ':' + str(os.getpid()),
-    }
-    if store_id:
-        headers['x-vercel-blob-store-id'] = store_id
-    if content_type:
-        headers['x-content-type'] = content_type
-    return headers
-
-def blob_result(j, pathname):
-    url = j.get('url') if isinstance(j, dict) else None
-    if not url:
-        raise RuntimeError('Blob upload returned no URL: ' + str(j)[:300])
-    return {'url': url, 'pathname': (j.get('pathname') if isinstance(j, dict) else None) or pathname}
-
-def upload_to_blob(file_path, pathname, content_type='video/mp4'):
-    token = cfg.get('blobToken') or os.environ.get('BLOB_READ_WRITE_TOKEN') or ''
+def _ensure_blob_token():
+    token = cfg.get('blobToken') or os.environ.get('BLOB_READ_WRITE_TOKEN') or os.environ.get('VERCEL_BLOB_READ_WRITE_TOKEN') or ''
     if not token:
         raise RuntimeError('Missing BLOB_READ_WRITE_TOKEN for clip upload')
+    # Official vercel.blob SDK reads token from env by default.
+    os.environ.setdefault('BLOB_READ_WRITE_TOKEN', token)
+    os.environ.setdefault('VERCEL_BLOB_READ_WRITE_TOKEN', token)
+    return token
+
+
+def upload_to_blob(file_path, pathname, content_type='video/mp4'):
+    """Upload a local file to Vercel Blob using the official Python SDK (vercel.blob.sync).
+    Uses multipart upload for large files."""
+    if sys.version_info < (3, 10):
+        raise RuntimeError('Python 3.10+ is required for the Vercel Blob SDK (found ' + sys.version.split()[0] + ')')
+    _ensure_blob_token()
     size = os.path.getsize(file_path)
     log(f'uploading to blob: {pathname} ({size} bytes)')
 
-    # Prefer official Vercel Blob Python SDK (handles multipart for large files).
-    try:
-        import vercel_blob
-        # vercel_blob.put supports different signatures across versions.
-        # Try the common options-dict form first.
-        opts = {
-            'token': token,
-            'contentType': content_type or 'application/octet-stream',
-            'addRandomSuffix': True,
-            'allowOverwrite': False,
-            'access': 'public',
-        }
+    # Official SDK (sync API for this synchronous pipeline).
+    from vercel.blob import sync as blob
+
+    access = 'public'
+    ct = content_type or 'application/octet-stream'
+    multipart_threshold = 20 * 1024 * 1024  # 20MB
+
+    if size > multipart_threshold:
+        part_size = 8 * 1024 * 1024  # >=5MiB required except last part
+        with blob.multipart_upload_blob(
+            pathname,
+            access=access,
+            content_type=ct,
+            add_random_suffix=True,
+            allow_overwrite=False,
+        ) as upload:
+            with open(file_path, 'rb') as f:
+                part_number = 0
+                while True:
+                    chunk = f.read(part_size)
+                    if not chunk:
+                        break
+                    part_number += 1
+                    # last chunk may be smaller than 5MiB, which is allowed by SDK
+                    upload.upload_part(chunk, content_length=len(chunk))
+                    log(f'uploaded blob part {part_number} ({len(chunk)} bytes)')
+        result = upload.result
+    else:
         with open(file_path, 'rb') as f:
             data = f.read()
-        try:
-            res = vercel_blob.put(pathname, data, opts)
-        except TypeError:
-            # Older/newer signature variants
-            try:
-                res = vercel_blob.put(pathname, data, options=opts)
-            except TypeError:
-                res = vercel_blob.put(pathname, data)
-        if isinstance(res, dict):
-            return blob_result(res, pathname)
-        # Some versions return an object with attributes
-        if hasattr(res, '__dict__'):
-            return blob_result({k: v for k, v in res.__dict__.items() if not k.startswith('_')}, pathname)
-        # If it returned a URL string
-        if isinstance(res, str) and res.startswith('http'):
-            return {'url': res, 'pathname': pathname}
-        log('vercel_blob SDK returned unexpected type, falling back to REST: ' + str(type(res)))
-    except ImportError:
-        log('vercel_blob SDK not installed, using REST upload')
-    except Exception as e:
-        log('vercel_blob SDK upload failed, falling back to REST: ' + safe_msg(e))
+        result = blob.put_blob(
+            pathname,
+            data,
+            access=access,
+            content_type=ct,
+            add_random_suffix=True,
+            allow_overwrite=False,
+        )
 
-    # REST fallback
-    if size > 100 * 1024 * 1024:
-        try:
-            return upload_to_blob_multipart(file_path, pathname, content_type, token)
-        except Exception as e:
-            log('multipart upload failed, falling back to simple PUT: ' + safe_msg(e))
-            return upload_to_blob_simple(file_path, pathname, content_type, token)
-    return upload_to_blob_simple(file_path, pathname, content_type, token)
+    url = getattr(result, 'url', None) or (result.get('url') if isinstance(result, dict) else None)
+    stored_pathname = getattr(result, 'pathname', None) or (result.get('pathname') if isinstance(result, dict) else None) or pathname
+    if not url:
+        raise RuntimeError('Blob upload returned no URL')
+    log('blob upload complete: ' + str(url)[:120])
+    return {'url': url, 'pathname': stored_pathname}
 
-def upload_to_blob_simple(file_path, pathname, content_type, token):
-    url = blob_api_base() + '?' + urllib.parse.urlencode({'pathname': pathname})
-    headers = {
-        **blob_headers(token, content_type or 'application/octet-stream'),
-        'x-add-random-suffix': '1',
-        'x-allow-overwrite': '0',
-    }
-    with open(file_path, 'rb') as f:
-        r = requests.put(url, headers=headers, data=f, timeout=600)
-    if not r.ok:
-        raise RuntimeError('Blob upload failed: ' + str(r.status_code) + ' ' + r.text[:300])
-    return blob_result(r.json(), pathname)
-
-def upload_to_blob_multipart(file_path, pathname, content_type, token):
-    # Vercel Blob multipart: create -> upload parts -> complete, using the
-    # current x-mpu-* header names and /api/blob/mpu endpoint.
-    query = urllib.parse.urlencode({'pathname': pathname})
-    base = blob_api_base() + '/mpu?' + query
-    headers = blob_headers(token, content_type or 'application/octet-stream')
-    create_headers = {
-        **headers,
-        'x-mpu-action': 'create',
-        'x-add-random-suffix': '1',
-        'x-allow-overwrite': '0',
-    }
-    r = requests.post(base, headers=create_headers, timeout=60)
-    if not r.ok:
-        # Some projects cannot use multipart; a single PUT still works up to
-        # Vercel's body limit, so keep that as a real fallback.
-        log('mpu create failed, falling back to simple put: ' + r.text[:200])
-        return upload_to_blob_simple(file_path, pathname, content_type, token)
-    j = r.json() if r.text else {}
-    upload_id = j.get('uploadId')
-    key = j.get('key') or pathname
-    if not upload_id:
-        return upload_to_blob_simple(file_path, pathname, content_type, token)
-    part_size = 8 * 1024 * 1024
-    parts = []
-    part_number = 1
-    with open(file_path, 'rb') as f:
-        while True:
-            chunk = f.read(part_size)
-            if not chunk:
-                break
-            pr = requests.post(
-                base,
-                headers={
-                    **headers,
-                    'x-mpu-action': 'upload',
-                    'x-mpu-upload-id': upload_id,
-                    'x-mpu-part-number': str(part_number),
-                    'x-mpu-key': str(key),
-                },
-                data=chunk,
-                timeout=300,
-            )
-            if not pr.ok:
-                raise RuntimeError('Blob multipart upload failed part ' + str(part_number) + ': ' + pr.text[:300])
-            pj = pr.json() if pr.text else {}
-            etag = pj.get('etag') or pr.headers.get('etag') or pr.headers.get('ETag')
-            if not etag:
-                raise RuntimeError('Blob multipart upload part ' + str(part_number) + ' returned no etag: ' + pr.text[:200])
-            parts.append({'partNumber': part_number, 'etag': etag})
-            log(f'uploaded part {part_number}')
-            part_number += 1
-    cr = requests.post(
-        base,
-        headers={
-            **headers,
-            'content-type': 'application/json',
-            'x-mpu-action': 'complete',
-            'x-mpu-upload-id': upload_id,
-            'x-mpu-key': str(key),
-        },
-        json={'parts': parts},
-        timeout=120,
-    )
-    if not cr.ok:
-        raise RuntimeError('Blob multipart complete failed: ' + cr.text[:300])
-    return blob_result(cr.json() if cr.text else {}, key)
 
 def download_source_to_local(url, out='source.mp4'):
     # if it's a blob url or http url
