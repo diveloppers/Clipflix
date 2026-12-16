@@ -74,26 +74,41 @@ export default function ProjectPage() {
     if (!id) return;
     const { data, error } = await supabase
       .from('projects')
-      .select('*, jobs(*), clips(*), transcripts(*), ai_logs(*)')
+      .select('*, jobs(*), clips(*), ai_logs(*)')
       .eq('id', id)
       .maybeSingle();
-    if (error) setErr(error.message);
-    else {
-      setProject(data);
-      if (data) {
-        setGenQuality(String(data.quality || '1080'));
-        setGenLen(data.clip_length || '30-60');
-        setGenQuery(data.ai_query || '');
-        setGenFormats(Array.isArray(data.output_formats) && data.output_formats.length ? data.output_formats : ['9:16']);
-        const o = (data.options && typeof data.options === 'object') ? data.options : {};
-        if (typeof o.jumpCuts === 'boolean') setGenJumpCuts(o.jumpCuts);
-        if (typeof o.hookOverlay === 'boolean') setGenHookOverlay(o.hookOverlay);
-        if (typeof o.smartReframe === 'boolean') setGenSmartReframe(o.smartReframe);
-        if (o.captionStyle) setGenCaptionStyle(o.captionStyle);
-        if (o.language) setGenLanguage(o.language);
-        if (o.captionLanguage) setGenCaptionLang(o.captionLanguage);
-        if (o.copyLanguage) setGenCopyLang(o.copyLanguage);
-      }
+    if (error) {
+      setErr(error.message);
+      setLoading(false);
+      return;
+    }
+    // Load transcript separately (avoid huge words payload; handle object/array shape)
+    let transcript = null;
+    try {
+      const { data: t } = await supabase
+        .from('transcripts')
+        .select('id,project_id,language,segments,full_text,created_at')
+        .eq('project_id', id)
+        .maybeSingle();
+      transcript = t || null;
+    } catch {
+      transcript = null;
+    }
+    const merged = data ? { ...data, transcript } : data;
+    setProject(merged);
+    if (data) {
+      setGenQuality(String(data.quality || '1080'));
+      setGenLen(data.clip_length || '30-60');
+      setGenQuery(data.ai_query || '');
+      setGenFormats(Array.isArray(data.output_formats) && data.output_formats.length ? data.output_formats : ['9:16']);
+      const o = (data.options && typeof data.options === 'object') ? data.options : {};
+      if (typeof o.jumpCuts === 'boolean') setGenJumpCuts(o.jumpCuts);
+      if (typeof o.hookOverlay === 'boolean') setGenHookOverlay(o.hookOverlay);
+      if (typeof o.smartReframe === 'boolean') setGenSmartReframe(o.smartReframe);
+      if (o.captionStyle) setGenCaptionStyle(o.captionStyle);
+      if (o.language) setGenLanguage(o.language);
+      if (o.captionLanguage) setGenCaptionLang(o.captionLanguage);
+      if (o.copyLanguage) setGenCopyLang(o.copyLanguage);
     }
     setLoading(false);
   }, [id]);
@@ -199,7 +214,7 @@ export default function ProjectPage() {
 
   const job = project ? [...(project.jobs || [])].sort((a,b)=> (a.created_at < b.created_at ? 1 : -1))[0] : null;
   const clips = project ? [...(project.clips || [])].sort((a,b)=> (b.score || 0) - (a.score || 0)) : [];
-  const transcript = project ? (project.transcripts && project.transcripts[0] ? project.transcripts[0] : (Array.isArray(project.transcripts) ? project.transcripts[0] : null)) : null;
+  const transcript = project ? (project.transcript || (Array.isArray(project.transcripts) ? project.transcripts[0] : (project.transcripts && project.transcripts.id ? project.transcripts : null))) : null;
   const readyClips = clips.filter((c) => c.status === 'ready').length;
   const stuck = job && (job.status === 'queued' || (job.status === 'running' && Date.now() - new Date(job.updated_at).getTime() > 20 * 60 * 1000));
   const isFetched = project?.status === 'fetched';
@@ -681,16 +696,17 @@ function TranscriptTab({ transcript, project }) {
 
   if (!transcript) return <div className='empty'><div className='big'>📝</div><h3>No transcript yet</h3><p>The transcript will appear after the video is processed.</p></div>;
 
+  const hasSegments = segs.length > 0;
   return (
     <div className='card'>
       <div className='row' style={{ marginBottom: 12 }}>
         <div>
           <h3 style={{ margin: 0, fontSize: 18 }}>Transcript</h3>
-          <p className='muted' style={{ margin: '4px 0 0' }}>{segs.length} segments{transcript.language ? ` · ${transcript.language}` : ''}</p>
+          <p className='muted' style={{ margin: '4px 0 0' }}>{hasSegments ? `${segs.length} segments` : 'Full transcript'}{transcript.language ? ` · ${transcript.language}` : ''}</p>
         </div>
         <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
           <button className='btn ghost small' onClick={downloadTxt}>Download .txt</button>
-          <button className='btn ghost small' onClick={downloadSrt}>Download .srt</button>
+          <button className='btn ghost small' onClick={downloadSrt} disabled={!hasSegments}>Download .srt</button>
         </div>
       </div>
 
@@ -708,15 +724,21 @@ function TranscriptTab({ transcript, project }) {
         </div>
       )}
 
-      <div className='transcript-list'>
-        {filtered.length === 0 && <p className='muted'>No matching lines.</p>}
-        {filtered.map((s, i) => (
-          <div key={i + '-' + s.start} className='t-line' onClick={() => setFocus(s)}>
-            <div className='t-time'>{fmtClock(s.start)}</div>
-            <div className='t-text'>{s.text}</div>
-          </div>
-        ))}
-      </div>
+      {!hasSegments && transcript.full_text ? (
+        <div style={{ whiteSpace: 'pre-wrap', lineHeight: 1.7, fontSize: 14 }}>
+          {q.trim() ? (String(transcript.full_text).toLowerCase().includes(q.trim().toLowerCase()) ? transcript.full_text : 'No matching text.') : transcript.full_text}
+        </div>
+      ) : (
+        <div className='transcript-list'>
+          {filtered.length === 0 && <p className='muted'>No matching lines.</p>}
+          {filtered.map((s, i) => (
+            <div key={i + '-' + s.start} className='t-line' onClick={() => setFocus(s)}>
+              <div className='t-time'>{fmtClock(s.start)}</div>
+              <div className='t-text'>{s.text}</div>
+            </div>
+          ))}
+        </div>
+      )}
     </div>
   );
 }
