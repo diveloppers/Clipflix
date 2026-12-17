@@ -253,15 +253,23 @@ function Dashboard() {
   async function retryProject(p) {
     try {
       const lastJob = [...(p.jobs || [])].sort((a,b)=> (a.created_at < b.created_at ? 1 : -1))[0];
-      const stage = (lastJob && lastJob.type === 'fetch') ? 'fetch' : (!p.source_blob_url ? 'fetch' : 'generate');
-      const { data: j, error: je } = await supabase.from('jobs').insert({ project_id: p.id, type: stage === 'fetch' ? 'fetch' : 'process_video' }).select().single();
-      if (je) throw je;
-      if (stage === 'generate') {
-        await supabase.from('projects').update({ status: 'queued', error: null }).eq('id', p.id);
-      } else {
-        await supabase.from('projects').update({ status: 'queued', error: null }).eq('id', p.id);
+      const isStory = p.source_type === 'idea' || p?.options?.outputType === 'story' || lastJob?.type === 'story';
+      let stage = (lastJob && lastJob.type === 'fetch') ? 'fetch' : (!p.source_blob_url ? 'fetch' : 'generate');
+      if (isStory) {
+        const st = p.status;
+        const jstage = String(lastJob?.stage || '').toLowerCase();
+        const chs = p?.storyboard && Array.isArray(p.storyboard.chapters) ? p.storyboard.chapters : [];
+        if (st === 'storyboard_ready' || st === 'imaging' || jstage.includes('image')) stage = 'story_images';
+        else if (st === 'voicing' || st === 'rendering' || jstage.includes('voice') || jstage.includes('render') || jstage.includes('chapter')) stage = 'story_render';
+        else if (jstage.includes('script') || chs.some((c) => c && c.status === 'pending')) stage = 'story_script';
+        else if (p?.storyboard && Array.isArray(p.storyboard.scenes) && p.storyboard.scenes.length) stage = 'story_images';
+        else stage = 'story_script';
       }
-      toast(stage === 'fetch' ? 'Retrying fetch...' : 'Retrying generation...', 'success');
+      const jobType = stage === 'fetch' ? 'fetch' : (String(stage).startsWith('story_') ? 'story' : 'process_video');
+      const { data: j, error: je } = await supabase.from('jobs').insert({ project_id: p.id, type: jobType }).select().single();
+      if (je) throw je;
+      await supabase.from('projects').update({ status: 'queued', error: null }).eq('id', p.id);
+      toast(stage === 'fetch' ? 'Retrying fetch...' : (String(stage).startsWith('story_') ? 'Retrying story job...' : 'Retrying generation...'), 'success');
       await startJob(p.id, j.id, stage);
       await load();
     } catch (e) {
