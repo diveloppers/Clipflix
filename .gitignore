@@ -11,3 +11,4 @@ __pycache__/
 *.pyc
 .artifacts/
 *.mp4
+remotion-bundle/

@@ -1,23 +1,38 @@
 {
   "name": "clipflix",
-  "version": "0.2.0",
+  "version": "0.3.0",
   "private": true,
   "scripts": {
     "dev": "next dev",
     "lint": "eslint app lib tools --ext .js,.mjs",
-    "build": "npm run lint && node tools/audit-css.mjs --warn && next build",
+    "typecheck:remotion": "tsc -p remotion/tsconfig.json --noEmit",
+    "remotion:bundle": "remotion bundle remotion/index.ts --out-dir=remotion-bundle --public-dir=remotion/public --disable-git-source --log=error",
+    "build": "npm run lint && npm run typecheck:remotion && node tools/audit-css.mjs --warn && npm run remotion:bundle && next build",
     "start": "next start",
     "audit:css": "node tools/audit-css.mjs"
   },
   "dependencies": {
+    "@remotion/captions": "4.0.550",
+    "@remotion/cli": "4.0.550",
+    "@remotion/google-fonts": "4.0.550",
+    "@remotion/media-utils": "4.0.550",
+    "@remotion/player": "4.0.550",
+    "@remotion/renderer": "4.0.550",
+    "@remotion/vercel": "4.0.550",
     "@supabase/supabase-js": "^2.120.1",
     "@vercel/sandbox": "^1.0.0",
     "next": "15.5.9",
     "react": "19.1.2",
-    "react-dom": "19.1.2"
+    "react-dom": "19.1.2",
+    "remotion": "4.0.550",
+    "zod": "4.6.7"
   },
   "devDependencies": {
+    "@types/node": "^22.15.0",
+    "@types/react": "^19.1.2",
+    "@types/react-dom": "^19.1.2",
     "eslint": "^8.57.1",
-    "eslint-plugin-react": "^7.37.5"
+    "eslint-plugin-react": "^7.37.5",
+    "typescript": "^5.9.2"
   }
 }
