@@ -47,6 +47,7 @@ Next.js 15 (App Router), Supabase (Postgres, Auth, Realtime, Storage), Vercel Bl
    - `OPENROUTER_API_KEY` (required unless `DEEPSEEK_API_KEY` is set)
    - `DEEPSEEK_API_KEY` (optional, used first for LLM calls when set)
    - `DEEPSEEK_MODEL` (optional, default: `deepseek-chat`)
+   - `ELEVENLABS_API_KEY` (optional, enables ElevenLabs voiceover; set in Vercel only, never in browser/DB)
    - `OPENROUTER_MODELS` (optional, comma-separated model IDs override/fallback chain)
    - `YT_COOKIES` (optional, Netscape cookies.txt content for YouTube downloads)
    - `YTDLP_PROXY` (optional, proxy URL for YouTube downloads)
