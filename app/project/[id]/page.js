@@ -1333,7 +1333,7 @@ function DubOptionsPanel({ dubLangs, setDubLangs, dubVoices, setDubVoices, dubOr
       <label>Target languages (up to 3)</label>
       <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap', marginBottom: 10 }}>
         {DUB_LANG_OPTIONS.map(([code, name]) => (
-          <button key={code} type='button' className={'btn ghost small' + (dubLangs.includes(code) ? ' active' : '')} style={dubLangs.includes(code) ? { borderColor: '#fff', background: '#1a1a20' } : undefined} onClick={() => toggleLang(code)}>
+          <button key={code} type='button' className={'btn ghost small' + (dubLangs.includes(code) ? ' active' : '')} onClick={() => toggleLang(code)}>
             {name}
           </button>
         ))}
@@ -1616,7 +1616,7 @@ function ClipItem({ c, onToast }) {
       <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap', margin: '10px 0', alignItems: 'center' }}>
         <span className='tiny' style={{ fontWeight: 700 }}>Format:</span>
         {formats.map((f) => (
-          <button key={f} className={'btn ghost small' + (fmt === f ? ' active' : '')} style={fmt === f ? { borderColor: '#fff', background: '#1a1a20' } : undefined} onClick={() => setFmt(f)}>{f}</button>
+          <button key={f} className={'btn ghost small' + (fmt === f ? ' active' : '')} onClick={() => setFmt(f)}>{f}</button>
         ))}
         <span className='tiny'>{resolution || formatMeta[fmt] || ''}</span>
       </div>

@@ -825,7 +825,7 @@ function AnalyticsPage({ projects, loading, onBack }) {
         </div>
         {loading ? <div className='muted'>Loading...</div> : (
           <div className='stack'>
-            {[['Done', done, 'var(--ok)'], ['In progress', projects.filter(p => !['done','failed','fetched'].includes(p.status)).length, 'var(--accent)'], ['Fetched / ready to generate', projects.filter(p=>p.status==='fetched').length, '#60a5fa'], ['Failed', failed, 'var(--danger)']].map(([label, val, color]) => {
+            {[['Done', done, 'var(--ok)'], ['In progress', projects.filter(p => !['done','failed','fetched'].includes(p.status)).length, 'var(--accent)'], ['Fetched / ready to generate', projects.filter(p=>p.status==='fetched').length, 'var(--accent)'], ['Failed', failed, 'var(--danger)']].map(([label, val, color]) => {
               const pct = projects.length ? Math.round((val / projects.length) * 100) : 0;
               return (
                 <div key={label}>
