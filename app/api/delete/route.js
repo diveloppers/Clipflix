@@ -1,7 +1,7 @@
 import { userClient, bearer } from '../../../lib/server';
 import {
   collectDubRefsFromProject,
-  collectSourceParts,
+  collectFreeSpaceTargets,
   deleteFilesVerified,
   deleteProjectByFiles,
   previewProjectFiles,
@@ -112,19 +112,29 @@ export async function POST(req) {
     return Response.json({ ok: true, ...info });
   }
 
+  if (action === 'preview_free_space') {
+    const { data: clips } = await sb.from('clips').select('*').eq('project_id', projectId);
+    const targets = await collectFreeSpaceTargets(sb, user.id, project, clips || []);
+    return Response.json({ ok: true, fileCount: targets.fileCount, bytes: targets.bytes });
+  }
+
   if (action === 'free_space') {
     if (await runningJob(sb, projectId)) {
       return Response.json({ error: 'A job is still running for this project. Wait for it to finish before freeing space.' }, { status: 409 });
     }
-    // Free space deletes only the stored source parts; clips and transcript stay.
-    const map = {};
-    collectSourceParts(project, map, 'sources');
+    // Free space removes source parts in 'sources' plus working files
+    // (story_scenes, story_chapters, caches) in 'clips'. Final clips/outputs stay.
+    const { data: clips } = await sb.from('clips').select('*').eq('project_id', projectId);
+    const targets = await collectFreeSpaceTargets(sb, user.id, project, clips || []);
+    if (targets.sourceListError) {
+      return Response.json({ ok: false, filesDeleted: 0, bytesFreed: 0, failed: [{ bucket: 'sources', path: `${user.id}/${projectId}`, error: targets.sourceListError }], error: 'Could not list stored source files. Try again.' }, { status: 500 });
+    }
     const res = await deleteFilesVerified(sb, {
       userId: user.id,
       projectId,
-      buckets: ['sources'],
-      paths: { sources: [...(map.sources || [])] },
-      includeFolders: true,
+      buckets: ['sources', 'clips'],
+      paths: targets.paths,
+      includeFolders: ['sources'],
     });
     if (!res.ok) {
       return Response.json({
@@ -132,7 +142,7 @@ export async function POST(req) {
         filesDeleted: res.filesDeleted,
         bytesFreed: res.bytesFreed,
         failed: res.failed,
-        error: `${res.failed.length} source file${res.failed.length === 1 ? '' : 's'} could not be removed. Try again.`,
+        error: `${res.failed.length} file${res.failed.length === 1 ? '' : 's'} could not be removed. Try again.`,
       }, { status: 500 });
     }
     const { error } = await sb.from('projects')

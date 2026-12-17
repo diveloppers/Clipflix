@@ -130,6 +130,9 @@ export default function ProjectPage() {
   const [deleteResult, setDeleteResult] = useState(null);
   const [deleteError, setDeleteError] = useState('');
   const [deletePreview, setDeletePreview] = useState(null);
+  const [freePreview, setFreePreview] = useState(null);
+  const [freeResult, setFreeResult] = useState(null);
+  const [freeError, setFreeError] = useState('');
   const [genQuality, setGenQuality] = useState('1080');
   const [genLen, setGenLen] = useState('30-60');
   const [genMax, setGenMax] = useState(5);
@@ -296,6 +299,20 @@ export default function ProjectPage() {
     })();
     return () => { off = true; };
   }, [project?.id, confirmAction, deleteResult]);
+
+  useEffect(() => {
+    if (!project || confirmAction !== 'free_space') { setFreePreview(null); return; }
+    let off = false;
+    (async () => {
+      try {
+        const { data: { session } } = await supabase.auth.getSession();
+        const r = await fetch('/api/delete', { method: 'POST', headers: { 'Content-Type': 'application/json', Authorization: 'Bearer ' + (session?.access_token || '') }, body: JSON.stringify({ projectId: project.id, action: 'preview_free_space' }) });
+        const j = await r.json().catch(() => ({}));
+        if (!off && r.ok) setFreePreview({ fileCount: j.fileCount || 0, bytes: j.bytes || 0 });
+      } catch {}
+    })();
+    return () => { off = true; };
+  }, [project?.id, confirmAction]);
 
   useEffect(() => {
     if (!project?.id || project.status !== 'fetched') return;
@@ -512,17 +529,23 @@ export default function ProjectPage() {
 
   async function doFreeSpace() {
     if (!project) return;
-    setBusy(true); setErr('');
+    setBusy(true); setErr(''); setFreeError(''); setFreeResult(null);
     try {
       const { data: { session } } = await supabase.auth.getSession();
-      const r = await fetch('/api/delete', { method: 'POST', headers: { 'Content-Type': 'application/json', Authorization: 'Bearer ' + session.access_token }, body: JSON.stringify({ projectId: project.id, action: 'free_space' }) });
+      const r = await fetch('/api/delete', { method: 'POST', headers: { 'Content-Type': 'application/json', Authorization: 'Bearer ' + (session?.access_token || '') }, body: JSON.stringify({ projectId: project.id, action: 'free_space' }) });
       const j = await r.json().catch(() => ({}));
-      if (!r.ok) throw new Error(j.error || 'Free space failed');
-      showToast('Source video removed. Clips are still here.');
-      setConfirmAction(null);
+      if (!r.ok || !j.ok) {
+        const msg = j.error || 'Free space failed';
+        const extra = j.filesDeleted ? ` Removed ${j.filesDeleted} file${j.filesDeleted === 1 ? '' : 's'} first.` : '';
+        setFreeError(msg + extra);
+        setBusy(false);
+        return;
+      }
+      setFreeResult(j);
+      showToast(`Freed ${fmtBytes(j.bytesFreed) || '0 MB'} (${j.filesDeleted} file${j.filesDeleted === 1 ? '' : 's'})`);
       await load();
     } catch (e) {
-      setErr((e && e.message) || String(e));
+      setFreeError((e && e.message) || String(e));
     }
     setBusy(false);
   }
@@ -631,7 +654,7 @@ export default function ProjectPage() {
                 {project.status === 'failed' && !isLegacySource && project.source_type === 'youtube' && (
                   <span className='tiny' style={{ alignSelf: 'center' }}>Tip: use “Download on my phone” from the New project screen.</span>
                 )}
-                {hasSourceParts && <button className='btn ghost small' onClick={() => setConfirmAction('free_space')} disabled={busy}>Free space</button>}
+                {hasSourceParts && <button className='btn ghost small' onClick={() => { setFreeResult(null); setFreeError(''); setConfirmAction('free_space'); }} disabled={busy}>Free space</button>}
                 <button className='btn ghost small' onClick={() => { setDeleteResult(null); setDeleteError(''); setConfirmAction('delete'); }} disabled={busy}>Delete</button>
               </div>
             </div>
@@ -1297,13 +1320,24 @@ export default function ProjectPage() {
         )}
         {confirmAction === 'free_space' && (
           <ConfirmSheet
-            title='Free stored source video?'
-            body='This deletes the stored source video parts and working files (story scenes, chapters, caches) from Supabase Storage. Generated clips and finished outputs stay. Re-running will need the video uploaded again.'
-            confirmLabel='Free space'
-            danger
+            title={freeResult ? 'Space freed' : 'Free stored source video?'}
+            description={freeResult
+              ? `Freed ${fmtBytes(freeResult.bytesFreed) || '0 MB'} (${freeResult.filesDeleted} file${freeResult.filesDeleted === 1 ? '' : 's'}). Your clips and finished outputs are still here. Re-running will need the video uploaded again.`
+              : 'Deletes the stored source video parts and working files (story scenes, chapters, caches) from Supabase Storage. Your generated clips and finished outputs stay. Warning: re-running this project will need the video uploaded again.'}
+            fileCount={!freeResult && freePreview ? freePreview.fileCount : undefined}
+            bytes={!freeResult && freePreview ? freePreview.bytes : undefined}
+            confirmLabel={freeResult ? 'Done' : 'Free space'}
+            danger={!freeResult}
             busy={busy}
-            onConfirm={doFreeSpace}
-            onCancel={() => !busy && setConfirmAction(null)}
+            error={freeError}
+            onRetry={freeError ? doFreeSpace : undefined}
+            onConfirm={freeResult ? () => { setFreeResult(null); setConfirmAction(null); } : doFreeSpace}
+            onCancel={() => {
+              if (busy) return;
+              if (freeResult) { setFreeResult(null); }
+              setFreeError('');
+              setConfirmAction(null);
+            }}
           />
         )}
         {confirmAction && confirmAction.type === 'dub_full' && (
