@@ -1287,11 +1287,11 @@ function VideoModeCard({ mode, toast, voices, voicesLoading, voicesError, onRetr
 
   const needsRights = mode === 'story';
   const meta = {
-    captions: { title: 'Clips + Captions', desc: 'Best moments from your video with burned-in captions.' },
-    post: { title: 'Clips + Post Text', desc: 'Clips with titles and post copy, no captions.' },
-    voiceover: { title: 'Clips + AI Voiceover', desc: 'Clips with an AI narrator voiceover.' },
-    long: { title: 'Long Video', desc: 'One 10–15 minute cut from your video.' },
-    story: { title: 'Story Video', desc: 'Your video retold with AI pictures, voice and captions.' },
+    captions: { title: 'Clips + Captions', desc: 'Best moments from your video with burned-in captions.', icon: '💬' },
+    post: { title: 'Clips + Post Text', desc: 'Clips with titles and post copy, no captions.', icon: '📝' },
+    voiceover: { title: 'Clips + AI Voiceover', desc: 'Clips with an AI narrator voiceover.', icon: '🎙️' },
+    long: { title: 'Long Video', desc: 'One 10–15 minute cut from your video.', icon: '🎬' },
+    story: { title: 'Story Video', desc: 'Your video retold with AI pictures, voice and captions.', icon: '🖼️' },
   }[mode];
 
   async function start() {
@@ -1361,9 +1361,13 @@ function VideoModeCard({ mode, toast, voices, voicesLoading, voicesError, onRetr
 
   if (selectedMode === null) {
     return (
-      <button type='button' className='mode-card mode-card-btn' onClick={onOpen}>
-        <div className='mode-title'>{meta.title}</div>
-        <div className='mode-desc'>{meta.desc}</div>
+      <button type='button' className={'mode-card mode-card-btn' + (selectedMode === mode ? ' selected' : '')} onClick={onOpen} aria-label={meta.title + ': ' + meta.desc}>
+        <span className='mode-icon' aria-hidden='true'>{meta.icon}</span>
+        <span className='mode-text'>
+          <span className='mode-title'>{meta.title}</span>
+          <span className='mode-desc'>{meta.desc}</span>
+        </span>
+        <span className='mode-chev' aria-hidden='true'>›</span>
       </button>
     );
   }
@@ -1557,9 +1561,13 @@ function IdeaVideoCard({ toast, usage, voices, voicesLoading, voicesError, onRet
 
   if (selectedMode === null) {
     return (
-      <button type='button' className='mode-card mode-card-btn' onClick={onOpen}>
-        <div className='mode-title'>Create My Own Video</div>
-        <div className='mode-desc'>A new video from your topic or script. No upload needed.</div>
+      <button type='button' className={'mode-card mode-card-btn' + (selectedMode === 'idea' ? ' selected' : '')} onClick={onOpen} aria-label='Create My Own Video: A new video from your topic or script. No upload needed.'>
+        <span className='mode-icon' aria-hidden='true'>✨</span>
+        <span className='mode-text'>
+          <span className='mode-title'>Create My Own Video</span>
+          <span className='mode-desc'>A new video from your topic or script. No upload needed.</span>
+        </span>
+        <span className='mode-chev' aria-hidden='true'>›</span>
       </button>
     );
   }
