@@ -467,7 +467,7 @@ function HomeTab({ projects, all, loading, onNew, onSeeAll, onDelete, onRetry })
         <div style={{ display: 'flex', justifyContent: 'space-between', gap: 16, alignItems: 'flex-start', flexWrap: 'wrap' }}>
           <div>
             <div style={{ color: 'var(--muted)', fontSize: 13, fontWeight: 700, marginBottom: 6 }}>DASHBOARD</div>
-            <h1 style={{ margin: 0, fontSize: 30, lineHeight: 1.1, fontWeight: 900 }}>Make shorts that hit.</h1>
+            <h1 style={{ margin: 0, fontSize: 22, lineHeight: 1.15, fontWeight: 900 }}>Make shorts that hit.</h1>
             <p className='muted' style={{ marginTop: 8, marginBottom: 0, maxWidth: 520 }}>Drop a long video, get viral-ready clips with captions, scores, and post copy.</p>
           </div>
           <button className='btn' onClick={onNew}>+ New project</button>
