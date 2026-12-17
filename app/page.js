@@ -6,6 +6,8 @@ import { upload } from '@vercel/blob/client';
 import { supabase } from '../lib/supabase';
 import { THEMES, DEFAULT_THEME, getStoredTheme, applyTheme, THEME_KEY } from '../lib/theme';
 import { VoicePickerSheet } from './components/VoicePicker';
+import { CaptionFontPreviewBlock } from './components/CaptionPreview';
+import { CAPTION_FONT_OPTIONS, normalizeCaptionFont } from '../lib/captionFonts';
 import { PREMADE_VOICES, mergeVoices, getCachedVoiceList, fetchVoicesWithRetry, normalizeGender } from '../lib/voices';
 import { useBackLayer, backOne, pushSameLayerState } from '../lib/back';
 
@@ -855,6 +857,7 @@ function VideoModeCard({ mode, toast, voices, voicesLoading, voicesError, onRetr
   const [maxClips, setMaxClips] = useState(5);
   const [format, setFormat] = useState('9:16');
   const [captionSize, setCaptionSize] = useState('large');
+  const [captionFont, setCaptionFont] = useState('anton');
   const [copyLang, setCopyLang] = useState('same');
   const [longMode, setLongMode] = useState('best_segment');
   const [storyAngle, setStoryAngle] = useState('60s_story');
@@ -890,7 +893,7 @@ function VideoModeCard({ mode, toast, voices, voicesLoading, voicesError, onRetr
     try {
       const base = {
         jumpCuts: false, hookOverlay: mode === 'post' ? false : true, smartReframe: true,
-        captionStyle: 'bold', language: 'auto', captionLanguage: 'original', copyLanguage: mode === 'post' ? copyLang : 'same',
+        captionStyle: 'bold', captionFont: normalizeCaptionFont(captionFont), language: 'auto', captionLanguage: 'original', copyLanguage: mode === 'post' ? copyLang : 'same',
         outputType: 'shorts', captionSize,
         voiceover: { enabled: false, mode: 'auto', voiceId: '', voiceName: '', mix: 'duck', volume: 0.9, language: 'same', gender: 'all' },
       };
@@ -916,10 +919,10 @@ function VideoModeCard({ mode, toast, voices, voicesLoading, voicesError, onRetr
           artStyle, artStyleText: artStyleText || '', format: storyFormat || '9:16',
           captions: !!storyCaptions, voiceEnabled: !!voiceEnabled, voiceMode: voiceMode || 'auto',
           voiceId: voiceMode === 'manual' ? (voiceId || '') : '', voiceGender: voiceGender || 'all', ideaText: '',
-          captionSize: 'large', language: language || 'auto', rightsOk: true,
+          captionSize: 'large', captionFont: normalizeCaptionFont(captionFont), language: language || 'auto', rightsOk: true,
         };
         options = {
-          outputType: 'story', language: language || 'auto', captionSize: 'large', captionStyle: 'bold', hookOverlay: false,
+          outputType: 'story', language: language || 'auto', captionSize: 'large', captionFont: normalizeCaptionFont(captionFont), captionStyle: 'bold', hookOverlay: false,
           voiceover: { enabled: !!voiceEnabled, mode: voiceMode || 'auto', voiceId: voiceMode === 'manual' ? (voiceId || '') : '', voiceName: '', mix: 'replace', volume: 1.0, language: 'same', gender: voiceGender || 'all' },
           story, autoStartStage: 'story_script',
         };
@@ -976,14 +979,16 @@ function VideoModeCard({ mode, toast, voices, voicesLoading, voicesError, onRetr
             <OptionRow label='Format' value={labelFor(FORMAT_OPTIONS, format)} onClick={() => setSheet({ title: 'Format', options: FORMAT_OPTIONS, value: format, onSelect: setFormat })} />
             {mode === 'post' ? (
               <OptionRow label='Post text language' value={labelFor(POST_LANG_OPTIONS, copyLang)} onClick={() => setSheet({ title: 'Post text language', options: POST_LANG_OPTIONS, value: copyLang, onSelect: setCopyLang })} />
-            ) : (
+            ) : (<>
               <OptionRow label='Caption size' value={labelFor(CAPTION_SIZE_OPTIONS, captionSize)} onClick={() => setSheet({ title: 'Caption size', options: CAPTION_SIZE_OPTIONS, value: captionSize, onSelect: setCaptionSize })} />
-            )}
+              <OptionRow label='Font style' value={labelFor(CAPTION_FONT_OPTIONS, captionFont)} onClick={() => setSheet({ title: 'Font style', options: CAPTION_FONT_OPTIONS, value: captionFont, onSelect: setCaptionFont })} />
+            </>)}
             {mode === 'voiceover' && <OptionRow label='Voice' value={voiceLabel} onClick={openVoiceSheet} />}
           </>}
           {mode === 'long' && <>
             <OptionRow label='Length' value='10–15 minutes (one 16:9 cut)' onClick={() => setSheet({ title: 'Length', options: [['10-15', '10–15 minutes (one 16:9 cut)']], value: '10-15', onSelect: () => {} })} />
             <OptionRow label='Cut style' value={labelFor(LONG_MODE_OPTIONS, longMode)} onClick={() => setSheet({ title: 'Cut style', options: LONG_MODE_OPTIONS, value: longMode, onSelect: setLongMode })} />
+            <OptionRow label='Font style' value={labelFor(CAPTION_FONT_OPTIONS, captionFont)} onClick={() => setSheet({ title: 'Font style', options: CAPTION_FONT_OPTIONS, value: captionFont, onSelect: setCaptionFont })} />
           </>}
           {mode === 'story' && <>
             <OptionRow label='Story angle' value={labelFor(STORY_ANGLE_OPTIONS, storyAngle)} onClick={() => setSheet({ title: 'Story angle', options: STORY_ANGLE_OPTIONS, value: storyAngle, onSelect: setStoryAngle })} />
@@ -1005,11 +1010,22 @@ function VideoModeCard({ mode, toast, voices, voicesLoading, voicesError, onRetr
             )}
             <OptionRow label='Format' value={labelFor(FORMAT_OPTIONS, storyFormat)} onClick={() => setSheet({ title: 'Format', options: FORMAT_OPTIONS, value: storyFormat, onSelect: setStoryFormat })} />
             <OptionRow label='Captions' value={storyCaptions ? 'On' : 'Off'} onClick={() => setSheet({ title: 'Captions', options: [[true, 'On'], [false, 'Off']], value: storyCaptions, onSelect: (v) => setStoryCaptions(!!v) })} />
+            {storyCaptions && <OptionRow label='Font style' value={labelFor(CAPTION_FONT_OPTIONS, captionFont)} onClick={() => setSheet({ title: 'Font style', options: CAPTION_FONT_OPTIONS, value: captionFont, onSelect: setCaptionFont })} />}
             <OptionRow label='AI voiceover' value={voiceEnabled ? 'On' : 'Off'} onClick={() => setSheet({ title: 'AI voiceover', options: [[true, 'On'], [false, 'Off']], value: voiceEnabled, onSelect: (v) => setVoiceEnabled(!!v) })} />
             {voiceEnabled && <OptionRow label='Voice' value={voiceLabel} onClick={openVoiceSheet} />}
           </>}
         </div>
 
+        {mode !== 'post' && (mode !== 'story' || storyCaptions) && (
+          <div style={{ marginTop: 12 }}>
+            <CaptionFontPreviewBlock
+              fontId={captionFont}
+              size={captionSize}
+              styleName='bold'
+              format={mode === 'long' ? '16:9' : (mode === 'story' ? storyFormat : format)}
+            />
+          </div>
+        )}
         {mode === 'post' && <p className='tiny' style={{ marginTop: 6, marginBottom: 0 }}>Captions are off. Clips include titles and post copy.</p>}
         {mode === 'long' && <p className='tiny' style={{ marginTop: 6, marginBottom: 0 }}>Source must be at least 10 minutes.</p>}
         {mode === 'story' && <>
@@ -1061,6 +1077,7 @@ function IdeaVideoCard({ toast, usage, voices, voicesLoading, voicesError, onRet
   const [artStyle, setArtStyle] = useState('bold_cartoon');
   const [artStyleText, setArtStyleText] = useState('');
   const [captions, setCaptions] = useState(true);
+  const [captionFont, setCaptionFont] = useState('anton');
   const [voiceEnabled, setVoiceEnabled] = useState(true);
   const [voiceMode, setVoiceMode] = useState('auto');
   const [voiceId, setVoiceId] = useState('');
@@ -1088,10 +1105,10 @@ function IdeaVideoCard({ toast, usage, voices, voicesLoading, voicesError, onRet
         format: format || '9:16', captions: !!captions, voiceEnabled: !!voiceEnabled,
         voiceMode: voiceMode || 'auto', voiceId: voiceMode === 'manual' ? (voiceId || '') : '',
         voiceGender: voiceGender || 'all',
-        ideaText: ideaText.trim(), captionSize: 'large', language: language || 'auto',
+        ideaText: ideaText.trim(), captionSize: 'large', captionFont: normalizeCaptionFont(captionFont), language: language || 'auto',
       };
       const options = {
-        ideaText: ideaText.trim(), outputType: 'story', language: language || 'auto', captionSize: 'large',
+        ideaText: ideaText.trim(), outputType: 'story', language: language || 'auto', captionSize: 'large', captionFont: normalizeCaptionFont(captionFont),
         captionStyle: 'bold', hookOverlay: false,
         voiceover: { enabled: !!voiceEnabled, mode: voiceMode || 'auto', voiceId: voiceMode === 'manual' ? (voiceId || '') : '', voiceName: '', mix: 'replace', volume: 1.0, language: 'same', gender: voiceGender || 'all' },
         story,
@@ -1154,10 +1171,16 @@ function IdeaVideoCard({ toast, usage, voices, voicesLoading, voicesError, onRet
           <OptionRow label='Art style' value={labelFor(STYLE_OPTIONS, artStyle)} onClick={() => setSheet({ title: 'Art style', options: STYLE_OPTIONS, value: artStyle, onSelect: setArtStyle })} />
           {artStyle === 'custom' && <input value={artStyleText} onChange={(e) => setArtStyleText(e.target.value)} placeholder='e.g. cinematic 3D, pastel colors' />}
           <OptionRow label='Captions' value={captions ? 'On' : 'Off'} onClick={() => setSheet({ title: 'Captions', options: [[true, 'On'], [false, 'Off']], value: captions, onSelect: (v) => setCaptions(!!v) })} />
+          {captions && <OptionRow label='Font style' value={labelFor(CAPTION_FONT_OPTIONS, captionFont)} onClick={() => setSheet({ title: 'Font style', options: CAPTION_FONT_OPTIONS, value: captionFont, onSelect: setCaptionFont })} />}
           <OptionRow label='AI voiceover' value={voiceEnabled ? 'On (ElevenLabs)' : 'Off (captions only)'} onClick={() => setSheet({ title: 'AI voiceover', options: [[true, 'On (ElevenLabs)'], [false, 'Off (captions only)']], value: voiceEnabled, onSelect: (v) => setVoiceEnabled(!!v) })} />
           {voiceEnabled && <OptionRow label='Voice' value={voiceLabel} onClick={openVoiceSheet} />}
         </div>
 
+        {captions && (
+          <div style={{ marginTop: 12 }}>
+            <CaptionFontPreviewBlock fontId={captionFont} size='large' styleName='bold' format={format} />
+          </div>
+        )}
         {!voiceEnabled && <p className='tiny' style={{ marginTop: 6, marginBottom: 0 }}>Captions only: scenes use estimated durations and no ElevenLabs characters are used.</p>}
         {isLong && (
           <div style={{ marginTop: 10, padding: 10, background: '#101014', border: '1px solid #2a2a2f', borderRadius: 10 }}>

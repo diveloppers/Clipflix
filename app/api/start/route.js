@@ -11,8 +11,12 @@ export const maxDuration = 300;
 // a truncated file would make libass report "no usable font" in the pipeline.
 const BUNDLED_FONT_SHA256 = {
   'Anton-Regular.ttf': 'a4ba3a92350ebb031da0cb47630ac49eb265082ca1bc0450442f4a83ab947cab',
+  'Bangers-Regular.ttf': '4160a7311de9342674cce9160cde9fcbb30f48190397d86ff1b70b455af65824',
+  'BebasNeue-Regular.ttf': '08e4623805102d819f58601e46e345648846075e363b2ceb23313c2d1c83ec73',
+  'Montserrat-Bold.ttf': 'bc6e854971cea46b463be6f9eef4d9cd52f51cfc1fc0dd90c9d3e6483dc0ec61',
   'NotoSans-Bold.ttf': '1df075a380fc7cb898acf64c1f7b3b4dd780de3caa860178bf929de35817a913',
   'NotoSansArabic-Bold.ttf': '4e5462d2e8be880317b9f49b5b2da109ddb6a3563d91cc604b67f3535832a555',
+  'Poppins-Bold.ttf': '983676516167748b74de6f4771fb384c664fd913acb8b471122ecacf5da5ea6c',
 };
 
 function isFontBinary(buf) {

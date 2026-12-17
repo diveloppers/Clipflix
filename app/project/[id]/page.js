@@ -6,6 +6,8 @@ import { useParams } from 'next/navigation';
 import { supabase } from '../../../lib/supabase';
 import { parsePronunciationLines, pronunciationLines } from '../../../lib/narration';
 import { VoicePickerList, GenderFilter } from '../../components/VoicePicker';
+import { CaptionFontPreviewBlock } from '../../components/CaptionPreview';
+import { CAPTION_FONT_OPTIONS, normalizeCaptionFont } from '../../../lib/captionFonts';
 import { mergeVoices, getCachedVoiceList, fetchVoicesWithRetry, normalizeGender } from '../../../lib/voices';
 import { useBackLayer } from '../../../lib/back';
 
@@ -74,41 +76,6 @@ function Thumb({ src, alt = '' }) {
   return <img src={src} alt={alt} onError={() => setBad(true)} />;
 }
 
-function CaptionPreview({ size, styleName, format }) {
-  const fmt = format || '9:16';
-  const spec = fmt === '16:9' ? { w: 1920, h: 1080, ar: '16 / 9' } : fmt === '1:1' ? { w: 1080, h: 1080, ar: '1 / 1' } : fmt === '4:5' ? { w: 1080, h: 1350, ar: '4 / 5' } : { w: 1080, h: 1920, ar: '9 / 16' };
-  const portraitBase = { small: 72, medium: 96, large: 120, xl: 150 };
-  const landscapeBase = { small: 48, medium: 64, large: 80, xl: 100 };
-  const key = (size || 'large').toLowerCase();
-  let px;
-  if (spec.w > spec.h) {
-    px = (landscapeBase[key] || 80) * (spec.h / 1080);
-  } else {
-    px = (portraitBase[key] || 120) * (spec.h / 1920);
-    if (spec.w < 1080) px *= Math.pow(spec.w / 1080, 0.15);
-  }
-  px = Math.max(28, Math.round(px));
-  // scale to preview box width
-  const previewW = fmt === '16:9' ? 260 : 170;
-  const scale = previewW / spec.w;
-  const fontPx = Math.max(10, Math.round(px * scale));
-  const marginBottom = Math.round(spec.h * (spec.h > spec.w ? 0.22 : (spec.w === spec.h ? 0.18 : 0.12)) * scale);
-  const outline = Math.max(1, Math.round(fontPx * 0.08));
-  const color = styleName === 'minimal' ? '#FFFFFF' : '#FFFFFF';
-  const highlight = (styleName === 'bold' || !styleName) ? '#FFD400' : '#FFFFFF';
-  const boxStyle = { width: '100%', maxWidth: previewW, aspectRatio: spec.ar, margin: '0 auto', border: '1px solid #333', borderRadius: 16, background: 'linear-gradient(180deg,#2a2a2f,#101013)', position: 'relative', overflow: 'hidden' };
-  const safeStyle = spec.h > spec.w ? { position: 'absolute', left: 0, right: 0, bottom: 0, height: '16%', background: 'linear-gradient(180deg,transparent,rgba(255,80,80,.10))' } : null;
-  const textStyle = { position: 'absolute', left: '8%', right: '8%', bottom: marginBottom, textAlign: 'center', fontWeight: 900, lineHeight: 1.15, fontSize: fontPx, color, textShadow: `0 ${Math.max(1,Math.round(outline/2))}px 0 rgba(0,0,0,.9), 0 0 ${Math.max(2,outline)}px rgba(0,0,0,.75)`, letterSpacing: 0.2, wordBreak: 'break-word' };
-  const sample = fmt === '16:9' ? (<>THIS IS <span style={{ color: highlight }}>YOUR</span> CAPTION</>) : (<>THIS IS<br /><span style={{ color: highlight }}>YOUR</span> CAPTION</>);
-  return (
-    <div style={boxStyle} aria-label='Caption preview'>
-      <div style={{ position: 'absolute', inset: 0, opacity: 0.25, background: 'radial-gradient(circle at 50% 35%, #666, transparent 55%)' }} />
-      <div style={textStyle}>{sample}</div>
-      {safeStyle && <div style={safeStyle} />}
-    </div>
-  );
-}
-
 function fmtEta(job) {
   if (!job) return '';
   const p = Math.max(0, Math.min(100, Number(job.progress) || 0));
@@ -164,6 +131,7 @@ export default function ProjectPage() {
   const [genHookOverlay, setGenHookOverlay] = useState(true);
   const [genSmartReframe, setGenSmartReframe] = useState(true);
   const [genCaptionStyle, setGenCaptionStyle] = useState('bold');
+  const [genCaptionFont, setGenCaptionFont] = useState('anton');
   const [genLanguage, setGenLanguage] = useState('auto');
   const [genCaptionLang, setGenCaptionLang] = useState('original');
   const [genCopyLang, setGenCopyLang] = useState('same');
@@ -258,6 +226,8 @@ export default function ProjectPage() {
       if (typeof o.hookOverlay === 'boolean') setGenHookOverlay(o.hookOverlay);
       if (typeof o.smartReframe === 'boolean') setGenSmartReframe(o.smartReframe);
       if (o.captionStyle) setGenCaptionStyle(o.captionStyle);
+      if (o.captionFont) setGenCaptionFont(normalizeCaptionFont(o.captionFont));
+      else if (o.story && o.story.captionFont) setGenCaptionFont(normalizeCaptionFont(o.story.captionFont));
       if (o.language) setGenLanguage(o.language);
       if (o.captionLanguage) setGenCaptionLang(o.captionLanguage);
       if (o.copyLanguage) setGenCopyLang(o.copyLanguage);
@@ -380,7 +350,7 @@ export default function ProjectPage() {
           quality: String(genQuality),
           ai_query: genQuery.trim() || null,
           output_formats: formatsToSave,
-          options: { jumpCuts: genJumpCuts, hookOverlay: genHookOverlay, smartReframe: genSmartReframe, captionStyle: genCaptionStyle, language: genLanguage, captionLanguage: genCaptionLang, copyLanguage: genCopyLang, outputType: genOutputType, longLength: genLongLength, longMode: genLongMode, maxClips: Number(genMax) || 5, captionSize: genCaptionSize, captions: genCaptions, voiceover: { ...genVoiceover, selectedVoiceId: undefined, selectedVoiceName: undefined, reason: undefined }, voiceoverOnly, dub: { ...(project?.options?.dub || {}), ...dubCfg } },
+          options: { jumpCuts: genJumpCuts, hookOverlay: genHookOverlay, smartReframe: genSmartReframe, captionStyle: genCaptionStyle, captionFont: normalizeCaptionFont(genCaptionFont), language: genLanguage, captionLanguage: genCaptionLang, copyLanguage: genCopyLang, outputType: genOutputType, longLength: genLongLength, longMode: genLongMode, maxClips: Number(genMax) || 5, captionSize: genCaptionSize, captions: genCaptions, voiceover: { ...genVoiceover, selectedVoiceId: undefined, selectedVoiceName: undefined, reason: undefined }, voiceoverOnly, dub: { ...(project?.options?.dub || {}), ...dubCfg } },
           error: null,
         }).eq('id', project.id);
       } else if (stage === 'story_script') {
@@ -400,6 +370,7 @@ export default function ProjectPage() {
           voiceGender: storyVoiceGender || 'all',
           ideaText: storyIdeaText || '',
           captionSize: genCaptionSize || 'large',
+          captionFont: normalizeCaptionFont(genCaptionFont),
           language: genLanguage || 'auto',
           voiceEnabled: !!storyVoiceEnabled,
           rightsOk: !!storyRightsOk,
@@ -408,7 +379,7 @@ export default function ProjectPage() {
           quality: String(genQuality),
           ai_query: genQuery.trim() || null,
           output_formats: [storyFormat || '9:16'],
-          options: { ...(project?.options || {}), outputType: 'story', language: genLanguage, captionSize: genCaptionSize, captionStyle: genCaptionStyle, hookOverlay: genHookOverlay, voiceover: { enabled: !!storyVoiceEnabled, mode: storyVoiceMode || 'auto', voiceId: storyVoiceMode === 'manual' ? (storyVoiceId || '') : '', voiceName: '', mix: 'replace', volume: 1.0, language: 'same', gender: storyVoiceGender || 'all' }, story: storyOpts },
+          options: { ...(project?.options || {}), outputType: 'story', language: genLanguage, captionSize: genCaptionSize, captionStyle: genCaptionStyle, captionFont: normalizeCaptionFont(genCaptionFont), hookOverlay: genHookOverlay, voiceover: { enabled: !!storyVoiceEnabled, mode: storyVoiceMode || 'auto', voiceId: storyVoiceMode === 'manual' ? (storyVoiceId || '') : '', voiceName: '', mix: 'replace', volume: 1.0, language: 'same', gender: storyVoiceGender || 'all' }, story: storyOpts },
           error: null,
         }).eq('id', project.id);
       } else if (String(stage).startsWith('story_')) {
@@ -427,13 +398,14 @@ export default function ProjectPage() {
           voiceGender: storyVoiceGender || 'all',
           ideaText: storyIdeaText || (project?.options?.story?.ideaText || ''),
           captionSize: genCaptionSize || 'large',
+          captionFont: normalizeCaptionFont(genCaptionFont),
           language: genLanguage || 'auto',
           voiceEnabled: !!storyVoiceEnabled,
           rightsOk: !!storyRightsOk,
         };
         await supabase.from('projects').update({
           output_formats: [storyFormat || '9:16'],
-          options: { ...(project?.options || {}), outputType: 'story', language: genLanguage, captionSize: genCaptionSize, captionStyle: genCaptionStyle, hookOverlay: genHookOverlay, voiceover: { enabled: !!storyVoiceEnabled, mode: storyVoiceMode || 'auto', voiceId: storyVoiceMode === 'manual' ? (storyVoiceId || '') : '', voiceName: (project?.options?.voiceover?.voiceName || ''), mix: 'replace', volume: 1.0, language: 'same', gender: storyVoiceGender || 'all' }, story: storyOpts },
+          options: { ...(project?.options || {}), outputType: 'story', language: genLanguage, captionSize: genCaptionSize, captionStyle: genCaptionStyle, captionFont: normalizeCaptionFont(genCaptionFont), hookOverlay: genHookOverlay, voiceover: { enabled: !!storyVoiceEnabled, mode: storyVoiceMode || 'auto', voiceId: storyVoiceMode === 'manual' ? (storyVoiceId || '') : '', voiceName: (project?.options?.voiceover?.voiceName || ''), mix: 'replace', volume: 1.0, language: 'same', gender: storyVoiceGender || 'all' }, story: storyOpts },
           error: null,
         }).eq('id', project.id);
       } else {
@@ -806,7 +778,20 @@ export default function ProjectPage() {
                           <option value='off'>Off</option>
                         </select>
                       </div>
+                      {storyCaptions && (
+                        <div>
+                          <label>Caption font style</label>
+                          <select value={normalizeCaptionFont(genCaptionFont)} onChange={(e) => setGenCaptionFont(e.target.value)}>
+                            {CAPTION_FONT_OPTIONS.map(([v, l]) => <option key={v} value={v}>{l}</option>)}
+                          </select>
+                        </div>
+                      )}
                     </div>
+                    {storyCaptions && (
+                      <div style={{ marginTop: 10 }}>
+                        <CaptionFontPreviewBlock fontId={genCaptionFont} size={genCaptionSize} styleName={genCaptionStyle} format={storyFormat} />
+                      </div>
+                    )}
 
                     <div className='card soft' style={{ marginTop: 14, padding: 14, marginBottom: 0 }}>
                       <div className='toggle-row' style={{ paddingTop: 0, borderTop: 0, marginBottom: 8 }}>
@@ -1031,8 +1016,14 @@ export default function ProjectPage() {
                     <p className='tiny' style={{ marginTop: 6 }}>Controls how big captions look on the video. Large is best for most clips.</p>
                   </div>
                   <div>
-                    <label>Preview</label>
-                    <CaptionPreview size={genCaptionSize} styleName={genCaptionStyle} format={(genFormats && genFormats[0]) || '9:16'} />
+                    <label>Caption font style</label>
+                    <select value={normalizeCaptionFont(genCaptionFont)} onChange={(e) => setGenCaptionFont(e.target.value)}>
+                      {CAPTION_FONT_OPTIONS.map(([v, l]) => <option key={v} value={v}>{l}</option>)}
+                    </select>
+                    <p className='tiny' style={{ marginTop: 6 }}>Used for burned-in captions, including dub captions when enabled.</p>
+                  </div>
+                  <div style={{ gridColumn: '1 / -1' }}>
+                    <CaptionFontPreviewBlock fontId={genCaptionFont} size={genCaptionSize} styleName={genCaptionStyle} format={(genFormats && genFormats[0]) || '9:16'} />
                   </div>
                 </div>
                 {genOutputType !== 'dub' && <div className='card soft' style={{ marginTop: 14, padding: 14, marginBottom: 0 }}>

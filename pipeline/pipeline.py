@@ -1803,7 +1803,33 @@ BUNDLED_FONT_FILES = {
     'latin': 'NotoSans-Bold.ttf',
     'arabic': 'NotoSansArabic-Bold.ttf',
     'latin_display': 'Anton-Regular.ttf',
+    'montserrat': 'Montserrat-Bold.ttf',
+    'poppins': 'Poppins-Bold.ttf',
+    'bebas_neue': 'BebasNeue-Regular.ttf',
+    'bangers': 'Bangers-Regular.ttf',
 }
+
+CAPTION_FONT_FILES = {
+    'anton': 'Anton-Regular.ttf',
+    'montserrat': 'Montserrat-Bold.ttf',
+    'poppins': 'Poppins-Bold.ttf',
+    'bebas_neue': 'BebasNeue-Regular.ttf',
+    'bangers': 'Bangers-Regular.ttf',
+    'noto_sans': 'NotoSans-Bold.ttf',
+}
+
+CAPTION_FONT_ALIASES = {
+    'anton': 'anton', 'anton-regular': 'anton',
+    'montserrat': 'montserrat',
+    'poppins': 'poppins',
+    'bebas': 'bebas_neue', 'bebas_neue': 'bebas_neue', 'bebas neue': 'bebas_neue',
+    'bangers': 'bangers',
+    'noto': 'noto_sans', 'noto_sans': 'noto_sans', 'noto sans': 'noto_sans',
+}
+
+def normalize_caption_font(value):
+    key = str(value or '').strip().lower()
+    return CAPTION_FONT_ALIASES.get(key, '')
 # Extra script -> (filename, download_url) for on-demand download
 NOTO_FONT_SOURCES = {
     'hebrew': ('NotoSansHebrew-Bold.ttf', 'https://raw.githubusercontent.com/notofonts/notofonts.github.io/main/fonts/NotoSansHebrew/hinted/ttf/NotoSansHebrew-Bold.ttf'),
@@ -1828,15 +1854,23 @@ CJK_FONT_SOURCES = {
 
 BUNDLED_FONT_SHA256 = {
     'Anton-Regular.ttf': 'a4ba3a92350ebb031da0cb47630ac49eb265082ca1bc0450442f4a83ab947cab',
+    'Bangers-Regular.ttf': '4160a7311de9342674cce9160cde9fcbb30f48190397d86ff1b70b455af65824',
+    'BebasNeue-Regular.ttf': '08e4623805102d819f58601e46e345648846075e363b2ceb23313c2d1c83ec73',
+    'Montserrat-Bold.ttf': 'bc6e854971cea46b463be6f9eef4d9cd52f51cfc1fc0dd90c9d3e6483dc0ec61',
     'NotoSans-Bold.ttf': '1df075a380fc7cb898acf64c1f7b3b4dd780de3caa860178bf929de35817a913',
     'NotoSansArabic-Bold.ttf': '4e5462d2e8be880317b9f49b5b2da109ddb6a3563d91cc604b67f3535832a555',
+    'Poppins-Bold.ttf': '983676516167748b74de6f4771fb384c664fd913acb8b471122ecacf5da5ea6c',
 }
 # The name in the font's name table is what libass matches. Filenames such as
 # NotoSans-Bold.ttf must never be used as the ASS font family.
 BUNDLED_FONT_FAMILIES = {
     'Anton-Regular.ttf': 'Anton',
+    'Bangers-Regular.ttf': 'Bangers',
+    'BebasNeue-Regular.ttf': 'Bebas Neue',
+    'Montserrat-Bold.ttf': 'Montserrat',
     'NotoSans-Bold.ttf': 'Noto Sans',
     'NotoSansArabic-Bold.ttf': 'Noto Sans Arabic',
+    'Poppins-Bold.ttf': 'Poppins',
 }
 FONT_SHA256 = {**BUNDLED_FONT_SHA256, **(cfg.get('fontSha256') or {})}
 _FONT_FAMILY_CACHE = {}
@@ -2053,6 +2087,15 @@ def resolve_font_for_script(script, style='bold'):
 def caption_font_for_text(text, options):
     script = detect_script(text)
     style = (options or {}).get('captionStyle') or 'bold'
+    font_choice = normalize_caption_font((options or {}).get('captionFont'))
+    # User-selected display fonts are Latin-only. Arabic and any other
+    # non-Latin/unsupported script falls through to the bundled Noto fonts.
+    if script == 'latin' and font_choice:
+        fname = CAPTION_FONT_FILES.get(font_choice)
+        if fname:
+            p = ensure_font_file(fname)
+            if p and font_file_valid(p):
+                return {'script': script, 'font_path': p, 'family': font_family_name(p), 'rtl': False, 'font_choice': font_choice}
     font_path, family = resolve_font_for_script(script, style)
     # if no font found for non-latin, try Latin Noto as last resort only for latin
     if not family and script == 'latin':
@@ -4763,9 +4806,12 @@ def run_dub_main():
 
         if burn_captions:
             # burn subs (requires re-encode video) - warn in UI but support
-            # use subtitles filter; need escaped path
+            # use subtitles filter with the selected caption font (Noto fallback for non-Latin)
             sub_arg = srt_path.replace('\\', '\\\\').replace(':', '\\:').replace("'", "\\'")
-            vf = f"subtitles='{sub_arg}'"
+            dub_sample = ' '.join(str(x.get('t') or '') for x in final_subs)
+            dub_font = caption_font_for_text(dub_sample, options).get('family') or 'Noto Sans'
+            dub_font = dub_font.replace("'", '').replace(':', '')
+            vf = f"subtitles='{sub_arg}':fontsdir={fonts_dir_arg()}:force_style='FontName={dub_font}'"
             cmd = [ffmpeg_bin(), '-y', '-i', render_source, '-i', final_audio, '-vf', vf,
                    '-map', '0:v:0', '-map', '1:a:0', '-c:v', 'libx264', '-preset', 'superfast', '-crf', '23',
                    '-c:a', 'aac', '-b:a', '128k', '-shortest', '-movflags', '+faststart', out_mp4]
@@ -7209,8 +7255,11 @@ def story_make_kenburns(image_path, out_path, duration, fmt, idx):
     return out_path
 
 
-def story_build_ass(scenes_with_dur, fmt, caption_size='large'):
+def story_build_ass(scenes_with_dur, fmt, caption_size='large', options=None):
     # simple ASS captions: one narration per scene timed to scene window
+    sample_text = ' '.join(str(sc.get('narration') or '') for sc in (scenes_with_dur or []))
+    font_info = caption_font_for_text(sample_text, options or {})
+    font_family = font_info.get('family') or 'Noto Sans'
     if fmt == '16:9':
         W,H = 1920,1080
         base = {'small': 40, 'medium': 54, 'large': 68, 'xl': 86}.get(caption_size, 68)
@@ -7246,7 +7295,7 @@ ScaledBorderAndShadow: yes
 
 [V4+ Styles]
 Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding
-Style: Default,Noto Sans,{base},&H00FFFFFF,&H0000D7FF,&H00000000,&H80000000,-1,0,0,0,100,100,0,0,1,4,1,2,60,60,{margin_v},1
+Style: Default,{font_family},{base},&H00FFFFFF,&H0000D7FF,&H00000000,&H80000000,0,0,0,0,100,100,0,0,1,4,1,2,60,60,{margin_v},1
 
 [Events]
 Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
@@ -7388,7 +7437,7 @@ def _story_join_chapters(files, out_name):
     return out_name
 
 
-def _story_scene_render_key(sc, g, fmt, captions_on, caption_size, hook_overlay, voice_enabled, voice_id, tts_sig=''):
+def _story_scene_render_key(sc, g, fmt, captions_on, caption_size, hook_overlay, voice_enabled, voice_id, tts_sig='', caption_font=''):
     dur = sc.get('duration_actual')
     if dur is None:
         dur = sc.get('duration_est')
@@ -7400,6 +7449,7 @@ def _story_scene_render_key(sc, g, fmt, captions_on, caption_size, hook_overlay,
         str(fmt),
         'cap' if captions_on else 'nocap',
         str(caption_size or ''),
+        str(caption_font or ''),
         'hook' if (hook_overlay and g == 0) else '',
         'voice' if voice_enabled else 'novoice',
         str(voice_id or ''),
@@ -7407,7 +7457,7 @@ def _story_scene_render_key(sc, g, fmt, captions_on, caption_size, hook_overlay,
     )
 
 
-def _story_render_scene_segment(scene, g, duration, fmt, captions_on, caption_size, hook_overlay, out_path):
+def _story_render_scene_segment(scene, g, duration, fmt, captions_on, caption_size, hook_overlay, out_path, options=None):
     """Render one scene (Ken Burns motion + its measured voice + captions) to a standalone MP4."""
     duration = max(0.5, float(duration or 1.0))
     _story_ensure_image(scene, g)
@@ -7418,7 +7468,7 @@ def _story_render_scene_segment(scene, g, duration, fmt, captions_on, caption_si
     if captions_on:
         ass_path = f'story_scene_{g+1}_{int(round(duration * 1000))}.ass'
         with open(ass_path, 'w', encoding='utf-8') as f:
-            f.write(story_build_ass([{**scene, 'duration_actual': duration}], fmt, caption_size))
+            f.write(story_build_ass([{**scene, 'duration_actual': duration}], fmt, caption_size, options=options))
         vf_parts.append(f"subtitles={escape_filter_path(ass_path)}:fontsdir={fonts_dir_arg()}")
     if hook_overlay and g == 0:
         hook = str(scene.get('narration') or '').strip()[:60]
@@ -7459,6 +7509,8 @@ def story_render_main():
     fmt = story_format(story.get('format') or storyboard.get('meta', {}).get('format') or '9:16')
     captions_on = bool(story.get('captions', True))
     caption_size = str(story.get('captionSize') or options.get('captionSize') or 'large')
+    caption_font = normalize_caption_font(story.get('captionFont') or options.get('captionFont')) if captions_on else ''
+    story_render_options = {**options, 'captionFont': caption_font} if caption_font else options
     hook_overlay = bool(options.get('hookOverlay'))
     voiceover_cfg = options.get('voiceover') if isinstance(options.get('voiceover'), dict) else {}
     voice_enabled = bool(voiceover_cfg.get('enabled', True)) and bool(elevenlabs_key())
@@ -7581,7 +7633,7 @@ def story_render_main():
         else:
             sc['duration_actual'] = float(sc.get('duration_est') or 4.0)
             sc['audio_path'] = None
-        scene_keys[i] = _story_scene_render_key(sc, i, fmt, captions_on, caption_size, hook_overlay, voice_enabled, voice_id, tts_sig)
+        scene_keys[i] = _story_scene_render_key(sc, i, fmt, captions_on, caption_size, hook_overlay, voice_enabled, voice_id, tts_sig, caption_font)
 
     if voice_enabled:
         try:
@@ -7619,7 +7671,7 @@ def story_render_main():
         if not isinstance(sc, dict):
             continue
         dur = max(0.5, float(sc.get('duration_actual') or sc.get('duration_est') or 4.0))
-        key = scene_keys.get(g) or _story_scene_render_key(sc, g, fmt, captions_on, caption_size, hook_overlay, voice_enabled, voice_id, tts_sig)
+        key = scene_keys.get(g) or _story_scene_render_key(sc, g, fmt, captions_on, caption_size, hook_overlay, voice_enabled, voice_id, tts_sig, caption_font)
         scene_keys[g] = key
         local_seg = f'story_scene_{g+1}_{key[:10]}.mp4'
         reused = False
@@ -7631,7 +7683,7 @@ def story_render_main():
             story_step(36 + int(48 * g / total_scenes), f'Rendering scene {g+1}/{len(scenes)}', 'rendering')
             tmp_seg = f'story_scene_{g+1}_{key[:10]}_new.mp4'
             try:
-                _story_render_scene_segment(sc, g, dur, fmt, captions_on, caption_size, hook_overlay, tmp_seg)
+                _story_render_scene_segment(sc, g, dur, fmt, captions_on, caption_size, hook_overlay, tmp_seg, options=story_render_options)
             except Exception as e:
                 raise RuntimeError(f'Scene {g+1} render failed: {safe_msg(e)[:500]}')
             storage_path = f"{cfg['userId']}/{cfg['projectId']}/story_scenes/scene_{g+1}_{key[:10]}.mp4"

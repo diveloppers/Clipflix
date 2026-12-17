@@ -42,6 +42,13 @@ Module._load = function (request, parent, isMain) {
     THEMES: [], DEFAULT_THEME: 'orange', getStoredTheme: () => 'orange', applyTheme: () => 'orange', THEME_KEY: 'clipflix-theme',
   };
   if (request === './components/VoicePicker') return { VoicePickerSheet: () => null };
+  if (request === './components/CaptionPreview') return {
+    CaptionFontPreviewBlock: () => React.createElement('div', null, 'preview'),
+    CaptionPreview: () => React.createElement('div', null, 'preview'),
+  };
+  if (request === '../lib/captionFonts' || request.endsWith('/lib/captionFonts')) return {
+    CAPTION_FONT_OPTIONS: [['anton', 'Anton']], normalizeCaptionFont: (v) => v || 'anton',
+  };
   if (request === '../lib/voices' || request.endsWith('/lib/voices')) return {
     PREMADE_VOICES: [], mergeVoices: () => [], getCachedVoiceList: () => null,
     fetchVoicesWithRetry: async () => ({ voices: [] }), normalizeGender: () => '',

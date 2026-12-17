@@ -550,12 +550,12 @@ def main():
         render_calls = []
         fail_g = {'value': 1}
 
-        def wrapped_render_scene(scene, g, duration, fmt, captions_on, caption_size, hook_overlay, out_path):
+        def wrapped_render_scene(scene, g, duration, fmt, captions_on, caption_size, hook_overlay, out_path, **kwargs):
             render_calls.append(g)
             if fail_g['value'] == g:
                 fail_g['value'] = None
                 raise RuntimeError('simulated interruption at scene 2')
-            return original_render_scene(scene, g, duration, fmt, captions_on, caption_size, hook_overlay, out_path)
+            return original_render_scene(scene, g, duration, fmt, captions_on, caption_size, hook_overlay, out_path, **kwargs)
 
         pipeline._story_render_scene_segment = wrapped_render_scene
         try:
