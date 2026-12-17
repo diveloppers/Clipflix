@@ -167,6 +167,7 @@ export default function ProjectPage() {
   const [voiceQuery, setVoiceQuery] = useState('');
   const [voicePreviewing, setVoicePreviewing] = useState('');
   const voiceAudioRef = useRef(null);
+  const hydratedProjectIdRef = useRef(null);
   const [dubTestMode, setDubTestMode] = useState(true);
   const [dubLangs, setDubLangs] = useState(['es']);
   const [dubVoices, setDubVoices] = useState({});
@@ -201,7 +202,8 @@ export default function ProjectPage() {
     }
     const merged = data ? { ...data, transcript } : data;
     setProject(merged);
-    if (data) {
+    if (data && hydratedProjectIdRef.current !== data.id) {
+      hydratedProjectIdRef.current = data.id;
       setGenQuality(String(data.quality || '1080'));
       setGenLen(data.clip_length || '30-60');
       setGenQuery(data.ai_query || '');
@@ -338,8 +340,26 @@ export default function ProjectPage() {
           error: null,
         }).eq('id', project.id);
       } else if (String(stage).startsWith('story_')) {
-        // story_images / story_render / story_full / story_voice
-        await supabase.from('projects').update({ error: null }).eq('id', project.id);
+        // story_images / story_render / story_full / story_voice: persist current story choices
+        const storyOpts = {
+          angle: storyAngle,
+          angleText: storyAngleText || '',
+          lengthSec: Number(storyLength) || 60,
+          artStyle: storyArtStyle,
+          artStyleText: storyArtText || '',
+          format: storyFormat || '9:16',
+          captions: !!storyCaptions,
+          voiceMode: storyVoiceMode || 'auto',
+          voiceId: storyVoiceMode === 'manual' ? (storyVoiceId || '') : '',
+          ideaText: storyIdeaText || (project?.options?.story?.ideaText || ''),
+          captionSize: genCaptionSize || 'large',
+          language: genLanguage || 'auto',
+        };
+        await supabase.from('projects').update({
+          output_formats: [storyFormat || '9:16'],
+          options: { ...(project?.options || {}), outputType: 'story', language: genLanguage, captionSize: genCaptionSize, captionStyle: genCaptionStyle, hookOverlay: genHookOverlay, voiceover: { enabled: true, mode: storyVoiceMode || 'auto', voiceId: storyVoiceMode === 'manual' ? (storyVoiceId || '') : '', voiceName: (project?.options?.voiceover?.voiceName || ''), mix: 'replace', volume: 1.0, language: 'same' }, story: storyOpts },
+          error: null,
+        }).eq('id', project.id);
       } else {
         await supabase.from('projects').update({ status: 'queued', error: null }).eq('id', project.id);
       }
