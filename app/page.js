@@ -8,6 +8,7 @@ import { getOrphanObjects, removeOrphanObjects } from '../lib/storageDelete';
 import { THEMES, DEFAULT_THEME, getStoredTheme, applyTheme, THEME_KEY } from '../lib/theme';
 import { VoicePickerSheet } from './components/VoicePicker';
 import { CaptionFontPreviewBlock } from './components/CaptionPreview';
+import RemotionOptions, { remotionEstimateText } from './components/RemotionOptions';
 import { CAPTION_FONT_OPTIONS, normalizeCaptionFont } from '../lib/captionFonts';
 import { PREMADE_VOICES, mergeVoices, getCachedVoiceList, fetchVoicesWithRetry, normalizeGender } from '../lib/voices';
 import { useBackLayer, backOne, pushSameLayerState } from '../lib/back';
@@ -1102,6 +1103,14 @@ function PlansPage({ onBack }) {
   );
 }
 
+function fmtRenderSeconds(seconds) {
+  const s = Math.max(0, Math.round(Number(seconds) || 0));
+  if (s < 60) return s + 's';
+  const m = Math.floor(s / 60);
+  const r = s % 60;
+  return r ? `${m}m ${r}s` : `${m}m`;
+}
+
 function AccountTab({ projects, storageUsage, storageBytes, storageLimitBytes, onFreeSpace, onCleanup, onBack, onSignOut }) {
   const [email, setEmail] = useState('');
   const [theme, setTheme] = useState(DEFAULT_THEME);
@@ -1121,6 +1130,17 @@ function AccountTab({ projects, storageUsage, storageBytes, storageLimitBytes, o
   const totalClips = projects.reduce((n, p) => n + (p.clips || []).filter((c) => c.status === 'ready').length, 0);
   const done = projects.filter((p) => p.status === 'done').length;
   const failed = projects.filter((p) => p.status === 'failed').length;
+  const nowMonth = new Date();
+  const monthStartMs = new Date(Date.UTC(nowMonth.getUTCFullYear(), nowMonth.getUTCMonth(), 1)).getTime();
+  let remotionSecondsMonth = 0;
+  let remotionJobsMonth = 0;
+  for (const p of projects) {
+    for (const j of (p.jobs || [])) {
+      if (new Date(j?.created_at || 0).getTime() < monthStartMs) continue;
+      const sec = Number(j?.timings?.remotionSeconds) || 0;
+      if (sec > 0) { remotionSecondsMonth += sec; remotionJobsMonth += 1; }
+    }
+  }
   return (
     <>
       <button type='button' className='back-btn' onClick={onBack}>← Back</button>
@@ -1171,6 +1191,11 @@ function AccountTab({ projects, storageUsage, storageBytes, storageLimitBytes, o
             ))}
           </div>
           {failed > 0 && <p className='warn' style={{ marginTop: 12, marginBottom: 0 }}>{failed} failed project{failed === 1 ? '' : 's'} — retry from Projects.</p>}
+          <div style={{ marginTop: 10, padding: 14, background: '#101017', border: '1px solid var(--line)', borderRadius: 12 }}>
+            <div className='tiny'>Remotion render time this month</div>
+            <div style={{ fontSize: 24, fontWeight: 900, marginTop: 4 }}>{fmtRenderSeconds(remotionSecondsMonth)}</div>
+            <div className='tiny' style={{ marginTop: 4 }}>{remotionJobsMonth} animated render job{remotionJobsMonth === 1 ? '' : 's'} · logged from sandbox render time in jobs.timings</div>
+          </div>
         </div>
 
         <div className='card' style={{ marginBottom: 0 }}>
@@ -1448,6 +1473,10 @@ function VideoModeCard({ mode, toast, voices, voicesLoading, voicesError, onRetr
   const [format, setFormat] = useState('9:16');
   const [captionSize, setCaptionSize] = useState('large');
   const [captionFont, setCaptionFont] = useState('anton');
+  const [renderEngine, setRenderEngine] = useState('ffmpeg');
+  const [renderTemplate, setRenderTemplate] = useState('clip_modern');
+  const [renderCaptionPreset, setRenderCaptionPreset] = useState('pop');
+  const [renderTheme, setRenderTheme] = useState('viral');
   const [copyLang, setCopyLang] = useState('same');
   const [longMode, setLongMode] = useState('best_segment');
   const [storyAngle, setStoryAngle] = useState('60s_story');
@@ -1483,11 +1512,22 @@ function VideoModeCard({ mode, toast, voices, voicesLoading, voicesError, onRetr
   async function start() {
     setBusy(true); setError(''); setUploadProgress(null);
     try {
+      const storySec = Number(storyLen) || 60;
+      const animatedAvailable = mode !== 'long' && mode !== 'voiceover' && (mode !== 'story' || storySec <= 180);
+      const effectiveEngine = (animatedAvailable && renderEngine === 'remotion') ? 'remotion' : 'ffmpeg';
+      const renderOpts = {
+        renderEngine: effectiveEngine,
+        renderTemplate: mode === 'story' ? 'story_animated' : renderTemplate,
+        renderCaptionPreset,
+        renderTheme,
+        renderEmojis: 'on',
+      };
       const base = {
         jumpCuts: false, hookOverlay: mode === 'post' ? false : true, smartReframe: true,
         captionStyle: 'bold', captionFont: normalizeCaptionFont(captionFont), language: 'auto', captionLanguage: 'original', copyLanguage: mode === 'post' ? copyLang : 'same',
         outputType: 'shorts', outputMode: 'single', captionSize,
         voiceover: { enabled: false, mode: 'auto', voiceId: '', voiceName: '', mix: 'duck', volume: 0.9, language: 'same', gender: 'all' },
+        ...renderOpts,
       };
       let options = base;
       let outputFormats = [format];
@@ -1507,16 +1547,18 @@ function VideoModeCard({ mode, toast, voices, voicesLoading, voicesError, onRetr
       } else if (mode === 'story') {
         if (!rights) throw new Error('Please confirm you own this content or have the rights before generating.');
         const story = {
-          angle: storyAngle, angleText: storyAngleText || '', tone: storyTone || 'cinematic', lengthSec: Number(storyLen) || 60,
+          angle: storyAngle, angleText: storyAngleText || '', tone: storyTone || 'cinematic', lengthSec: storySec,
           artStyle, artStyleText: artStyleText || '', format: storyFormat || '9:16',
           captions: !!storyCaptions, voiceEnabled: !!voiceEnabled, voiceMode: voiceMode || 'auto',
           voiceId: voiceMode === 'manual' ? (voiceId || '') : '', voiceGender: voiceGender || 'all', ideaText: '',
           captionSize: 'large', captionFont: normalizeCaptionFont(captionFont), language: language || 'auto', rightsOk: true,
+          ...renderOpts,
         };
         options = {
           outputType: 'story', language: language || 'auto', captionSize: 'large', captionFont: normalizeCaptionFont(captionFont), captionStyle: 'bold', hookOverlay: false,
           voiceover: { enabled: !!voiceEnabled, mode: voiceMode || 'auto', voiceId: voiceMode === 'manual' ? (voiceId || '') : '', voiceName: '', mix: 'replace', volume: 1.0, language: 'same', gender: voiceGender || 'all' },
           story, autoStartStage: 'story_script',
+          ...renderOpts,
         };
         outputFormats = [storyFormat || '9:16'];
       }
@@ -1574,6 +1616,20 @@ function VideoModeCard({ mode, toast, voices, voicesLoading, voicesError, onRetr
     }
   };
 
+  const clipLenSecMap = { '15-30': 22.5, '30-60': 45, '60-90': 75, '90-180': 135 };
+  const storySec = Number(storyLen) || 60;
+  const animatedAvailable = mode !== 'long' && mode !== 'voiceover' && (mode !== 'story' || storySec <= 180);
+  const effectiveEngine = (animatedAvailable && renderEngine === 'remotion') ? 'remotion' : 'ffmpeg';
+  const engineFormat = mode === 'long' ? '16:9' : (mode === 'story' ? (storyFormat || '9:16') : format);
+  const engineEstimate = mode === 'story'
+    ? remotionEstimateText({ durationSeconds: storySec, clipCount: 1, formats: 1 })
+    : remotionEstimateText({ durationSeconds: clipLenSecMap[clipLen] || 45, clipCount: Number(maxClips) || 5, formats: 1 });
+  const engineDisabledReason = mode === 'long'
+    ? 'Long cuts always use FFmpeg.'
+    : mode === 'voiceover'
+      ? 'Added voiceover is not available with Animated rendering; FFmpeg is used.'
+      : (mode === 'story' && storySec > 180 ? 'Animated rendering is only available for stories up to 3 minutes.' : '');
+
   return (
     <div>
       <button type='button' className='back-btn' onClick={onBack}>← Back</button>
@@ -1628,7 +1684,29 @@ function VideoModeCard({ mode, toast, voices, voicesLoading, voicesError, onRetr
         </div>
         <p className='tiny' style={{ marginTop: 6, marginBottom: 0 }}>{keepSource ? 'Stored source parts stay after generation so you can re-run with new options. Free space can remove them later.' : 'Stored source parts are deleted automatically after a successful generation.'}</p>
 
-        {mode !== 'post' && (mode !== 'story' || storyCaptions) && (
+        <RemotionOptions
+          inputName={'video-mode-engine-' + mode}
+          engine={renderEngine}
+          setEngine={setRenderEngine}
+          template={mode === 'story' ? 'story_animated' : renderTemplate}
+          setTemplate={setRenderTemplate}
+          captionPreset={renderCaptionPreset}
+          setCaptionPreset={setRenderCaptionPreset}
+          theme={renderTheme}
+          setTheme={setRenderTheme}
+          format={engineFormat}
+          captionSize={captionSize}
+          captionFont={captionFont}
+          language={language}
+          estimateText={engineEstimate}
+          animatedAvailable={animatedAvailable}
+          disabledReason={engineDisabledReason}
+          showCaptionPreset={mode !== 'post'}
+          showCaptions={mode !== 'post'}
+          templateOptions={mode === 'story' ? [['story_animated', 'Story scenes + Ken Burns']] : undefined}
+        />
+
+        {effectiveEngine === 'ffmpeg' && mode !== 'post' && (mode !== 'story' || storyCaptions) && (
           <div style={{ marginTop: 12 }}>
             <CaptionFontPreviewBlock
               fontId={captionFont}
@@ -1699,6 +1777,9 @@ function IdeaVideoCard({ toast, usage, voices, voicesLoading, voicesError, onRet
   const [artStyleText, setArtStyleText] = useState('');
   const [captions, setCaptions] = useState(true);
   const [captionFont, setCaptionFont] = useState('anton');
+  const [renderEngine, setRenderEngine] = useState('ffmpeg');
+  const [renderCaptionPreset, setRenderCaptionPreset] = useState('pop');
+  const [renderTheme, setRenderTheme] = useState('viral');
   const [voiceEnabled, setVoiceEnabled] = useState(true);
   const [voiceMode, setVoiceMode] = useState('auto');
   const [voiceId, setVoiceId] = useState('');
@@ -1721,18 +1802,29 @@ function IdeaVideoCard({ toast, usage, voices, voicesLoading, voicesError, onRet
     setBusy(true); setError('');
     try {
       if (!ideaText.trim()) throw new Error('Type a topic or paste a script first.');
+      const animatedAvailable = lengthSec <= 180;
+      const effectiveEngine = (animatedAvailable && renderEngine === 'remotion') ? 'remotion' : 'ffmpeg';
+      const renderOpts = {
+        renderEngine: effectiveEngine,
+        renderTemplate: 'story_animated',
+        renderCaptionPreset,
+        renderTheme,
+        renderEmojis: 'on',
+      };
       const story = {
         angle: '60s_story', angleText: '', tone: tone || 'cinematic', lengthSec, artStyle, artStyleText: artStyleText || '',
         format: format || '9:16', captions: !!captions, voiceEnabled: !!voiceEnabled,
         voiceMode: voiceMode || 'auto', voiceId: voiceMode === 'manual' ? (voiceId || '') : '',
         voiceGender: voiceGender || 'all',
         ideaText: ideaText.trim(), captionSize: 'large', captionFont: normalizeCaptionFont(captionFont), language: language || 'auto',
+        ...renderOpts,
       };
       const options = {
         ideaText: ideaText.trim(), outputType: 'story', language: language || 'auto', captionSize: 'large', captionFont: normalizeCaptionFont(captionFont),
         captionStyle: 'bold', hookOverlay: false,
         voiceover: { enabled: !!voiceEnabled, mode: voiceMode || 'auto', voiceId: voiceMode === 'manual' ? (voiceId || '') : '', voiceName: '', mix: 'replace', volume: 1.0, language: 'same', gender: voiceGender || 'all' },
         story,
+        ...renderOpts,
       };
       const t = (title || '').trim() || ideaText.trim().slice(0, 80).replace(/\s+/g, ' ').trim() || 'Story video';
       const p = await createIdeaProject({ title: t, options, outputFormats: [format || '9:16'] });
@@ -1775,6 +1867,9 @@ function IdeaVideoCard({ toast, usage, voices, voicesLoading, voicesError, onRet
   };
   const durationOptions = lengthKind === 'short' ? IDEA_SHORT_OPTIONS : IDEA_LONG_OPTIONS;
   const durationValue = lengthKind === 'short' ? shortLen : longLen;
+  const animatedAvailable = lengthSec <= 180;
+  const effectiveEngine = (animatedAvailable && renderEngine === 'remotion') ? 'remotion' : 'ffmpeg';
+  const storyEstimate = remotionEstimateText({ durationSeconds: lengthSec, clipCount: 1, formats: 1 });
 
   return (
     <div>
@@ -1801,7 +1896,29 @@ function IdeaVideoCard({ toast, usage, voices, voicesLoading, voicesError, onRet
           {voiceEnabled && <OptionRow label='Voice' value={voiceLabel} onClick={openVoiceSheet} />}
         </div>
 
-        {captions && (
+        <RemotionOptions
+          inputName='idea-engine'
+          engine={renderEngine}
+          setEngine={setRenderEngine}
+          template='story_animated'
+          setTemplate={() => {}}
+          captionPreset={renderCaptionPreset}
+          setCaptionPreset={setRenderCaptionPreset}
+          theme={renderTheme}
+          setTheme={setRenderTheme}
+          format={format}
+          captionSize='large'
+          captionFont={captionFont}
+          language={language}
+          estimateText={storyEstimate}
+          animatedAvailable={animatedAvailable}
+          disabledReason={animatedAvailable ? '' : 'Animated rendering is only available for videos up to 3 minutes. Longer stories use FFmpeg.'}
+          showCaptionPreset={captions}
+          showCaptions={captions}
+          templateOptions={[['story_animated', 'Story scenes + Ken Burns']]}
+        />
+
+        {captions && effectiveEngine === 'ffmpeg' && (
           <div style={{ marginTop: 12 }}>
             <CaptionFontPreviewBlock fontId={captionFont} size='large' styleName='bold' format={format} />
           </div>

@@ -7,6 +7,7 @@ import { supabase } from '../../../lib/supabase';
 import { parsePronunciationLines, pronunciationLines } from '../../../lib/narration';
 import { VoicePickerList, GenderFilter } from '../../components/VoicePicker';
 import { CaptionFontPreviewBlock } from '../../components/CaptionPreview';
+import RemotionOptions, { remotionEstimateText } from '../../components/RemotionOptions';
 import { CAPTION_FONT_OPTIONS, normalizeCaptionFont } from '../../../lib/captionFonts';
 import { mergeVoices, getCachedVoiceList, fetchVoicesWithRetry, normalizeGender } from '../../../lib/voices';
 import { useBackLayer } from '../../../lib/back';
@@ -143,6 +144,10 @@ export default function ProjectPage() {
   const [genSmartReframe, setGenSmartReframe] = useState(true);
   const [genCaptionStyle, setGenCaptionStyle] = useState('bold');
   const [genCaptionFont, setGenCaptionFont] = useState('anton');
+  const [genRenderEngine, setGenRenderEngine] = useState('ffmpeg');
+  const [genRenderTemplate, setGenRenderTemplate] = useState('clip_modern');
+  const [genRenderCaptionPreset, setGenRenderCaptionPreset] = useState('pop');
+  const [genRenderTheme, setGenRenderTheme] = useState('viral');
   const [genLanguage, setGenLanguage] = useState('auto');
   const [genCaptionLang, setGenCaptionLang] = useState('original');
   const [genCopyLang, setGenCopyLang] = useState('same');
@@ -279,6 +284,11 @@ export default function ProjectPage() {
         else if (o.voiceover && typeof o.voiceover.enabled === 'boolean') setStoryVoiceEnabled(o.voiceover.enabled);
         if (o.story.rightsOk) setStoryRightsOk(true);
       }
+      const rp = { ...(o.story && typeof o.story === 'object' ? o.story : {}), ...o };
+      if (rp.renderEngine === 'remotion' || rp.renderEngine === 'ffmpeg') setGenRenderEngine(rp.renderEngine);
+      if (rp.renderTemplate) setGenRenderTemplate(rp.renderTemplate === 'story_animated' ? 'clip_modern' : rp.renderTemplate);
+      if (rp.renderCaptionPreset) setGenRenderCaptionPreset(rp.renderCaptionPreset);
+      if (rp.renderTheme) setGenRenderTheme(rp.renderTheme);
       if (data.source_type === 'idea' && !o.outputType) setGenOutputType('story');
     }
     setLoading(false);
@@ -377,9 +387,13 @@ export default function ProjectPage() {
       const { data: j, error: je } = await supabase.from('jobs').insert({ project_id: project.id, type: jobType }).select().single();
       if (je) throw je;
       const voiceoverOnly = !!extra.voiceoverOnly;
+      const storySecNow = Number(storyLength) || 60;
+      const storyEngineNow = (storySecNow <= 180 && genRenderEngine === 'remotion') ? 'remotion' : 'ffmpeg';
       if (stage === 'generate') {
         const formatsToSave = genOutputType === 'long_cut' ? ['16:9'] : (genOutputType === 'story' ? [storyFormat || '9:16'] : genFormats);
         if (genOutputType === 'long_cut') setGenFormats(['16:9']);
+        const clipsAnimatedOk = !['long_cut', 'dub'].includes(genOutputType) && !genVoiceover.enabled;
+        const effectiveEngine = (clipsAnimatedOk && genRenderEngine === 'remotion') ? 'remotion' : 'ffmpeg';
         const dubCfg = {
           testMode: typeof extra.dubTestMode === 'boolean' ? extra.dubTestMode : !!dubTestMode,
           targetLangs: (dubLangs || []).slice(0, 3),
@@ -392,7 +406,7 @@ export default function ProjectPage() {
           quality: String(genQuality),
           ai_query: genQuery.trim() || null,
           output_formats: formatsToSave,
-          options: { jumpCuts: genJumpCuts, hookOverlay: genHookOverlay, smartReframe: genSmartReframe, captionStyle: genCaptionStyle, captionFont: normalizeCaptionFont(genCaptionFont), language: genLanguage, captionLanguage: genCaptionLang, copyLanguage: genCopyLang, outputType: genOutputType, longLength: genLongLength, longMode: genLongMode, outputMode, maxClips: Number(genMax) || 5, captionSize: genCaptionSize, captions: genCaptions, voiceover: { ...genVoiceover, selectedVoiceId: undefined, selectedVoiceName: undefined, reason: undefined }, voiceoverOnly, dub: { ...(project?.options?.dub || {}), ...dubCfg } },
+          options: { jumpCuts: genJumpCuts, hookOverlay: genHookOverlay, smartReframe: genSmartReframe, captionStyle: genCaptionStyle, captionFont: normalizeCaptionFont(genCaptionFont), language: genLanguage, captionLanguage: genCaptionLang, copyLanguage: genCopyLang, outputType: genOutputType, longLength: genLongLength, longMode: genLongMode, outputMode, maxClips: Number(genMax) || 5, captionSize: genCaptionSize, captions: genCaptions, renderEngine: effectiveEngine, renderTemplate: genRenderTemplate, renderCaptionPreset: genRenderCaptionPreset, renderTheme: genRenderTheme, renderEmojis: 'on', voiceover: { ...genVoiceover, selectedVoiceId: undefined, selectedVoiceName: undefined, reason: undefined }, voiceoverOnly, dub: { ...(project?.options?.dub || {}), ...dubCfg } },
           error: null,
         }).eq('id', project.id);
       } else if (stage === 'story_script') {
@@ -416,12 +430,17 @@ export default function ProjectPage() {
           language: genLanguage || 'auto',
           voiceEnabled: !!storyVoiceEnabled,
           rightsOk: !!storyRightsOk,
+          renderEngine: storyEngineNow,
+          renderTemplate: 'story_animated',
+          renderCaptionPreset: genRenderCaptionPreset,
+          renderTheme: genRenderTheme,
+          renderEmojis: 'on',
         };
         await supabase.from('projects').update({
           quality: String(genQuality),
           ai_query: genQuery.trim() || null,
           output_formats: [storyFormat || '9:16'],
-          options: { ...(project?.options || {}), outputType: 'story', outputMode, language: genLanguage, captionSize: genCaptionSize, captionStyle: genCaptionStyle, captionFont: normalizeCaptionFont(genCaptionFont), hookOverlay: genHookOverlay, voiceover: { enabled: !!storyVoiceEnabled, mode: storyVoiceMode || 'auto', voiceId: storyVoiceMode === 'manual' ? (storyVoiceId || '') : '', voiceName: '', mix: 'replace', volume: 1.0, language: 'same', gender: storyVoiceGender || 'all' }, story: storyOpts },
+          options: { ...(project?.options || {}), outputType: 'story', outputMode, language: genLanguage, captionSize: genCaptionSize, captionStyle: genCaptionStyle, captionFont: normalizeCaptionFont(genCaptionFont), hookOverlay: genHookOverlay, renderEngine: storyEngineNow, renderTemplate: 'story_animated', renderCaptionPreset: genRenderCaptionPreset, renderTheme: genRenderTheme, renderEmojis: 'on', voiceover: { enabled: !!storyVoiceEnabled, mode: storyVoiceMode || 'auto', voiceId: storyVoiceMode === 'manual' ? (storyVoiceId || '') : '', voiceName: '', mix: 'replace', volume: 1.0, language: 'same', gender: storyVoiceGender || 'all' }, story: storyOpts },
           error: null,
         }).eq('id', project.id);
       } else if (String(stage).startsWith('story_')) {
@@ -444,10 +463,15 @@ export default function ProjectPage() {
           language: genLanguage || 'auto',
           voiceEnabled: !!storyVoiceEnabled,
           rightsOk: !!storyRightsOk,
+          renderEngine: storyEngineNow,
+          renderTemplate: 'story_animated',
+          renderCaptionPreset: genRenderCaptionPreset,
+          renderTheme: genRenderTheme,
+          renderEmojis: 'on',
         };
         await supabase.from('projects').update({
           output_formats: [storyFormat || '9:16'],
-          options: { ...(project?.options || {}), outputType: 'story', outputMode, language: genLanguage, captionSize: genCaptionSize, captionStyle: genCaptionStyle, captionFont: normalizeCaptionFont(genCaptionFont), hookOverlay: genHookOverlay, voiceover: { enabled: !!storyVoiceEnabled, mode: storyVoiceMode || 'auto', voiceId: storyVoiceMode === 'manual' ? (storyVoiceId || '') : '', voiceName: (project?.options?.voiceover?.voiceName || ''), mix: 'replace', volume: 1.0, language: 'same', gender: storyVoiceGender || 'all' }, story: storyOpts },
+          options: { ...(project?.options || {}), outputType: 'story', outputMode, language: genLanguage, captionSize: genCaptionSize, captionStyle: genCaptionStyle, captionFont: normalizeCaptionFont(genCaptionFont), hookOverlay: genHookOverlay, renderEngine: storyEngineNow, renderTemplate: 'story_animated', renderCaptionPreset: genRenderCaptionPreset, renderTheme: genRenderTheme, renderEmojis: 'on', voiceover: { enabled: !!storyVoiceEnabled, mode: storyVoiceMode || 'auto', voiceId: storyVoiceMode === 'manual' ? (storyVoiceId || '') : '', voiceName: (project?.options?.voiceover?.voiceName || ''), mix: 'replace', volume: 1.0, language: 'same', gender: storyVoiceGender || 'all' }, story: storyOpts },
           error: null,
         }).eq('id', project.id);
       } else {
@@ -583,6 +607,24 @@ export default function ProjectPage() {
   const formatOptions = [['9:16','9:16 Vertical'],['1:1','1:1 Square'],['4:5','4:5 Portrait'],['16:9','16:9 Landscape']];
   const dubResults = (project?.options?.dub?.results && typeof project.options.dub.results === 'object') ? project.options.dub.results : {};
   const dubEntries = Object.entries(dubResults).filter(([,v]) => v && typeof v === 'object');
+  const clipLenSecMap = { '15-30': 22.5, '30-60': 45, '60-90': 75, '90-180': 135 };
+  const storyLenSec = Number(storyLength) || 60;
+  const clipsAnimatedAvailable = genOutputType !== 'long_cut' && genOutputType !== 'dub' && !genVoiceover.enabled;
+  const storyAnimatedAvailable = storyLenSec <= 180;
+  const effectiveGenEngine = genOutputType === 'story'
+    ? ((storyAnimatedAvailable && genRenderEngine === 'remotion') ? 'remotion' : 'ffmpeg')
+    : ((clipsAnimatedAvailable && genRenderEngine === 'remotion') ? 'remotion' : 'ffmpeg');
+  const genEstimateFormats = genOutputType === 'story' ? 1 : (genOutputType === 'long_cut' ? 1 : Math.max(1, (genFormats || []).length));
+  const genEstimateText = genOutputType === 'story'
+    ? remotionEstimateText({ durationSeconds: storyLenSec, clipCount: 1, formats: 1 })
+    : remotionEstimateText({ durationSeconds: clipLenSecMap[genLen] || 45, clipCount: genOutputType === 'long_cut' ? 1 : (Number(genMax) || 5), formats: genEstimateFormats });
+  const genDisabledReason = genOutputType === 'long_cut'
+    ? 'Long cuts always use FFmpeg.'
+    : genOutputType === 'dub'
+      ? 'Dubs always use FFmpeg.'
+      : genVoiceover.enabled
+        ? 'Added voiceover is not available with Animated rendering; FFmpeg is used.'
+        : (genOutputType === 'story' && storyLenSec > 180 ? 'Animated rendering is only available for stories up to 3 minutes.' : '');
 
   return (
     <>
@@ -871,7 +913,28 @@ export default function ProjectPage() {
                         </div>
                       )}
                     </div>
-                    {storyCaptions && (
+                    <RemotionOptions
+                      inputName='project-story-engine'
+                      engine={genRenderEngine}
+                      setEngine={setGenRenderEngine}
+                      template='story_animated'
+                      setTemplate={() => {}}
+                      captionPreset={genRenderCaptionPreset}
+                      setCaptionPreset={setGenRenderCaptionPreset}
+                      theme={genRenderTheme}
+                      setTheme={setGenRenderTheme}
+                      format={storyFormat}
+                      captionSize={genCaptionSize}
+                      captionFont={genCaptionFont}
+                      language={genLanguage}
+                      estimateText={genEstimateText}
+                      animatedAvailable={storyAnimatedAvailable}
+                      disabledReason={storyAnimatedAvailable ? '' : 'Animated rendering is only available for stories up to 3 minutes.'}
+                      showCaptionPreset={storyCaptions}
+                      showCaptions={storyCaptions}
+                      templateOptions={[['story_animated', 'Story scenes + Ken Burns']]}
+                    />
+                    {storyCaptions && effectiveGenEngine === 'ffmpeg' && (
                       <div style={{ marginTop: 10 }}>
                         <CaptionFontPreviewBlock fontId={genCaptionFont} size={genCaptionSize} styleName={genCaptionStyle} format={storyFormat} />
                       </div>
@@ -1106,10 +1169,32 @@ export default function ProjectPage() {
                     </select>
                     <p className='tiny' style={{ marginTop: 6 }}>Used for burned-in captions, including dub captions when enabled.</p>
                   </div>
-                  <div style={{ gridColumn: '1 / -1' }}>
-                    <CaptionFontPreviewBlock fontId={genCaptionFont} size={genCaptionSize} styleName={genCaptionStyle} format={(genFormats && genFormats[0]) || '9:16'} />
-                  </div>
+                  {effectiveGenEngine === 'ffmpeg' && (
+                    <div style={{ gridColumn: '1 / -1' }}>
+                      <CaptionFontPreviewBlock fontId={genCaptionFont} size={genCaptionSize} styleName={genCaptionStyle} format={(genFormats && genFormats[0]) || '9:16'} />
+                    </div>
+                  )}
                 </div>
+                <RemotionOptions
+                  inputName='project-clip-engine'
+                  engine={genRenderEngine}
+                  setEngine={setGenRenderEngine}
+                  template={genRenderTemplate}
+                  setTemplate={setGenRenderTemplate}
+                  captionPreset={genRenderCaptionPreset}
+                  setCaptionPreset={setGenRenderCaptionPreset}
+                  theme={genRenderTheme}
+                  setTheme={setGenRenderTheme}
+                  format={genOutputType === 'long_cut' ? '16:9' : ((genFormats && genFormats[0]) || '9:16')}
+                  captionSize={genCaptionSize}
+                  captionFont={genCaptionFont}
+                  language={genLanguage}
+                  estimateText={genEstimateText}
+                  animatedAvailable={clipsAnimatedAvailable}
+                  disabledReason={genDisabledReason}
+                  showCaptionPreset={genCaptions}
+                  showCaptions={genCaptions}
+                />
                 {genOutputType !== 'dub' && <div className='card soft' style={{ marginTop: 14, padding: 14, marginBottom: 0 }}>
                   <div className='toggle-row' style={{ paddingTop: 0, borderTop: 0 }}>
                     <div>
