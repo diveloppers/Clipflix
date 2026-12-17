@@ -3,6 +3,7 @@
 const NAV = [
   { id: 'home', label: 'Dashboard', icon: '⌂' },
   { id: 'create', label: 'Create', icon: '＋' },
+  { id: 'processing', label: 'Processing', icon: '◔' },
   { id: 'projects', label: 'Projects', icon: '▦' },
   { id: 'templates', label: 'Templates', icon: '✦' },
   { id: 'tools', label: 'AI Tools', icon: '⚡' },
@@ -15,6 +16,7 @@ const NAV = [
 const MOBILE = [
   { id: 'home', label: 'Home', icon: '⌂' },
   { id: 'create', label: 'Create', icon: '＋' },
+  { id: 'processing', label: 'Processing', icon: '◔' },
   { id: 'projects', label: 'Projects', icon: '▦' },
   { id: 'tools', label: 'Tools', icon: '⚡' },
   { id: 'account', label: 'Account', icon: '◉' },
