@@ -498,6 +498,26 @@ export default function ProjectPage() {
     setBusy(false);
   }
 
+  async function rerenderClip(clip, targetEngine) {
+    if (!project || !clip) return;
+    setBusy(true); setErr('');
+    try {
+      const { data: { session } } = await supabase.auth.getSession();
+      const r = await fetch('/api/clip/rerender', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Authorization: 'Bearer ' + (session?.access_token || '') },
+        body: JSON.stringify({ projectId: project.id, clipId: clip.id, engine: targetEngine }),
+      });
+      const j = await r.json().catch(() => ({}));
+      if (!r.ok) throw new Error(j.error || 'Could not start re-render');
+      showToast(targetEngine === 'remotion' ? 'Animated re-render started' : 'Fast re-render started');
+      await load();
+    } catch (e) {
+      setErr((e && e.message) || String(e));
+    }
+    setBusy(false);
+  }
+
   async function retry() {
     if (!project) return;
     const lastJob = [...(project.jobs || [])].sort((a,b)=> (a.created_at < b.created_at ? 1 : -1))[0];
@@ -1374,7 +1394,7 @@ export default function ProjectPage() {
               ))}
             </div>
 
-            {tab === 'clips' && <ClipsTab clips={clips} onToast={showToast} />}
+            {tab === 'clips' && <ClipsTab clips={clips} onToast={showToast} onRerender={rerenderClip} busy={busy} />}
             {tab === 'dubs' && <DubsTab dubEntries={dubEntries} project={project} onToast={showToast} onDeleteLang={(lang) => setConfirmAction({ type: 'delete_dub', lang })} />}
             {tab === 'transcript' && <TranscriptTab transcript={transcript} project={project} />}
             {tab === 'insights' && <InsightsTab project={project} />}
@@ -1675,7 +1695,9 @@ async function resolveOutputParts(ref, downloadName) {
   return resolveOutputRefs(ref, supabase, downloadName);
 }
 
-function ClipItem({ c, onToast }) {
+function ClipItem({ c, onToast, onRerender, busy }) {
+  const [rerendering, setRerendering] = useState(false);
+  const engineVal = c.engine === 'remotion' ? 'remotion' : 'ffmpeg';
   const rawOutputs = (c.outputs && typeof c.outputs === 'object' && Object.keys(c.outputs).length) ? c.outputs : (c.output_path ? { '9:16': c.output_path } : {});
   const outputs = rawOutputs;
   const formats = Object.keys(outputs);
@@ -1767,6 +1789,13 @@ function ClipItem({ c, onToast }) {
   const dur = Math.max(0, Math.round((Number(c.end_seconds) || 0) - (Number(c.start_seconds) || 0)));
   const size = refInfo.size ? fmtBytes(refInfo.size) : '';
   const resolution = refInfo.resolution || '';
+  const canRerender = !!onRerender && c.kind !== 'story';
+  const animatedAllowed = engineVal === 'remotion' || dur <= 180;
+  async function doRerender() {
+    if (!canRerender || !animatedAllowed) return;
+    setRerendering(true);
+    try { await onRerender(c, engineVal === 'remotion' ? 'ffmpeg' : 'remotion'); } finally { setRerendering(false); }
+  }
   return (
     <div className='clip-card'>
       <div className='clip-top'>
@@ -1774,7 +1803,12 @@ function ClipItem({ c, onToast }) {
           <span>{Math.round(Number(c.score) || 0)}</span>
         </div>
         <div style={{ flex: 1, minWidth: 0 }}>
-          <div className='clip-title'>{c.title || 'Untitled clip'}</div>
+          <div style={{ display: 'flex', gap: 8, alignItems: 'center', flexWrap: 'wrap' }}>
+            <div className='clip-title'>{c.title || 'Untitled clip'}</div>
+            <span className='pill' style={{ padding: '3px 9px', fontSize: 11, fontWeight: 800, color: engineVal === 'remotion' ? '#c9b8ff' : '#9fe3b5' }}>
+              {engineVal === 'remotion' ? 'Animated' : 'Fast'}
+            </span>
+          </div>
           <div className='muted'>{fmtClock(c.start_seconds)} - {fmtClock(c.end_seconds)} ({dur}s) · {c.status}{resolution ? ` · ${resolution}` : ''}{size ? ` · ${size}` : ''}</div>
         </div>
       </div>
@@ -1824,6 +1858,16 @@ function ClipItem({ c, onToast }) {
         ))}
         <button className='btn ghost small' onClick={shareClip} disabled={sharing || !viewUrl}>{sharing ? 'Sharing...' : 'Share'}</button>
         <CopyPost clip={c} onToast={onToast} />
+        {canRerender && (
+          <button
+            className='btn ghost small'
+            onClick={doRerender}
+            disabled={rerendering || busy || c.status === 'rendering' || !animatedAllowed}
+            title={!animatedAllowed ? 'Animated rendering is only available for clips up to 3 minutes.' : undefined}
+          >
+            {rerendering ? 'Starting...' : (c.status === 'rendering' ? 'Rendering...' : (engineVal === 'remotion' ? 'Re-render fast' : 'Re-render animated'))}
+          </button>
+        )}
       </div>
       {c.status === 'ready' && !unavailable && (
         <p className='tiny' style={{ marginTop: 8, marginBottom: 0 }}>Long cuts are compressed to fit Supabase’s free 50 MB file limit, upgrade Supabase to remove the limit.</p>
@@ -2183,9 +2227,9 @@ function StoryboardPanel({ project, storyboard, busy, onStart, onReload, showToa
   );
 }
 
-function ClipsTab({ clips, onToast }) {
+function ClipsTab({ clips, onToast, onRerender, busy }) {
   if (!clips.length) return <div className='empty'><div className='big'>✂️</div><h3>No clips yet</h3><p>Clips will appear here when processing finishes.</p></div>;
-  return <div>{clips.map((c) => <ClipItem key={c.id} c={c} onToast={onToast} />)}</div>;
+  return <div>{clips.map((c) => <ClipItem key={c.id} c={c} onToast={onToast} onRerender={onRerender} busy={busy} />)}</div>;
 }
 function srtTime(t) {
   const n = Math.max(0, Number(t) || 0);

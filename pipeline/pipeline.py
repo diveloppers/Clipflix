@@ -9408,6 +9408,118 @@ def story_main():
         raise RuntimeError('Unknown story stage: ' + str(stage))
 
 
+def queue_clip_fallback_job(specs, warnings):
+    """Queue a separate FFmpeg fallback job and hand off to /api/start."""
+    fb_job_rows = insert('jobs', {'project_id': cfg['projectId'], 'type': 'render_clip_fallback', 'status': 'queued', 'progress': 0, 'stage': 'Queued FFmpeg fallback'})
+    fb_job = (fb_job_rows[0] if isinstance(fb_job_rows, list) and fb_job_rows else None) or {}
+    fb_job_id = str(fb_job.get('id') or '')
+    if not fb_job_id:
+        raise RuntimeError('Could not create FFmpeg fallback job')
+    proj_rows = rest('projects?id=eq.' + cfg['projectId'] + '&select=options,error&limit=1', 'GET')
+    cur = {}
+    prev_error = ''
+    if isinstance(proj_rows, list) and proj_rows:
+        if isinstance(proj_rows[0].get('options'), dict):
+            cur = dict(proj_rows[0].get('options') or {})
+        prev_error = str(proj_rows[0].get('error') or '')
+    warn_list = []
+    for w in ([prev_error] if prev_error else []) + [str(w) for w in (warnings or []) if str(w or '').strip()]:
+        if w and w not in warn_list:
+            warn_list.append(w)
+    cur['remotionFallback'] = {'specs': specs, 'warnings': [str(w) for w in (warnings or []) if str(w or '').strip()]}
+    patch('projects', 'id=eq.' + cfg['projectId'], {'options': cur, 'status': 'rendering', 'error': ' | '.join(warn_list)[:2000] or None})
+    # Mark this job done BEFORE starting the fallback job (one healthy job per user).
+    patch('jobs', 'id=eq.' + cfg['jobId'], {'status': 'done', 'progress': 100, 'stage': 'Animated render failed; FFmpeg fallback queued'})
+    r = requests.post(
+        cfg['appUrl'] + '/api/start',
+        headers={'Content-Type': 'application/json', 'Authorization': 'Bearer ' + cfg['jwt']},
+        json={'projectId': cfg['projectId'], 'jobId': fb_job_id, 'stage': 'render_clip_fallback'},
+        timeout=120,
+    )
+    if not r.ok:
+        raise RuntimeError('Could not start FFmpeg fallback: ' + r.text[:250])
+    log('queued FFmpeg fallback job ' + fb_job_id)
+
+
+def rerender_remotion_main():
+    """Re-render one saved clip with Remotion, reusing the saved timings/plan."""
+    clip_id = str(cfg.get('clipId') or '')
+    if not clip_id:
+        raise RuntimeError('Missing clip id for re-render.')
+    proj_rows = rest('projects?id=eq.' + cfg['projectId'] + '&select=*&limit=1', 'GET')
+    project = (proj_rows[0] if isinstance(proj_rows, list) and proj_rows else {}) or {}
+    options = project.get('options') if isinstance(project.get('options'), dict) else {}
+    clip_rows = rest('clips?id=eq.' + clip_id + '&project_id=eq.' + cfg['projectId'] + '&select=*&limit=1', 'GET')
+    clip = (clip_rows[0] if isinstance(clip_rows, list) and clip_rows else {}) or {}
+    if not clip:
+        raise RuntimeError('Clip not found.')
+    cs = float(clip.get('start_seconds') if clip.get('start_seconds') is not None else (clip.get('start_sec') or 0))
+    ce = float(clip.get('end_seconds') if clip.get('end_seconds') is not None else (clip.get('end_sec') or 0))
+    if ce <= cs:
+        raise RuntimeError('Clip timing is invalid.')
+    if ce - cs > REMOTION_MAX_SECONDS:
+        raise RuntimeError('This clip is longer than 3 minutes, so it cannot use Animated rendering.')
+    step(3, 'Downloading stored source', 'downloading')
+    work_source = download_source_to_local(source_ref(), 'source.mp4')
+    tr_rows = rest('transcripts?project_id=eq.' + cfg['projectId'] + '&select=language,words&limit=1', 'GET')
+    trow = tr_rows[0] if isinstance(tr_rows, list) and tr_rows else {}
+    words = []
+    for w in (trow.get('words') or []):
+        if not isinstance(w, dict):
+            continue
+        try:
+            words.append({
+                'w': str(w.get('w', w.get('word', '')) or ''),
+                's': float(w.get('s', w.get('start', 0)) or 0),
+                'e': float(w.get('e', w.get('end', 0)) or 0),
+            })
+        except Exception:
+            continue
+    language = trow.get('language') or options.get('language') or 'auto'
+    caption_language = options.get('captionLanguage') or 'original'
+    outputs = clip.get('outputs') if isinstance(clip.get('outputs'), dict) else {}
+    formats = [f for f in outputs.keys() if f in REMOTION_FORMAT_SIZES]
+    if not formats:
+        formats = [f for f in (cfg.get('outputFormats') or []) if f in REMOTION_FORMAT_SIZES] or ['9:16']
+    breakdown = dict(clip.get('breakdown') or {})
+    saved = breakdown.get('remotion') if isinstance(breakdown.get('remotion'), dict) else {}
+    choice = _remotion_choice(saved, options, 0, clip)
+    window_words = [
+        {'w': str(w.get('w', '')), 's': float(w.get('s', 0)), 'e': float(w.get('e', 0))}
+        for w in words if float(w.get('s', 0)) >= cs - 0.05 and float(w.get('e', 0)) <= ce + 0.05
+    ]
+    specs = []
+    for fmt in formats:
+        props = build_remotion_clip_props(cs, ce, fmt, options, language, caption_language, words, window_words, work_source, choice)
+        specs.append({'clipId': clip_id, 'index': 0, 'format': fmt, 'props': props, 'fallbackWords': window_words})
+    rmeta = dict(saved)
+    for key in ('template', 'captionPreset', 'theme', 'emojis', 'hook'):
+        if key in choice:
+            rmeta[key] = choice[key]
+    rmeta['engine'] = 'remotion'
+    rmeta['renderProps'] = [s['props'] for s in specs]
+    breakdown['remotion'] = rmeta
+    patch('clips', 'id=eq.' + clip_id, {
+        'breakdown': breakdown,
+        'engine': 'remotion',
+        'template': choice.get('template') or 'clip_modern',
+        'status': 'rendering',
+        'error': None,
+    })
+    estimate = int(25 + sum(20 + (s['props']['durationInFrames'] / 30.0) * 0.75 for s in specs))
+    try:
+        step(99, 'Starting animated re-render', 'rendering')
+        start_remotion_render('clips', specs, estimate)
+    except Exception as e:
+        log('animated re-render handoff failed: ' + safe_msg(e))
+        try:
+            queue_clip_fallback_job(specs, ['Animated re-render could not start; FFmpeg fallback was queued.'])
+        except Exception as e2:
+            log('re-render fallback queue failed: ' + safe_msg(e2))
+            patch('clips', 'id=eq.' + clip_id, {'status': 'failed', 'error': safe_msg(e)[:500]})
+            raise
+
+
 def render_fallback_main():
     """Render clips that failed in the Remotion sandbox with FFmpeg instead."""
     rows = rest('projects?id=eq.' + cfg['projectId'] + '&select=*&limit=1', 'GET')
@@ -9561,6 +9673,8 @@ def main():
         fetch_main()
     elif job_type == 'render_clip_fallback':
         render_fallback_main()
+    elif job_type == 'rerender_clip_remotion':
+        rerender_remotion_main()
     elif job_type == 'story' or stage.startswith('story_'):
         story_main()
     else:

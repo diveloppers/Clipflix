@@ -183,7 +183,7 @@ export async function POST(req) {
   const token = bearer(req);
   if (!token) return Response.json({ error: 'Not signed in' }, { status: 401 });
   const body = await req.json().catch(() => ({}));
-  const { projectId, jobId, stage } = body || {};
+  const { projectId, jobId, stage, clipId } = body || {};
   if (!projectId) return Response.json({ error: 'Missing projectId' }, { status: 400 });
   console.log('[start] request', JSON.stringify({ projectId, jobId: jobId || null, stage: stage || null, at: new Date().toISOString() }));
 
@@ -207,8 +207,16 @@ export async function POST(req) {
   const legacyBlobSource = !hasSource && !!project.source_blob_url && /blob\.vercel-storage\.com/i.test(String(project.source_blob_url));
   const storyStages = new Set(['story_script','story_images','story_voice','story_render','story_full']);
   const clipFallbackStage = stage === 'render_clip_fallback';
-  const requestedStage = clipFallbackStage ? 'render_clip_fallback' : (storyStages.has(stage) ? stage : (stage === 'generate' ? 'generate' : (stage === 'fetch' ? 'fetch' : (hasSource ? 'generate' : 'fetch'))));
-  const jobType = requestedStage === 'fetch' ? 'fetch' : (storyStages.has(requestedStage) ? 'story' : (requestedStage === 'render_clip_fallback' ? 'render_clip_fallback' : 'process_video'));
+  const clipRerenderStage = stage === 'rerender_clip_remotion';
+  const requestedStage = clipFallbackStage
+    ? 'render_clip_fallback'
+    : clipRerenderStage
+      ? 'rerender_clip_remotion'
+      : (storyStages.has(stage) ? stage : (stage === 'generate' ? 'generate' : (stage === 'fetch' ? 'fetch' : (hasSource ? 'generate' : 'fetch'))));
+  const jobType = requestedStage === 'fetch' ? 'fetch'
+    : (storyStages.has(requestedStage) ? 'story'
+      : (requestedStage === 'render_clip_fallback' ? 'render_clip_fallback'
+        : (requestedStage === 'rerender_clip_remotion' ? 'rerender_clip_remotion' : 'process_video')));
 
   // Only one healthy running job per user at a time. Never stop/kill a healthy
   // job just because a request is repeated, a page refreshed, or a double start
@@ -325,7 +333,7 @@ export async function POST(req) {
     : requestedStage === 'story_images' ? 'imaging'
     : requestedStage === 'story_voice' ? 'voicing'
     : (requestedStage === 'story_render' || requestedStage === 'story_full') ? 'rendering'
-    : requestedStage === 'render_clip_fallback' ? 'rendering'
+    : (requestedStage === 'render_clip_fallback' || requestedStage === 'rerender_clip_remotion') ? 'rendering'
     : 'downloading';
   const initialStage = requestedStage === 'fetch' ? 'Fetching source'
     : requestedStage === 'story_script' ? 'Writing script'
@@ -333,6 +341,7 @@ export async function POST(req) {
     : requestedStage === 'story_voice' ? 'Creating voiceover'
     : (requestedStage === 'story_render' || requestedStage === 'story_full') ? 'Rendering story video'
     : requestedStage === 'render_clip_fallback' ? 'Starting FFmpeg fallback'
+    : requestedStage === 'rerender_clip_remotion' ? 'Preparing animated clip re-render'
     : 'Starting cloud worker';
   if (jobRowId) {
     await sb.from('jobs').update({ status: 'running', stage: initialStage, progress: 1, type: jobType, error: null }).eq('id', jobRowId);
@@ -453,6 +462,7 @@ export async function POST(req) {
       fontSha256,
       jobType,
       stage: requestedStage,
+      clipId: clipId || '',
       aiQuery: project.ai_query || '',
       outputFormats: Array.isArray(project.output_formats) && project.output_formats.length ? project.output_formats : ['9:16'],
     };
