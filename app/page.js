@@ -32,6 +32,16 @@ function fmtBytes(n) {
   return (v / (1024 * 1024 * 1024)).toFixed(2) + ' GB';
 }
 
+function normalizeOutputSize(ref) {
+  if (!ref) return 0;
+  if (typeof ref === 'string') return 0;
+  if (typeof ref === 'object') {
+    if (Number(ref.size)) return Number(ref.size);
+    if (Array.isArray(ref.parts)) return ref.parts.reduce((n, p) => n + Number(p?.size || 0), 0);
+  }
+  return 0;
+}
+
 function publicClipUrl(path) {
   if (!path) return '';
   try {
@@ -226,7 +236,11 @@ async function authedPost(url, body) {
     body: JSON.stringify(body || {}),
   });
   const j = await r.json().catch(() => ({}));
-  if (!r.ok) throw new Error(j.error || 'Request failed (' + r.status + ')');
+  if (!r.ok) {
+    const err = new Error(j.error || 'Request failed (' + r.status + ')');
+    err.data = j;
+    throw err;
+  }
   return j;
 }
 function Dashboard() {
@@ -238,6 +252,7 @@ function Dashboard() {
   const [email, setEmail] = useState(null);
   const [confirm, setConfirm] = useState(null); // {type, project}
   const [busyAction, setBusyAction] = useState(false);
+  const [confirmError, setConfirmError] = useState('');
   const { items: toasts, push: toast } = useToasts();
 
   useBackLayer(tab !== 'home', (state) => {
@@ -284,6 +299,43 @@ function Dashboard() {
     return () => { supabase.removeChannel(ch); clearInterval(t); };
   }, [load]);
 
+  useEffect(() => {
+    if (!confirm) return undefined;
+    if (confirm.type === 'delete_project' && !confirm.preview) {
+      let off = false;
+      authedPost('/api/delete', { projectId: confirm.project.id, action: 'preview' }).then((r) => {
+        if (!off) setConfirm((c) => (c && c.type === 'delete_project' && c.project.id === confirm.project.id ? { ...c, preview: { fileCount: r.fileCount || 0, bytes: r.bytes || 0 } } : c));
+      }).catch(() => {});
+      return () => { off = true; };
+    }
+    if (confirm.type === 'free_space' && !confirm.preview) {
+      const targets = projects.filter((p) => Array.isArray(p.source_parts) && p.source_parts.length);
+      let fileCount = 0; let bytes = 0;
+      for (const p of targets) {
+        fileCount += p.source_parts.length;
+        bytes += Number(p.source_size || 0);
+      }
+      setConfirm((c) => (c && c.type === 'free_space' ? { ...c, preview: { fileCount, bytes } } : c));
+    }
+    if (confirm.type === 'delete_failed' && !confirm.preview) {
+      const targets = projects.filter((p) => p.status === 'failed');
+      let fileCount = 0; let bytes = 0;
+      for (const p of targets) {
+        fileCount += Array.isArray(p.source_parts) ? p.source_parts.length : 0;
+        bytes += Number(p.source_size || 0);
+        for (const c of (p.clips || [])) {
+          fileCount += 1;
+          if (c.output_path) {
+            const r = normalizeOutputSize(c.outputs?.['9:16'] || c.output_path);
+            bytes += r;
+          }
+        }
+      }
+      setConfirm((c) => (c && c.type === 'delete_failed' ? { ...c, preview: { fileCount, bytes, projects: targets.length } } : c));
+    }
+    return undefined;
+  }, [confirm?.type, confirm?.project?.id, confirm?.preview, projects]);
+
   const recent = projects.slice(0, 4);
   const activeCount = projects.filter((p) => !['done', 'failed', 'fetched'].includes(p.status)).length;
   const localBytes = projects.reduce((n, p) => n + (Array.isArray(p.source_parts) && p.source_parts.length && p.source_size ? Number(p.source_size) : 0), 0);
@@ -321,20 +373,25 @@ function Dashboard() {
   async function doConfirm() {
     if (!confirm) return;
     setBusyAction(true);
+    setConfirmError('');
     try {
       if (confirm.type === 'delete_project') {
-        await authedPost('/api/delete', { projectId: confirm.project.id });
-        toast('Project deleted', 'success');
+        const r = await authedPost('/api/delete', { projectId: confirm.project.id });
+        toast(`Freed ${fmtBytes(r.bytesFreed) || '0 MB'} (${r.filesDeleted || 0} file${r.filesDeleted === 1 ? '' : 's'}) · Project deleted`, 'success');
       } else if (confirm.type === 'delete_failed') {
         const r = await authedPost('/api/delete', { action: 'delete_failed' });
-        toast(`Deleted ${r.deleted || 0} failed project(s)`, 'success');
+        if (!r.ok) throw Object.assign(new Error(r.error || 'Some projects could not be deleted.'), { data: r });
+        toast(`Deleted ${r.deleted || 0} failed project(s) · Freed ${fmtBytes(r.bytesFreed) || '0 MB'} (${r.filesDeleted || 0} files)`, 'success');
       } else if (confirm.type === 'free_space') {
         // Free space for all projects that have stored source
         const targets = projects.filter((p) => Array.isArray(p.source_parts) && p.source_parts.length);
+        let filesDeleted = 0; let bytesFreed = 0;
         for (const p of targets) {
-          await authedPost('/api/delete', { projectId: p.id, action: 'free_space' });
+          const r = await authedPost('/api/delete', { projectId: p.id, action: 'free_space' });
+          filesDeleted += r.filesDeleted || 0;
+          bytesFreed += r.bytesFreed || 0;
         }
-        toast(`Freed source storage for ${targets.length} project(s)`, 'success');
+        toast(`Freed ${fmtBytes(bytesFreed) || '0 MB'} (${filesDeleted} file${filesDeleted === 1 ? '' : 's'})`, 'success');
       } else if (confirm.type === 'sign_out') {
         await supabase.auth.signOut();
         setConfirm(null);
@@ -342,9 +399,12 @@ function Dashboard() {
         return;
       }
       setConfirm(null);
+      setConfirmError('');
       await load();
     } catch (e) {
-      toast((e && e.message) || String(e), 'error');
+      const msg = (e && e.message) || String(e);
+      setConfirmError(msg);
+      toast(msg, 'error');
     }
     setBusyAction(false);
   }
@@ -387,13 +447,49 @@ function Dashboard() {
       {tab === 'account' && <AccountTab projects={projects} storageBytes={storageBytes} storageLimitBytes={storageLimitBytes} onFreeSpace={() => setConfirm({ type: 'free_space' })} onBack={() => backOne(() => setTab('home'))} onSignOut={() => setConfirm({ type: 'sign_out' })} />}
 
       {confirm && confirm.type === 'delete_project' && (
-        <ConfirmSheet title='Delete project?' body={`This will delete "${confirm.project.video_title || confirm.project.title || 'this project'}", its clips, transcript, and stored source video.`} confirmLabel='Delete' danger busy={busyAction} onConfirm={doConfirm} onCancel={() => !busyAction && setConfirm(null)} />
+        <ConfirmSheet
+          title='Delete project?'
+          description={`This permanently deletes "${confirm.project.video_title || confirm.project.title || 'this project'}", its clips, transcript, dubs and story files, and its stored source video from the database and Supabase Storage. Nothing is kept.`}
+          fileCount={confirm.preview ? confirm.preview.fileCount : undefined}
+          bytes={confirm.preview ? confirm.preview.bytes : undefined}
+          confirmLabel='Delete project'
+          danger
+          busy={busyAction}
+          error={confirmError}
+          onRetry={confirmError ? doConfirm : undefined}
+          onConfirm={doConfirm}
+          onCancel={() => { if (!busyAction) { setConfirmError(''); setConfirm(null); } }}
+        />
       )}
       {confirm && confirm.type === 'delete_failed' && (
-        <ConfirmSheet title='Delete all failed projects?' body='This will delete every failed project, including their clips and stored source videos.' confirmLabel='Delete failed' danger busy={busyAction} onConfirm={doConfirm} onCancel={() => !busyAction && setConfirm(null)} />
+        <ConfirmSheet
+          title={'Delete all failed projects' + (confirm.preview?.projects ? ` (${confirm.preview.projects})` : '') + '?'}
+          description='This permanently deletes every failed project, including their clips, thumbnails, dubs, story files and stored source videos from the database and Supabase Storage. A project is only removed when every file is verified deleted.'
+          fileCount={confirm.preview ? confirm.preview.fileCount : undefined}
+          bytes={confirm.preview ? confirm.preview.bytes : undefined}
+          confirmLabel='Delete failed'
+          danger
+          busy={busyAction}
+          error={confirmError}
+          onRetry={confirmError ? doConfirm : undefined}
+          onConfirm={doConfirm}
+          onCancel={() => { if (!busyAction) { setConfirmError(''); setConfirm(null); } }}
+        />
       )}
       {confirm && confirm.type === 'free_space' && (
-        <ConfirmSheet title='Free stored source videos?' body='This deletes the stored source video parts from Supabase Storage for your projects (keeps generated clips and the transcript). You will need to fetch/upload again to re-generate.' confirmLabel='Free space' busy={busyAction} onConfirm={doConfirm} onCancel={() => !busyAction && setConfirm(null)} />
+        <ConfirmSheet
+          title='Free stored source videos?'
+          description='This deletes the stored source video parts and working files (story scenes, chapters, caches) from Supabase Storage for your projects. Generated clips and finished outputs stay. Re-running will need the video uploaded again.'
+          fileCount={confirm.preview ? confirm.preview.fileCount : undefined}
+          bytes={confirm.preview ? confirm.preview.bytes : undefined}
+          confirmLabel='Free space'
+          danger
+          busy={busyAction}
+          error={confirmError}
+          onRetry={confirmError ? doConfirm : undefined}
+          onConfirm={doConfirm}
+          onCancel={() => { if (!busyAction) { setConfirmError(''); setConfirm(null); } }}
+        />
       )}
       {confirm && confirm.type === 'sign_out' && (
         <ConfirmSheet title='Sign out?' body='You will need to sign in again to access your projects.' confirmLabel='Sign out' busy={busyAction} onConfirm={doConfirm} onCancel={() => !busyAction && setConfirm(null)} />

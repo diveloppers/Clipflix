@@ -126,7 +126,10 @@ export default function ProjectPage() {
   const [err, setErr] = useState('');
   const [toast, setToast] = useState('');
   const [busy, setBusy] = useState(false);
-  const [confirmAction, setConfirmAction] = useState(null); // 'delete' | 'free_space'
+  const [confirmAction, setConfirmAction] = useState(null); // 'delete' | 'free_space' | {type}
+  const [deleteResult, setDeleteResult] = useState(null);
+  const [deleteError, setDeleteError] = useState('');
+  const [deletePreview, setDeletePreview] = useState(null);
   const [genQuality, setGenQuality] = useState('1080');
   const [genLen, setGenLen] = useState('30-60');
   const [genMax, setGenMax] = useState(5);
@@ -279,6 +282,20 @@ export default function ProjectPage() {
   }, [id]);
 
   useEffect(() => { load(); }, [load]);
+  useEffect(() => {
+    if (!project || confirmAction !== 'delete') { setDeletePreview(null); return; }
+    if (deleteResult) return;
+    let off = false;
+    (async () => {
+      try {
+        const { data: { session } } = await supabase.auth.getSession();
+        const r = await fetch('/api/delete', { method: 'POST', headers: { 'Content-Type': 'application/json', Authorization: 'Bearer ' + (session?.access_token || '') }, body: JSON.stringify({ projectId: project.id, action: 'preview' }) });
+        const j = await r.json().catch(() => ({}));
+        if (!off && r.ok) setDeletePreview({ fileCount: j.fileCount || 0, bytes: j.bytes || 0 });
+      } catch {}
+    })();
+    return () => { off = true; };
+  }, [project?.id, confirmAction, deleteResult]);
 
   useEffect(() => {
     if (!project?.id || project.status !== 'fetched') return;
@@ -474,18 +491,23 @@ export default function ProjectPage() {
 
   async function doDeleteProject() {
     if (!project) return;
-    setBusy(true); setErr('');
+    setBusy(true); setErr(''); setDeleteError('');
     try {
       const { data: { session } } = await supabase.auth.getSession();
-      const r = await fetch('/api/delete', { method: 'POST', headers: { 'Content-Type': 'application/json', Authorization: 'Bearer ' + session.access_token }, body: JSON.stringify({ projectId: project.id }) });
+      const r = await fetch('/api/delete', { method: 'POST', headers: { 'Content-Type': 'application/json', Authorization: 'Bearer ' + (session?.access_token || '') }, body: JSON.stringify({ projectId: project.id }) });
       const j = await r.json().catch(() => ({}));
-      if (!r.ok) throw new Error(j.error || 'Delete failed');
-      window.location.href = '/';
+      if (!r.ok || !j.ok) {
+        const msg = j.error || 'Delete failed';
+        const extra = j.filesDeleted ? ` Removed ${j.filesDeleted} file${j.filesDeleted === 1 ? '' : 's'} first.` : '';
+        setDeleteError(msg + extra);
+        setBusy(false);
+        return;
+      }
+      setDeleteResult(j);
     } catch (e) {
-      setErr((e && e.message) || String(e));
-      setBusy(false);
-      setConfirmAction(null);
+      setDeleteError((e && e.message) || String(e));
     }
+    setBusy(false);
   }
 
   async function doFreeSpace() {
@@ -610,7 +632,7 @@ export default function ProjectPage() {
                   <span className='tiny' style={{ alignSelf: 'center' }}>Tip: use “Download on my phone” from the New project screen.</span>
                 )}
                 {hasSourceParts && <button className='btn ghost small' onClick={() => setConfirmAction('free_space')} disabled={busy}>Free space</button>}
-                <button className='btn ghost small' onClick={() => setConfirmAction('delete')} disabled={busy}>Delete</button>
+                <button className='btn ghost small' onClick={() => { setDeleteResult(null); setDeleteError(''); setConfirmAction('delete'); }} disabled={busy}>Delete</button>
               </div>
             </div>
 
@@ -1253,13 +1275,24 @@ export default function ProjectPage() {
         )}
         {confirmAction === 'delete' && (
           <ConfirmSheet
-            title='Delete project?'
-            body='This will permanently delete this project, its clips, transcript, dubs, story files, and stored source video from the database and Supabase Storage.'
-            confirmLabel='Delete'
-            danger
+            title={deleteResult ? 'Project deleted' : 'Delete project?'}
+            body={deleteResult
+              ? `Freed ${fmtBytes(deleteResult.bytesFreed) || '0 MB'} (${deleteResult.filesDeleted} file${deleteResult.filesDeleted === 1 ? '' : 's'}). Every clip, source, dub, story file and database row for this project was removed.`
+              : 'This permanently deletes this project from the database and removes every clip, thumbnail, dub, story file and stored source video from Supabase Storage. Nothing is kept.'}
+            description={deleteResult ? undefined : 'This permanently deletes this project from the database and removes every clip, thumbnail, dub, story file and stored source video from Supabase Storage. Nothing is kept.'}
+            fileCount={!deleteResult && deletePreview ? deletePreview.fileCount : undefined}
+            bytes={!deleteResult && deletePreview ? deletePreview.bytes : undefined}
+            confirmLabel={deleteResult ? 'Done' : 'Delete project'}
+            danger={!deleteResult}
             busy={busy}
-            onConfirm={doDeleteProject}
-            onCancel={() => !busy && setConfirmAction(null)}
+            error={deleteError}
+            onRetry={deleteError ? doDeleteProject : undefined}
+            onConfirm={deleteResult ? () => { window.location.href = '/'; } : doDeleteProject}
+            onCancel={() => {
+              if (busy) return;
+              if (deleteResult) { window.location.href = '/'; return; }
+              setDeleteError(''); setConfirmAction(null);
+            }}
           />
         )}
         {confirmAction === 'free_space' && (
