@@ -141,7 +141,14 @@ export async function POST(req) {
   if (action === 'regen_narration') {
     if (!openrouterKey && !deepseekKey) return Response.json({ error: 'Missing AI key' }, { status: 400 });
     const scene = scenes[idx];
-    const prompt = `Rewrite the narration for this one scene. Keep it short and spoken (one or two sentences). Return ONLY JSON {"narration":"..."}.\n\nStory title: ${project.title || ''}\nStyle bible: ${JSON.stringify(storyboard?.style_bible || {})}\nScene image prompt: ${scene.image_prompt || ''}\nCurrent narration: ${scene.narration || ''}`;
+    const storyOpts = project.options?.story && typeof project.options.story === 'object' ? project.options.story : {};
+    const tone = String(storyOpts.tone || storyboard?.meta?.tone || 'cinematic').toLowerCase();
+    const angle = String(storyOpts.angle || storyboard?.meta?.angle || '60s_story');
+    const explainer = !!(storyboard?.meta?.explainer || angle === '5_facts' || angle === 'simple' || tone === 'documentary');
+    const factRule = explainer
+      ? 'CRITICAL: Never invent facts, numbers, names, dates or events. Only use facts present in the source/topic. Stay strictly accurate.'
+      : 'Do not invent fake facts, statistics or quotes presented as real.';
+    const prompt = `Rewrite the narration for this one scene as a professional short-form scriptwriter. Make it vivid but natural to speak aloud, short (one or two sentences), emotionally engaging and advancing the story arc. Tone: ${tone}. ${factRule} Return ONLY JSON {"narration":"..."}.\n\nStory title: ${project.title || ''}\nStyle bible: ${JSON.stringify(storyboard?.style_bible || {})}\nScene image prompt: ${scene.image_prompt || ''}\nCurrent narration: ${scene.narration || ''}`;
     const out = await llm(prompt, 'You write short voiceover narration. Reply with ONLY valid JSON.', { openrouterKey, deepseekKey, deepseekModel });
     const narration = String(out?.narration || out?.text || '').trim();
     if (!narration) return Response.json({ error: 'LLM returned no narration' }, { status: 500 });

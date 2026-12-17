@@ -630,6 +630,7 @@ const POST_LANG_OPTIONS = [['same', 'Same as video'], ['en', 'English']];
 const LONG_MODE_OPTIONS = [['best_segment', 'Best segment (one continuous stretch)'], ['highlights_reel', 'Highlights reel (stitched moments)']];
 const ONOFF_OPTIONS = [['on', 'On'], ['off', 'Off']];
 const STORY_ANGLE_OPTIONS = [['60s_story', '60 second story'], ['5_facts', '5 facts'], ['cliffhanger', 'Cliffhanger version'], ['simple', 'Explain it simply'], ['custom', 'Custom instruction']];
+const STORY_TONE_OPTIONS = [['cinematic', 'Cinematic'], ['emotional', 'Emotional'], ['funny', 'Funny'], ['documentary', 'Documentary']];
 const STORY_LENGTH_OPTIONS = [['30', '30 seconds'], ['60', '60 seconds'], ['90', '90 seconds'], ['180', '180 seconds (3 min)']];
 const IDEA_LENGTH_OPTIONS = [['short', 'Short'], ['long', 'Long']];
 const IDEA_SHORT_OPTIONS = [['30', '30 seconds'], ['60', '60 seconds'], ['90', '90 seconds']];
@@ -834,6 +835,7 @@ function VideoModeCard({ mode, toast, voices, onDone, selectedMode, onOpen, onBa
   const [longMode, setLongMode] = useState('best_segment');
   const [storyAngle, setStoryAngle] = useState('60s_story');
   const [storyAngleText, setStoryAngleText] = useState('');
+  const [storyTone, setStoryTone] = useState('cinematic');
   const [storyLen, setStoryLen] = useState('60');
   const [language, setLanguage] = useState('auto');
   const [artStyle, setArtStyle] = useState('bold_cartoon');
@@ -883,7 +885,7 @@ function VideoModeCard({ mode, toast, voices, onDone, selectedMode, onOpen, onBa
       } else if (mode === 'story') {
         if (!rights) throw new Error('Please confirm you own this content or have the rights before generating.');
         const story = {
-          angle: storyAngle, angleText: storyAngleText || '', lengthSec: Number(storyLen) || 60,
+          angle: storyAngle, angleText: storyAngleText || '', tone: storyTone || 'cinematic', lengthSec: Number(storyLen) || 60,
           artStyle, artStyleText: artStyleText || '', format: storyFormat || '9:16',
           captions: !!storyCaptions, voiceEnabled: !!voiceEnabled, voiceMode: voiceMode || 'auto',
           voiceId: voiceMode === 'manual' ? (voiceId || '') : '', ideaText: '',
@@ -964,6 +966,7 @@ function VideoModeCard({ mode, toast, voices, onDone, selectedMode, onOpen, onBa
                 <input value={storyAngleText} onChange={(e) => setStoryAngleText(e.target.value)} placeholder='e.g. Make it dramatic and mysterious' />
               </div>
             )}
+            <OptionRow label='Tone' value={labelFor(STORY_TONE_OPTIONS, storyTone)} onClick={() => setSheet({ title: 'Tone', options: STORY_TONE_OPTIONS, value: storyTone, onSelect: setStoryTone })} />
             <OptionRow label='Target length' value={labelFor(STORY_LENGTH_OPTIONS, storyLen)} onClick={() => setSheet({ title: 'Target length', options: STORY_LENGTH_OPTIONS, value: storyLen, onSelect: setStoryLen })} />
             <OptionRow label='Spoken language' value={labelFor(LANG_OPTIONS, language)} onClick={() => setSheet({ title: 'Spoken language', options: LANG_OPTIONS, value: language, onSelect: setLanguage })} />
             <OptionRow label='Art style' value={labelFor(STYLE_OPTIONS, artStyle)} onClick={() => setSheet({ title: 'Art style', options: STYLE_OPTIONS, value: artStyle, onSelect: setArtStyle })} />
@@ -1008,6 +1011,7 @@ function IdeaVideoCard({ toast, usage, voices, onDone, selectedMode, onOpen, onB
   const [longLen, setLongLen] = useState('180');
   const [format, setFormat] = useState('9:16');
   const [language, setLanguage] = useState('auto');
+  const [tone, setTone] = useState('cinematic');
   const [artStyle, setArtStyle] = useState('bold_cartoon');
   const [artStyleText, setArtStyleText] = useState('');
   const [captions, setCaptions] = useState(true);
@@ -1032,7 +1036,7 @@ function IdeaVideoCard({ toast, usage, voices, onDone, selectedMode, onOpen, onB
     try {
       if (!ideaText.trim()) throw new Error('Type a topic or paste a script first.');
       const story = {
-        angle: '60s_story', angleText: '', lengthSec, artStyle, artStyleText: artStyleText || '',
+        angle: '60s_story', angleText: '', tone: tone || 'cinematic', lengthSec, artStyle, artStyleText: artStyleText || '',
         format: format || '9:16', captions: !!captions, voiceEnabled: !!voiceEnabled,
         voiceMode: voiceMode || 'auto', voiceId: voiceMode === 'manual' ? (voiceId || '') : '',
         ideaText: ideaText.trim(), captionSize: 'large', language: language || 'auto',
@@ -1095,6 +1099,7 @@ function IdeaVideoCard({ toast, usage, voices, onDone, selectedMode, onOpen, onB
           <OptionRow label='Duration' value={labelFor(durationOptions, durationValue)} onClick={() => setSheet({ title: 'Duration', options: durationOptions, value: durationValue, onSelect: (v) => { if (lengthKind === 'short') setShortLen(v); else setLongLen(v); } })} />
           <OptionRow label='Format' value={labelFor(FORMAT_OPTIONS, format)} onClick={() => setSheet({ title: 'Format', options: FORMAT_OPTIONS, value: format, onSelect: setFormat })} />
           <OptionRow label='Spoken language' value={labelFor(LANG_OPTIONS, language)} onClick={() => setSheet({ title: 'Spoken language', options: LANG_OPTIONS, value: language, onSelect: setLanguage })} />
+          <OptionRow label='Tone' value={labelFor(STORY_TONE_OPTIONS, tone)} onClick={() => setSheet({ title: 'Tone', options: STORY_TONE_OPTIONS, value: tone, onSelect: setTone })} />
           <OptionRow label='Art style' value={labelFor(STYLE_OPTIONS, artStyle)} onClick={() => setSheet({ title: 'Art style', options: STYLE_OPTIONS, value: artStyle, onSelect: setArtStyle })} />
           {artStyle === 'custom' && <input value={artStyleText} onChange={(e) => setArtStyleText(e.target.value)} placeholder='e.g. cinematic 3D, pastel colors' />}
           <OptionRow label='Captions' value={captions ? 'On' : 'Off'} onClick={() => setSheet({ title: 'Captions', options: [[true, 'On'], [false, 'Off']], value: captions, onSelect: (v) => setCaptions(!!v) })} />

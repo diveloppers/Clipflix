@@ -6371,6 +6371,7 @@ def story_script_main():
     angle_text = str(story.get('angleText') or '').strip()
     length_sec = int(story.get('lengthSec') or 60)
     language = str(story.get('language') or options.get('language') or 'auto')
+    tone = str(story.get('tone') or 'cinematic').strip().lower()
     art_style = str(story.get('artStyle') or 'bold_cartoon')
     art_style_text = str(story.get('artStyleText') or '').strip()
     fmt = story_format(story.get('format') or '9:16')
@@ -6390,9 +6391,30 @@ def story_script_main():
         'flat_vector': 'flat vector illustration, clean shapes, minimal shading, modern colors',
         'custom': art_style_text or 'cinematic illustration',
     }
+    tone_map = {
+        'cinematic': 'CINEMATIC: dramatic and visual, suspenseful pacing, punchy short sentences, vivid sensory detail, movie-trailer energy.',
+        'emotional': 'EMOTIONAL: warm and heartfelt, personal stakes, sincere and vulnerable, let key moments breathe, moving payoff.',
+        'funny': 'FUNNY: witty and playful with surprising punchlines and natural comedic timing; charming, never cringe or forced.',
+        'documentary': 'DOCUMENTARY: authoritative, clear, measured and engaging; explain evidence/context plainly and stay strictly factual.',
+    }
+    if tone not in tone_map:
+        tone = 'cinematic'
+    tone_desc = tone_map[tone]
     art_desc = art_map.get(art_style, art_map['bold_cartoon'])
     angle_desc = angle_map.get(angle, angle_map['60s_story'])
-    system = 'You are a world-class short-form story writer. Reply with ONLY valid JSON.'
+    is_explainer = bool(
+        angle in ('5_facts', 'simple')
+        or tone == 'documentary'
+        or any(k in (angle_text or '').lower() for k in ('explain', 'fact', 'educational', 'tutorial', 'how to', 'history of'))
+    )
+    fact_rule = (
+        '- FACTUAL ACCURACY (EXPLAINER): Never invent facts, statistics, numbers, dates, names, quotes or events that are not in the SOURCE/TOPIC. '
+        'If the source does not support a detail, leave it out or stay general. Do not exaggerate or speculate. Every factual claim must be traceable to the source.\n'
+        if is_explainer else
+        '- Stay grounded in the SOURCE/TOPIC. Do not invent fake quotes, statistics or claims presented as real facts.\n'
+    )
+    system = 'You are a world-class professional short-form scriptwriter and story editor. Reply with ONLY valid JSON.'
+    critic_system = 'You are a demanding professional script doctor and fact-checking editor. Reply with ONLY valid JSON.'
 
     def _story_sb(raw, fallback_desc=art_desc):
         raw = raw if isinstance(raw, dict) else {}
@@ -6408,10 +6430,19 @@ def story_script_main():
             return None
         nar = str(sc.get('narration') or sc.get('text') or '').strip()
         img = str(sc.get('image_prompt') or sc.get('prompt') or '').strip()
+        shot = str(sc.get('shot_type') or sc.get('shot') or '').strip()
+        light = str(sc.get('lighting') or sc.get('light') or '').strip()
         if not nar:
             return None
         if not img:
             img = nar
+        extras = []
+        if shot and shot.lower() not in img.lower():
+            extras.append(f'Shot type: {shot}.')
+        if light and light.lower() not in img.lower():
+            extras.append(f'Lighting: {light}.')
+        if extras:
+            img = ' '.join(extras) + ' ' + img
         try:
             dur = float(sc.get('duration_est') or sc.get('duration') or 4.0)
         except Exception:
@@ -6421,6 +6452,8 @@ def story_script_main():
             'id': f's{idx+1}',
             'chapter': chapter_idx,
             'narration': nar[:700],
+            'shot_type': shot[:120],
+            'lighting': light[:160],
             'image_prompt': img[:1800],
             'duration_est': dur,
             'image_path': None,
@@ -6429,8 +6462,141 @@ def story_script_main():
             'duration_actual': None,
         }
 
+    def _script_shape():
+        return json.dumps({
+            'language_code': 'en',
+            'title': '...',
+            'style_bible': {
+                'characters': 'detailed fixed character descriptions (age, hair, clothing, distinguishing features; exact wording reused everywhere)',
+                'color_palette': '...',
+                'art_style': '...',
+                'mood': '...',
+            },
+            'scenes': [{
+                'narration': 'one or two short, vivid, natural spoken sentences',
+                'shot_type': 'e.g. close-up / medium shot / wide establishing shot / over-the-shoulder',
+                'lighting': 'e.g. golden-hour rim light / soft window light / moody neon / dramatic overhead',
+                'image_prompt': 'detailed prompt: shot type + lighting + action/emotion + exact repeated character/style details',
+                'duration_est': 5.0,
+            }],
+        }, indent=2)
+
+    def _script_rules(chapter_info=''):
+        return f"""- Professional scriptwriting craft: open with a strong hook in the very first scene that grabs attention in the first 3 seconds (a bold statement, mystery, surprising question, or high-stakes image). No slow throat-clearing intro.
+- Clear arc: setup -> rising tension or discovery -> a turn -> payoff ending in the final scene that resolves the promise (or lands a memorable final line). Every scene must move the story forward.
+- Create real emotion and stakes; make the audience feel something.
+- Write vivid but natural spoken lines: short sentences, concrete images, rhythm for the ear. Read-aloud friendly, no stiff essay prose, no cliches, no filler.
+- Each narration is one or two short spoken sentences. Keep the script tight: 6 to 14 scenes total (or 6 to 10 per chapter for long stories).
+- Image prompts MUST include: (1) explicit shot type, (2) explicit lighting, (3) action and emotion, (4) the SAME exact character description from the style bible repeated so characters look consistent across every scene, (5) art style and palette, (6) frame composition.
+- No on-image text, captions, logos or watermarks in the image prompt.
+- Frame composition (must be respected in every image_prompt): {story_frame_instruction(fmt)}
+{fact_rule}- Tone: {tone_desc}
+- Angle: {angle_desc}.
+- Art style: {art_desc}.
+- Spoken language: {language} (if auto, match the source language). Return language_code (ISO 639-1) for the narration.
+- Format: {fmt}.
+{chapter_info}"""
+
+    def _parse_script_out(out, fallback_style=None, fallback_title=None):
+        if not isinstance(out, dict):
+            return None
+        raw_scenes = out.get('scenes')
+        if not isinstance(raw_scenes, list) or len(raw_scenes) == 0:
+            return None
+        title = str(out.get('title') or fallback_title or '').strip()[:200]
+        sb_raw = out.get('style_bible') if isinstance(out.get('style_bible'), dict) else {}
+        return {
+            'language_code': normalize_lang_code(out.get('language_code') or out.get('language')) or None,
+            'title': title,
+            'style_bible': sb_raw,
+            'chapter_title': str(out.get('chapter_title') or '').strip()[:120],
+            'raw_scenes': raw_scenes,
+        }
+
+    def _critique_script(draft, tag, chapter_info=''):
+        critique_prompt = f"""Critique this draft script before publication. Be demanding and specific.
+Return ONLY valid JSON:
+{{"hook_score":0,"arc_score":0,"emotion_score":0,"spoken_score":0,"payoff_score":0,"image_prompt_score":0,"factual_risk":"low","issues":["..."],"must_fix":["..."],"rewrite_instructions":["..."]}}
+
+Check:
+- Does scene 1 hook immediately in the first 3 seconds?
+- Is there a clear arc (setup, rising tension, turn, payoff ending) with no filler scenes?
+- Is there genuine emotion/stakes and a satisfying payoff in the last scene?
+- Are lines vivid and natural spoken language rather than stiff written prose?
+- Tone match: {tone_desc}
+{fact_rule.strip()}
+- Does every image_prompt explicitly name shot type, lighting, and repeat consistent character/style details?
+- Does every narration stay concise and match the target duration?
+{chapter_info}
+Draft JSON:
+{json.dumps(draft, ensure_ascii=False)[:14000]}
+"""
+        try:
+            out = story_llm_json(critique_prompt, critic_system, tag=tag)
+            return out if isinstance(out, dict) else {}
+        except Exception as e:
+            log('story critique failed (continuing): ' + safe_msg(e))
+            return {}
+
+    def _rewrite_script(draft, critique, tag, chapter_info=''):
+        rewrite_prompt = f"""Rewrite this draft script using the editor's critique. Return the complete final script in the same JSON schema.
+Make it stronger: irresistible opening hook, clear arc, emotion, vivid natural spoken lines, and a payoff ending. Keep all facts accurate.
+
+Return ONLY valid JSON with this shape:
+{_script_shape()}
+
+Rules:
+{_script_rules(chapter_info)}
+
+Editor critique JSON:
+{json.dumps(critique, ensure_ascii=False)[:6000]}
+
+Draft JSON:
+{json.dumps(draft, ensure_ascii=False)[:14000]}
+
+SOURCE/TOPIC (use for factual grounding only):
+{transcript_text[:12000]}
+"""
+        try:
+            out = story_llm_json(rewrite_prompt, system, tag=tag)
+            parsed = _parse_script_out(out, fallback_style=draft.get('style_bible'), fallback_title=draft.get('title'))
+            if parsed and parsed['raw_scenes']:
+                if not parsed.get('style_bible'):
+                    parsed['style_bible'] = draft.get('style_bible') or {}
+                if not parsed.get('title'):
+                    parsed['title'] = draft.get('title') or ''
+                if not parsed.get('chapter_title'):
+                    parsed['chapter_title'] = draft.get('chapter_title') or ''
+                if not parsed.get('language_code'):
+                    parsed['language_code'] = draft.get('language_code')
+                return parsed
+        except Exception as e:
+            log('story rewrite failed, using draft: ' + safe_msg(e))
+        return draft
+
+    def _write_critique_rewrite(prompt, write_tag, critique_tag, rewrite_tag, chapter_info='', fallback_title=None):
+        draft_out = story_llm_json(prompt, system, tag=write_tag)
+        draft = _parse_script_out(draft_out, fallback_title=fallback_title)
+        if not draft:
+            return None, {}, None
+        draft['style_bible'] = draft.get('style_bible') if draft.get('style_bible') else {}
+        critique = _critique_script(draft, critique_tag, chapter_info=chapter_info)
+        final = _rewrite_script(draft, critique, rewrite_tag, chapter_info=chapter_info)
+        return final, critique, draft
+
     existing_sb = project.get('storyboard') if isinstance(project.get('storyboard'), dict) else {}
     is_long = length_sec >= 180
+    resolved_language = normalize_lang_code(language)
+    last_critique = {}
+
+    def _meta_long():
+        return {
+            'angle': angle, 'angleText': angle_text, 'tone': tone, 'lengthSec': length_sec,
+            'format': fmt, 'artStyle': art_style, 'language': language,
+            'resolvedLanguage': resolved_language or language, 'explainer': is_explainer,
+            'longForm': True, 'chapterCount': chapter_count,
+            'scriptReview': last_critique,
+        }
 
     if is_long:
         # Long generated videos are built chapter by chapter. Each scripted
@@ -6452,39 +6618,32 @@ def story_script_main():
             story_step(pct, f'Writing chapter {ci+1}/{chapter_count}', 'scripting')
             prev_text = ' '.join(str(sc.get('narration') or '') for sc in scenes[-8:])[:1500]
             sb_text = json.dumps(sb) if sb else 'not set yet - invent it now and repeat it in every image_prompt'
-            prompt = f"""Create chapter {ci+1} of {chapter_count} for a long illustrated story video.
+            chapter_info = f'- This is chapter {ci+1} of {chapter_count}. Keep continuity with previous chapters and carry the overall arc forward. Target about {per_chapter} seconds for this chapter.\n- Previous scenes (do not repeat; continue from them): {prev_text or "none - this is the beginning"}\n- Style bible to repeat in every image_prompt: {sb_text}'
+            prompt = f"""Create chapter {ci+1} of {chapter_count} for a long illustrated story video. You are a professional scriptwriter.
 Return ONLY valid JSON with this shape:
-{{
-  "chapter_title": "...",
-  "title": "... (only needed on chapter 1)",
-  "style_bible": {{"characters":"detailed fixed character descriptions (or 'no recurring character')","color_palette":"...","art_style":"...","mood":"..."}},
-  "scenes": [
-    {{"narration":"short spoken sentence(s)","image_prompt":"detailed image prompt that repeats style bible and character details","duration_est":8.0}}
-  ]
-}}
+{_script_shape()}
 
 Rules:
-- 6 to 10 scenes for THIS chapter, target about {per_chapter} seconds (sum of duration_est close to this).
-- This is chapter {ci+1} of {chapter_count}; keep continuity with previous chapters.
-- First scene of chapter 1 MUST be a strong hook.
-- Each narration is short and spoken.
-- Each image_prompt must repeat the same character/style details so characters look consistent across scenes.
-- No on-image text instructions.
-- Frame composition (must be respected in every image_prompt): {story_frame_instruction(fmt)}
-- Angle: {angle_desc}.
-- Art style: {art_desc}.
-- Spoken language: {language} (if auto, match the source language).
-- Format: {fmt}.
-- Style bible to repeat in every image_prompt: {sb_text}
-- Previous scenes (do not repeat): {prev_text or 'none - this is the beginning'}
+{_script_rules(chapter_info)}
+- 6 to 10 scenes for THIS chapter (sum of duration_est close to {per_chapter} seconds).
+- Chapter 1 first scene MUST be the strongest hook. Final chapter must land the payoff ending.
+- Keep character/style details exactly consistent with the style bible.
 
 SOURCE/TOPIC:
 {transcript_text[:12000]}
 """
-            out = story_llm_json(prompt, system, tag=f'story-script-ch{ci+1}')
-            raw_scenes = out.get('scenes') if isinstance(out, dict) else None
+            final, critique, draft = _write_critique_rewrite(
+                prompt, f'story-script-ch{ci+1}', f'story-critique-ch{ci+1}', f'story-script-rewrite-ch{ci+1}',
+                chapter_info=chapter_info, fallback_title=title,
+            )
+            out = final or draft
+            if not out:
+                raise RuntimeError(f'Story script generation failed for chapter {ci+1}: invalid scenes')
+            raw_scenes = out.get('raw_scenes') if isinstance(out, dict) else None
             if not isinstance(raw_scenes, list) or len(raw_scenes) == 0:
                 raise RuntimeError(f'Story script generation failed for chapter {ci+1}: invalid scenes')
+            if not resolved_language and out.get('language_code'):
+                resolved_language = out.get('language_code')
             if not sb:
                 sb = _story_sb(out.get('style_bible'), art_desc)
             for sc in raw_scenes[:12]:
@@ -6496,13 +6655,15 @@ SOURCE/TOPIC:
                 ch['title'] = str(out.get('chapter_title')).strip()[:120]
             if (not title or title in ('Story', 'Story video')) and out.get('title'):
                 title = str(out.get('title')).strip()[:200]
+            if critique:
+                last_critique = {k: critique.get(k) for k in ('hook_score','arc_score','emotion_score','spoken_score','payoff_score','image_prompt_score','factual_risk') if k in critique}
             storyboard = {
                 'version': 1,
                 'title': title,
                 'style_bible': sb,
                 'scenes': scenes,
                 'chapters': chapters,
-                'meta': {'angle': angle, 'lengthSec': length_sec, 'format': fmt, 'artStyle': art_style, 'language': language, 'longForm': True, 'chapterCount': chapter_count},
+                'meta': _meta_long(),
             }
             story_save_project({'storyboard': storyboard, 'status': 'scripting', 'title': title, 'error': None})
         if not scenes:
@@ -6515,44 +6676,35 @@ SOURCE/TOPIC:
             'style_bible': sb,
             'scenes': scenes,
             'chapters': chapters,
-            'meta': {'angle': angle, 'lengthSec': length_sec, 'format': fmt, 'artStyle': art_style, 'language': language, 'longForm': True, 'chapterCount': chapter_count},
+            'meta': _meta_long(),
         }
         story_step(90, 'Storyboard ready', 'storyboard_ready')
         story_save_project({'storyboard': storyboard, 'status': 'storyboard_ready', 'error': None, 'title': title or project.get('title')})
         patch('jobs', 'id=eq.' + cfg['jobId'], {'status': 'done', 'progress': 100, 'stage': 'Storyboard ready'})
         return storyboard
 
-    prompt = f"""Create a short illustrated story video plan.
+    prompt = f"""Create a short illustrated story video plan. You are a professional scriptwriter.
 Return ONLY valid JSON with this shape:
-{{
-  "title": "...",
-  "style_bible": {{"characters":"detailed fixed character descriptions (or 'no recurring character' if not needed)","color_palette":"...","art_style":"...","mood":"..."}},
-  "scenes": [
-    {{"narration":"short spoken sentence(s)","image_prompt":"detailed image prompt that repeats style bible and character details","duration_est":4.5}}
-  ]
-}}
+{_script_shape()}
 
 Rules:
+{_script_rules()}
 - 6 to 14 scenes total.
 - Target total duration about {length_sec} seconds (sum of duration_est close to this).
-- First scene MUST be a strong hook.
-- Each narration is short and spoken.
-- Each image_prompt must repeat the same character/style details so characters look consistent across scenes.
-- No on-image text instructions.
-- Frame composition (must be respected in every image_prompt): {story_frame_instruction(fmt)}
-- Angle: {angle_desc}.
-- Art style: {art_desc}.
-- Spoken language: {language} (if auto, match the source language).
-- Format: {fmt}.
+- The last scene must deliver the payoff ending.
 
 SOURCE/TOPIC:
 {transcript_text[:12000]}
 """
-    out = story_llm_json(prompt, system, tag='story-script')
-    raw_scenes = out.get('scenes') if isinstance(out, dict) else None
+    final, critique, draft = _write_critique_rewrite(prompt, 'story-script', 'story-critique', 'story-script-rewrite')
+    out = final or draft
+    if not out:
+        raise RuntimeError('Story script generation failed: invalid scenes')
+    raw_scenes = out.get('raw_scenes') if isinstance(out, dict) else None
     if not isinstance(raw_scenes, list) or len(raw_scenes) < 3:
         raise RuntimeError('Story script generation failed: invalid scenes')
-
+    if not resolved_language and out.get('language_code'):
+        resolved_language = out.get('language_code')
     norm = []
     for sc in raw_scenes[:14]:
         item = _story_norm_scene(sc, len(norm), 0)
@@ -6560,14 +6712,20 @@ SOURCE/TOPIC:
             norm.append(item)
     if len(norm) < 3:
         raise RuntimeError('Story script generation produced too few valid scenes')
-
     sb = _story_sb(out.get('style_bible') if isinstance(out, dict) else {}, art_desc)
+    if critique:
+        last_critique = {k: critique.get(k) for k in ('hook_score','arc_score','emotion_score','spoken_score','payoff_score','image_prompt_score','factual_risk') if k in critique}
     storyboard = {
         'version': 1,
         'title': str((out.get('title') if isinstance(out, dict) else '') or project.get('title') or 'Story').strip()[:200],
         'style_bible': sb,
         'scenes': norm,
-        'meta': {'angle': angle, 'lengthSec': length_sec, 'format': fmt, 'artStyle': art_style, 'language': language, 'longForm': False},
+        'meta': {
+            'angle': angle, 'angleText': angle_text, 'tone': tone, 'lengthSec': length_sec,
+            'format': fmt, 'artStyle': art_style, 'language': language,
+            'resolvedLanguage': resolved_language or language, 'explainer': is_explainer,
+            'longForm': False, 'scriptReview': last_critique,
+        },
     }
 
     story_step(90, 'Storyboard ready', 'storyboard_ready')
@@ -6638,9 +6796,16 @@ def story_images_main():
         prompt = str(scene.get('image_prompt') or scene.get('narration') or 'illustration').strip()
         # reinforce style bible and frame composition so heads are never cropped
         sb = style_bible
+        shot = str(scene.get('shot_type') or '').strip()
+        light = str(scene.get('lighting') or '').strip()
+        detail_bits = []
+        if shot and shot.lower() not in prompt.lower():
+            detail_bits.append(f"Shot type: {shot}.")
+        if light and light.lower() not in prompt.lower():
+            detail_bits.append(f"Lighting: {light}.")
         style_prefix = (
             f"{sb.get('art_style','')}. {sb.get('mood','')}. Palette: {sb.get('color_palette','')}. "
-            f"Characters: {sb.get('characters','')}. {frame_instruction} "
+            f"Characters: {sb.get('characters','')}. {' '.join(detail_bits)} {frame_instruction} "
         )
         full_prompt = (style_prefix + prompt).strip()
         if len(full_prompt) > 2000: full_prompt = full_prompt[:2000]

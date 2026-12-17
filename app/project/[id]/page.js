@@ -173,6 +173,7 @@ export default function ProjectPage() {
   const [usage, setUsage] = useState({ cfToday: 0, voiceMonth: 0 });
   const [storyAngle, setStoryAngle] = useState('60s_story');
   const [storyAngleText, setStoryAngleText] = useState('');
+  const [storyTone, setStoryTone] = useState('cinematic');
   const [storyLength, setStoryLength] = useState('60');
   const [storyArtStyle, setStoryArtStyle] = useState('bold_cartoon');
   const [storyArtText, setStoryArtText] = useState('');
@@ -272,6 +273,7 @@ export default function ProjectPage() {
       if (o.story && typeof o.story === 'object') {
         if (o.story.angle) setStoryAngle(o.story.angle);
         if (o.story.angleText) setStoryAngleText(o.story.angleText);
+        if (o.story.tone) setStoryTone(o.story.tone);
         if (o.story.lengthSec) setStoryLength(String(o.story.lengthSec));
         if (o.story.artStyle) setStoryArtStyle(o.story.artStyle);
         if (o.story.artStyleText) setStoryArtText(o.story.artStyleText);
@@ -380,6 +382,7 @@ export default function ProjectPage() {
         const storyOpts = {
           angle: storyAngle,
           angleText: storyAngleText || '',
+          tone: storyTone || 'cinematic',
           lengthSec: Number(storyLength) || 60,
           artStyle: storyArtStyle,
           artStyleText: storyArtText || '',
@@ -405,6 +408,7 @@ export default function ProjectPage() {
         const storyOpts = {
           angle: storyAngle,
           angleText: storyAngleText || '',
+          tone: storyTone || 'cinematic',
           lengthSec: Number(storyLength) || 60,
           artStyle: storyArtStyle,
           artStyleText: storyArtText || '',
@@ -724,6 +728,17 @@ export default function ProjectPage() {
                         <input value={storyAngleText} onChange={(e) => setStoryAngleText(e.target.value)} placeholder='e.g. Make it dramatic and mysterious, end with a question' />
                       </div>
                     )}
+
+                    <div style={{ marginTop: 10 }}>
+                      <label>Tone</label>
+                      <select value={storyTone} onChange={(e) => setStoryTone(e.target.value)}>
+                        <option value='cinematic'>Cinematic</option>
+                        <option value='emotional'>Emotional</option>
+                        <option value='funny'>Funny</option>
+                        <option value='documentary'>Documentary</option>
+                      </select>
+                      <p className='tiny' style={{ marginTop: 6 }}>Controls the writing style and voice performance. Explainers never invent facts.</p>
+                    </div>
 
                     <div className='field-grid' style={{ marginTop: 10 }}>
                       <div>
@@ -1774,7 +1789,9 @@ function StoryboardPanel({ project, storyboard, busy, onStart, onReload, showToa
           <div className='tiny' style={{ marginBottom: 4 }}>Style bible (used for consistency)</div>
           <div className='tiny' style={{ color: '#ddd', lineHeight: 1.5 }}>
             <b>Style:</b> {storyboard.style_bible.art_style || '—'} · <b>Mood:</b> {storyboard.style_bible.mood || '—'} · <b>Palette:</b> {storyboard.style_bible.color_palette || '—'}
+            {(storyboard.meta?.tone || project?.options?.story?.tone) ? <> · <b>Tone:</b> {storyboard.meta?.tone || project?.options?.story?.tone}</> : null}
             {storyboard.style_bible.characters ? <><br /><b>Characters:</b> {storyboard.style_bible.characters}</> : null}
+            {storyboard.meta?.scriptReview ? <><br /><b>Script check:</b> {Object.entries(storyboard.meta.scriptReview).filter(([,v]) => v !== undefined && v !== null && v !== '').map(([k,v]) => `${k.replace('_score','')} ${v}`).join(' · ')}</> : null}
           </div>
         </div>
       )}

@@ -294,8 +294,17 @@ def main():
 
     proofread_calls = []
 
+    script_prompts = []
+
+    def _ch_of(tag):
+        try:
+            return int(tag.split('ch')[-1])
+        except Exception:
+            return 1
+
     def fake_llm_json(prompt, system=None, tag='story', **kwargs):
         script_calls.append(tag)
+        script_prompts.append({'tag': tag, 'prompt': prompt})
         if tag == 'story-proofread':
             proofread_calls.append(prompt)
             # Return the same scene narrations so proofread keeps text stable.
@@ -309,25 +318,32 @@ def main():
                 'language_code': 'en',
                 'scenes': [{'index': it.get('index'), 'narration': it.get('narration')} for it in scenes_in if isinstance(it, dict)],
             }
-        ch = 1
-        if tag.startswith('story-script-ch'):
-            try:
-                ch = int(tag.split('ch')[-1])
-            except Exception:
-                ch = 1
-        if 'long illustrated story' in prompt or tag.startswith('story-script-ch'):
+        if tag.startswith('story-critique'):
+            return {
+                'hook_score': 82, 'arc_score': 80, 'emotion_score': 75, 'spoken_score': 84,
+                'payoff_score': 78, 'image_prompt_score': 86, 'factual_risk': 'low',
+                'issues': ['hook could be sharper'], 'must_fix': ['tighten opening'],
+                'rewrite_instructions': ['make scene 1 punchier'],
+            }
+        ch = _ch_of(tag)
+        is_long_tag = any(tag.startswith(k) for k in ('story-script-ch', 'story-script-rewrite-ch', 'story-critique-ch'))
+        if 'long illustrated story' in prompt or is_long_tag:
             count = 2
         else:
             count = 3
+        is_rewrite = 'rewrite' in tag
         scenes = []
         for i in range(count):
             n = len(script_calls) * 10 + i
             scenes.append({
-                'narration': f'Chapter {ch} scene {i+1} has a clear narrated sentence for testing.',
-                'image_prompt': f'cinematic illustration scene {n} with consistent blue hero',
+                'narration': (f'Final Chapter {ch} scene {i+1} has 2 clear narrated sentences.' if is_rewrite else f'Draft chapter {ch} scene {i+1}.'),
+                'shot_type': 'medium shot',
+                'lighting': 'golden-hour rim light',
+                'image_prompt': f'medium shot, golden-hour rim light, cinematic illustration scene {n} with consistent blue hero',
                 'duration_est': 3.5,
             })
         return {
+            'language_code': 'en',
             'title': 'Mock Story',
             'chapter_title': f'Chapter {ch}',
             'style_bible': {
@@ -371,7 +387,7 @@ def main():
     pipeline.elevenlabs_best_model = lambda language=None, preferred=None: 'eleven_v4'
     pipeline.sleep = lambda s: None
 
-    def new_project(pid, jid, uid, length_sec, angle, voice_enabled=True):
+    def new_project(pid, jid, uid, length_sec, angle, voice_enabled=True, tone='cinematic'):
         project = {
             'id': pid,
             'user_id': uid,
@@ -397,6 +413,7 @@ def main():
                 'story': {
                     'angle': angle,
                     'angleText': 'custom dramatic test angle',
+                    'tone': tone,
                     'lengthSec': length_sec,
                     'artStyle': 'bold_cartoon',
                     'format': '9:16',
@@ -541,12 +558,27 @@ def main():
 
         # ---------- Long + custom angle story ----------
         pid2, jid2, uid2 = str(uuid.uuid4()), str(uuid.uuid4()), str(uuid.uuid4())
-        new_project(pid2, jid2, uid2, length_sec=180, angle='custom', voice_enabled=True)
+        new_project(pid2, jid2, uid2, length_sec=180, angle='custom', voice_enabled=True, tone='funny')
         pipeline.story_script_main()
         pipeline.story_images_main()
         pipeline.story_render_main()
         verify_rendered(pid2, jid2, 4)
         assert len(script_calls) >= 3  # short + long chapters
+        assert any(t == 'story-critique' for t in script_calls), script_calls
+        assert any(t == 'story-script-rewrite' for t in script_calls), script_calls
+        assert any(t == 'story-critique-ch2' for t in script_calls), script_calls
+        assert any('FUNNY' in p['prompt'] for p in script_prompts if p['tag'] in ('story-script-ch1', 'story-script-rewrite-ch1')), 'tone missing from script prompt'
+        # Explainers must carry the strict no-invented-facts rule and be marked explainer.
+        pid3, jid3, uid3 = str(uuid.uuid4()), str(uuid.uuid4()), str(uuid.uuid4())
+        new_project(pid3, jid3, uid3, length_sec=60, angle='5_facts', voice_enabled=False, tone='documentary')
+        sb3 = pipeline.story_script_main()
+        assert sb3.get('meta', {}).get('explainer') is True
+        assert any('Never invent facts' in p['prompt'] for p in script_prompts if p['tag'] in ('story-script', 'story-script-rewrite')), 'explainer fact rule missing'
+        print('[ok] explainer fact guard + tone options')
+        # rewrite output used and image prompts carry shot type + lighting
+        scenes_short = STATE['projects'][pid]['storyboard']['scenes']
+        assert all(str(sc.get('narration') or '').startswith('Final Chapter') for sc in scenes_short), scenes_short
+        assert all('shot_type' in sc and 'lighting' in sc and 'shot' in sc.get('image_prompt', '').lower() and 'light' in sc.get('image_prompt', '').lower() for sc in scenes_short)
         assert proofread_calls, 'proofread LLM pass was not run'
         assert any(m.get('model_id') == 'eleven_v4' for m in tts_meta), tts_meta[:2]
         assert any(m.get('language_code') == 'en' for m in tts_meta), tts_meta[:2]
