@@ -854,6 +854,7 @@ function VideoModeCard({ mode, toast, voices, voicesLoading, voicesError, onRetr
   const [error, setError] = useState('');
   const [sheet, setSheet] = useState(null);
 
+  const needsRights = mode === 'story';
   const meta = {
     captions: { title: 'Clips + Captions', desc: 'Best moments from your video with burned-in captions.' },
     post: { title: 'Clips + Post Text', desc: 'Clips with titles and post copy, no captions.' },

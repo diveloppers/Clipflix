@@ -1,4 +1,5 @@
 import './globals.css';
+import ErrorBoundary from './components/ErrorBoundary';
 
 export const metadata = {
   title: 'ClipFlix',
@@ -38,7 +39,7 @@ export default function RootLayout({ children }) {
       <head>
         <script dangerouslySetInnerHTML={{ __html: themeInit }} />
       </head>
-      <body>{children}</body>
+      <body><ErrorBoundary>{children}</ErrorBoundary></body>
     </html>
   );
 }
