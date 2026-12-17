@@ -50,6 +50,8 @@ Next.js 15 (App Router), Supabase (Postgres, Auth, Realtime, Storage), Vercel Bl
    - `DEEPSEEK_API_KEY` (optional, used first for LLM calls when set)
    - `DEEPSEEK_MODEL` (optional, default: `deepseek-chat`)
    - `ELEVENLABS_API_KEY` (optional, enables ElevenLabs voiceover; set in Vercel only, never in browser/DB)
+   - `CLOUDFLARE_ACCOUNT_ID` (optional, enables Story studio image generation via Cloudflare Workers AI; set in Vercel only)
+   - `CLOUDFLARE_API_TOKEN` (optional, Cloudflare Workers AI token for Story studio; set in Vercel only, never in browser/DB)
    - `OPENROUTER_MODELS` (optional, comma-separated model IDs override/fallback chain)
    - `YT_COOKIES` (optional, Netscape cookies.txt content for YouTube downloads)
    - `YTDLP_PROXY` (optional, proxy URL for YouTube downloads)
@@ -100,6 +102,7 @@ The script signs in to Supabase, downloads the video locally with yt-dlp, upload
 - Hobby sandbox limit is 45 minutes. Long cuts are limited to 3 outputs per run; the UI warns when a long-cut render may be too heavy. Prefer 1-2 formats for long cuts.
 - Clip outputs over 45 MB are uploaded to Vercel Blob (Supabase free storage rejects large files). The player/download/share UI and delete cleanup handle both Supabase and Blob outputs.
 - Dub studio is for videos you own. It uses one voice per language, has no lip sync, and only keeps background sounds when “Keep original audio” is selected (quiet background). Use the test dub (first 60s) to check voice/translation before a full run. ElevenLabs character usage depends on your plan.
+- Story studio turns your own transcript, topic, or script into an illustrated slideshow-style video (AI pictures + voice + captions). It is not full animation. Use only content you own or have rights to, and add real new value/angle for each remix (mass-produced repetitive videos may not be monetized by YouTube). Images use Cloudflare Workers AI (FLUX.1 Schnell, free tier limit applies).
 - Captions use bundled fonts and a render self-test; if a required script/font/render check fails, the clip is still rendered without captions and the reason is recorded in Activity.
 - Only process content you own or have permission to use.
 - After creating your account, disable public signups in Supabase (Authentication > Sign In / Providers).
