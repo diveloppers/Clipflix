@@ -442,9 +442,11 @@ export default function ProjectPage() {
       else if (st === 'failed') {
         // infer from last job stage
         const jstage = String(lastJob?.stage || '').toLowerCase();
+        const chs = project?.storyboard && Array.isArray(project.storyboard.chapters) ? project.storyboard.chapters : [];
         if (jstage.includes('image')) stage = 'story_images';
         else if (jstage.includes('voice')) stage = 'story_render';
-        else if (jstage.includes('render')) stage = 'story_render';
+        else if (jstage.includes('render') || jstage.includes('chapter')) stage = 'story_render';
+        else if (chs.some((ch) => ch && ch.status === 'pending')) stage = 'story_script';
         else if (project.storyboard && Array.isArray(project.storyboard.scenes)) stage = 'story_images';
         else stage = 'story_script';
       }

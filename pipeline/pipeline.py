@@ -5766,8 +5766,8 @@ def story_script_main():
     fmt = str(story.get('format') or '9:16')
 
     angle_map = {
-        '60s_story': 'a punchy 60-second story with a clear beginning, middle, and end',
-        '5_facts': '5 interesting facts, each as its own scene',
+        '60s_story': 'a punchy story with a clear beginning, middle, and end',
+        '5_facts': 'interesting facts, each as its own scene',
         'cliffhanger': 'a cliffhanger version that builds tension and ends on an open loop',
         'simple': 'an explain-it-simply version that a beginner can understand',
         'custom': angle_text or 'a compelling short story',
@@ -5782,6 +5782,134 @@ def story_script_main():
     }
     art_desc = art_map.get(art_style, art_map['bold_cartoon'])
     angle_desc = angle_map.get(angle, angle_map['60s_story'])
+    system = 'You are a world-class short-form story writer. Reply with ONLY valid JSON.'
+
+    def _story_sb(raw, fallback_desc=art_desc):
+        raw = raw if isinstance(raw, dict) else {}
+        return {
+            'characters': str(raw.get('characters') or 'No recurring character; keep visual style consistent.').strip()[:600],
+            'color_palette': str(raw.get('color_palette') or 'vibrant, high-contrast').strip()[:200],
+            'art_style': str(raw.get('art_style') or fallback_desc).strip()[:300],
+            'mood': str(raw.get('mood') or 'engaging').strip()[:200],
+        }
+
+    def _story_norm_scene(sc, idx, chapter_idx=0):
+        if not isinstance(sc, dict):
+            return None
+        nar = str(sc.get('narration') or sc.get('text') or '').strip()
+        img = str(sc.get('image_prompt') or sc.get('prompt') or '').strip()
+        if not nar:
+            return None
+        if not img:
+            img = nar
+        try:
+            dur = float(sc.get('duration_est') or sc.get('duration') or 4.0)
+        except Exception:
+            dur = 4.0
+        dur = max(2.0, min(16.0 if chapter_idx else 12.0, dur))
+        return {
+            'id': f's{idx+1}',
+            'chapter': chapter_idx,
+            'narration': nar[:700],
+            'image_prompt': img[:1800],
+            'duration_est': dur,
+            'image_path': None,
+            'image_url': None,
+            'audio_path': None,
+            'duration_actual': None,
+        }
+
+    existing_sb = project.get('storyboard') if isinstance(project.get('storyboard'), dict) else {}
+    is_long = length_sec >= 180
+
+    if is_long:
+        # Long generated videos are built chapter by chapter. Each scripted
+        # chapter is saved to the project so an interrupted run can resume.
+        chapter_count = max(2, int(math.ceil(length_sec / 100.0)))
+        per_chapter = max(30, int(round(float(length_sec) / chapter_count)))
+        chapters = existing_sb.get('chapters') if isinstance(existing_sb.get('chapters'), list) else []
+        if len(chapters) != chapter_count:
+            chapters = [{'index': i, 'title': f'Chapter {i+1}', 'target_sec': per_chapter, 'status': 'pending'} for i in range(chapter_count)]
+        scenes = existing_sb.get('scenes') if isinstance(existing_sb.get('scenes'), list) else []
+        sb = existing_sb.get('style_bible') if isinstance(existing_sb.get('style_bible'), dict) and existing_sb.get('style_bible') else {}
+        title = str(existing_sb.get('title') or project.get('title') or 'Story').strip()[:200]
+        for ci in range(chapter_count):
+            ch = chapters[ci] if isinstance(chapters[ci], dict) else {'index': ci, 'title': f'Chapter {ci+1}', 'target_sec': per_chapter, 'status': 'pending'}
+            chapters[ci] = ch
+            if ch.get('status') == 'scripted':
+                continue
+            pct = 45 + int((ci / max(1, chapter_count)) * 45)
+            story_step(pct, f'Writing chapter {ci+1}/{chapter_count}', 'scripting')
+            prev_text = ' '.join(str(sc.get('narration') or '') for sc in scenes[-8:])[:1500]
+            sb_text = json.dumps(sb) if sb else 'not set yet - invent it now and repeat it in every image_prompt'
+            prompt = f"""Create chapter {ci+1} of {chapter_count} for a long illustrated story video.
+Return ONLY valid JSON with this shape:
+{{
+  "chapter_title": "...",
+  "title": "... (only needed on chapter 1)",
+  "style_bible": {{"characters":"detailed fixed character descriptions (or 'no recurring character')","color_palette":"...","art_style":"...","mood":"..."}},
+  "scenes": [
+    {{"narration":"short spoken sentence(s)","image_prompt":"detailed image prompt that repeats style bible and character details","duration_est":8.0}}
+  ]
+}}
+
+Rules:
+- 6 to 10 scenes for THIS chapter, target about {per_chapter} seconds (sum of duration_est close to this).
+- This is chapter {ci+1} of {chapter_count}; keep continuity with previous chapters.
+- First scene of chapter 1 MUST be a strong hook.
+- Each narration is short and spoken.
+- Each image_prompt must repeat the same character/style details so characters look consistent across scenes.
+- No on-image text instructions.
+- Angle: {angle_desc}.
+- Art style: {art_desc}.
+- Spoken language: {language} (if auto, match the source language).
+- Format: {fmt}.
+- Style bible to repeat in every image_prompt: {sb_text}
+- Previous scenes (do not repeat): {prev_text or 'none - this is the beginning'}
+
+SOURCE/TOPIC:
+{transcript_text[:12000]}
+"""
+            out = story_llm_json(prompt, system, tag=f'story-script-ch{ci+1}')
+            raw_scenes = out.get('scenes') if isinstance(out, dict) else None
+            if not isinstance(raw_scenes, list) or len(raw_scenes) == 0:
+                raise RuntimeError(f'Story script generation failed for chapter {ci+1}: invalid scenes')
+            if not sb:
+                sb = _story_sb(out.get('style_bible'), art_desc)
+            for sc in raw_scenes[:12]:
+                item = _story_norm_scene(sc, len(scenes), ci)
+                if item:
+                    scenes.append(item)
+            ch['status'] = 'scripted'
+            if out.get('chapter_title'):
+                ch['title'] = str(out.get('chapter_title')).strip()[:120]
+            if (not title or title in ('Story', 'Story video')) and out.get('title'):
+                title = str(out.get('title')).strip()[:200]
+            storyboard = {
+                'version': 1,
+                'title': title,
+                'style_bible': sb,
+                'scenes': scenes,
+                'chapters': chapters,
+                'meta': {'angle': angle, 'lengthSec': length_sec, 'format': fmt, 'artStyle': art_style, 'language': language, 'longForm': True, 'chapterCount': chapter_count},
+            }
+            story_save_project({'storyboard': storyboard, 'status': 'scripting', 'title': title, 'error': None})
+        if not scenes:
+            raise RuntimeError('Story script generation produced no scenes')
+        if not sb:
+            sb = _story_sb({}, art_desc)
+        storyboard = {
+            'version': 1,
+            'title': title,
+            'style_bible': sb,
+            'scenes': scenes,
+            'chapters': chapters,
+            'meta': {'angle': angle, 'lengthSec': length_sec, 'format': fmt, 'artStyle': art_style, 'language': language, 'longForm': True, 'chapterCount': chapter_count},
+        }
+        story_step(90, 'Storyboard ready', 'storyboard_ready')
+        story_save_project({'storyboard': storyboard, 'status': 'storyboard_ready', 'error': None, 'title': title or project.get('title')})
+        patch('jobs', 'id=eq.' + cfg['jobId'], {'status': 'done', 'progress': 100, 'stage': 'Storyboard ready'})
+        return storyboard
 
     prompt = f"""Create a short illustrated story video plan.
 Return ONLY valid JSON with this shape:
@@ -5808,59 +5936,32 @@ Rules:
 SOURCE/TOPIC:
 {transcript_text[:12000]}
 """
-    system = 'You are a world-class short-form story writer. Reply with ONLY valid JSON.'
     out = story_llm_json(prompt, system, tag='story-script')
-    scenes = out.get('scenes') if isinstance(out, dict) else None
-    if not isinstance(scenes, list) or len(scenes) < 3:
+    raw_scenes = out.get('scenes') if isinstance(out, dict) else None
+    if not isinstance(raw_scenes, list) or len(raw_scenes) < 3:
         raise RuntimeError('Story script generation failed: invalid scenes')
 
-    # normalize scenes
     norm = []
-    for i, sc in enumerate(scenes[:14]):
-        if not isinstance(sc, dict): continue
-        nar = str(sc.get('narration') or sc.get('text') or '').strip()
-        img = str(sc.get('image_prompt') or sc.get('prompt') or '').strip()
-        if not nar: continue
-        if not img:
-            img = nar
-        try:
-            dur = float(sc.get('duration_est') or sc.get('duration') or 4.0)
-        except Exception:
-            dur = 4.0
-        dur = max(2.0, min(12.0, dur))
-        norm.append({
-            'id': f's{i+1}',
-            'narration': nar[:700],
-            'image_prompt': img[:1800],
-            'duration_est': dur,
-            'image_path': None,
-            'image_url': None,
-            'audio_path': None,
-            'duration_actual': None,
-        })
+    for sc in raw_scenes[:14]:
+        item = _story_norm_scene(sc, len(norm), 0)
+        if item:
+            norm.append(item)
     if len(norm) < 3:
         raise RuntimeError('Story script generation produced too few valid scenes')
 
-    style_bible = out.get('style_bible') if isinstance(out.get('style_bible'), dict) else {}
-    sb = {
-        'characters': str(style_bible.get('characters') or 'No recurring character; keep visual style consistent.').strip()[:600],
-        'color_palette': str(style_bible.get('color_palette') or 'vibrant, high-contrast').strip()[:200],
-        'art_style': str(style_bible.get('art_style') or art_desc).strip()[:300],
-        'mood': str(style_bible.get('mood') or 'engaging').strip()[:200],
-    }
+    sb = _story_sb(out.get('style_bible') if isinstance(out, dict) else {}, art_desc)
     storyboard = {
         'version': 1,
-        'title': str(out.get('title') or project.get('title') or 'Story').strip()[:200],
+        'title': str((out.get('title') if isinstance(out, dict) else '') or project.get('title') or 'Story').strip()[:200],
         'style_bible': sb,
         'scenes': norm,
-        'meta': {'angle': angle, 'lengthSec': length_sec, 'format': fmt, 'artStyle': art_style, 'language': language},
+        'meta': {'angle': angle, 'lengthSec': length_sec, 'format': fmt, 'artStyle': art_style, 'language': language, 'longForm': False},
     }
 
     story_step(90, 'Storyboard ready', 'storyboard_ready')
     story_save_project({'storyboard': storyboard, 'status': 'storyboard_ready', 'error': None, 'title': storyboard['title'] or project.get('title')})
     patch('jobs', 'id=eq.' + cfg['jobId'], {'status': 'done', 'progress': 100, 'stage': 'Storyboard ready'})
     return storyboard
-
 
 
 def story_images_main():
@@ -5989,9 +6090,35 @@ def story_images_main():
             log('image upload failed: ' + safe_msg(e))
 
         storyboard['scenes'] = scenes
+        try:
+            chs = storyboard.get('chapters')
+            if isinstance(chs, list):
+                for ch in chs:
+                    if not isinstance(ch, dict): continue
+                    ci = ch.get('index')
+                    ch_sc = [x for x in scenes if isinstance(x, dict) and x.get('chapter') == ci]
+                    if ch_sc and all(x.get('image_path') for x in ch_sc):
+                        ch['status'] = 'imaged'
+                    elif any(x.get('image_path') for x in ch_sc):
+                        ch['status'] = 'imaging'
+        except Exception:
+            pass
         story_save_project({'storyboard': storyboard, 'status': 'imaging'})
 
     storyboard['scenes'] = scenes
+    try:
+        chs = storyboard.get('chapters')
+        if isinstance(chs, list):
+            for ch in chs:
+                if not isinstance(ch, dict): continue
+                ci = ch.get('index')
+                ch_sc = [x for x in scenes if isinstance(x, dict) and x.get('chapter') == ci]
+                if ch_sc and all(x.get('image_path') for x in ch_sc):
+                    ch['status'] = 'imaged'
+                elif any(x.get('image_path') for x in ch_sc):
+                    ch['status'] = 'imaging'
+    except Exception:
+        pass
     warn_text = (' | '.join(warnings))[:1000] if warnings else None
     # stay in storyboard_ready so user can review images and then continue to voice+render
     story_save_project({'storyboard': storyboard, 'status': 'storyboard_ready', 'error': warn_text})
@@ -6009,8 +6136,10 @@ def _story_scene_audio(scene, scene_index, voice_id, voice_name, options, projec
     key = _voice_cache_key(voice_id, narration, model_id, {'story': True})
     cached = maybe_get_cached_voice_bytes(key)
     audio_bytes = None
+    chars_used = len(narration)
     if cached:
         audio_bytes = cached
+        chars_used = 0
     else:
         voices_cache = []
         try: voices_cache = elevenlabs_fetch_voices()
@@ -6031,7 +6160,7 @@ def _story_scene_audio(scene, scene_index, voice_id, voice_name, options, projec
         dur_padded = dur
     else:
         dur_padded = dur + pad
-    return padded, dur_padded, len(narration)
+    return padded, dur_padded, chars_used
 
 
 def story_make_kenburns(image_path, out_path, duration, fmt, idx):
@@ -6136,6 +6265,120 @@ Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
 
 
 
+def _story_download_clip(storage_path, local_path):
+    if not storage_path:
+        return False
+    try:
+        if os.path.exists(local_path) and os.path.getsize(local_path) > 1000:
+            return True
+        url = cfg['supabaseUrl'] + '/storage/v1/object/clips/' + storage_path
+        r = requests.get(url, headers={'apikey': cfg['supabaseKey'], 'Authorization': 'Bearer ' + cfg['jwt']}, timeout=180)
+        if r.ok and len(r.content) > 1000:
+            with open(local_path, 'wb') as f:
+                f.write(r.content)
+            return True
+    except Exception as e:
+        log('download clip failed: ' + safe_msg(e))
+    return False
+
+
+def _story_upload_video_file(local_path, storage_path):
+    with open(local_path, 'rb') as f:
+        data = f.read()
+    url = cfg['supabaseUrl'] + '/storage/v1/object/clips/' + storage_path
+    r = requests.post(url, headers={'apikey': cfg['supabaseKey'], 'Authorization': 'Bearer ' + cfg['jwt'], 'Content-Type': 'video/mp4', 'x-upsert': 'true'}, data=data, timeout=300)
+    if not r.ok:
+        raise RuntimeError('Video upload failed: ' + r.text[:200])
+    return cfg['supabaseUrl'] + '/storage/v1/object/public/clips/' + storage_path
+
+
+def _story_ensure_image(scene, global_index):
+    img_local = f'story_img_{global_index+1}.jpg'
+    if not os.path.exists(img_local) or os.path.getsize(img_local) <= 1000:
+        p = scene.get('image_path') or ''
+        if not p:
+            raise RuntimeError(f'Scene {global_index+1} has no image')
+        ok = False
+        path = p
+        if p.startswith('http') or p.startswith('/'):
+            try:
+                r = requests.get(p, timeout=60)
+                if r.ok and len(r.content) > 1000:
+                    with open(img_local, 'wb') as f: f.write(r.content)
+                    ok = True
+            except Exception:
+                pass
+        if not ok:
+            if _story_download_clip(p, img_local):
+                ok = True
+        if not ok:
+            # public URL fallback
+            try:
+                r = requests.get(cfg['supabaseUrl'] + '/storage/v1/object/public/clips/' + p, timeout=60)
+                if r.ok and len(r.content) > 1000:
+                    with open(img_local, 'wb') as f: f.write(r.content)
+                    ok = True
+            except Exception:
+                pass
+        if not ok:
+            raise RuntimeError(f'Could not download scene {global_index+1} image')
+    scene['_img_local'] = img_local
+    return img_local
+
+
+def _story_join_xfade(scene_videos, out_name):
+    if len(scene_videos) == 1:
+        return scene_videos[0]['path']
+    inputs = []
+    for sv in scene_videos:
+        inputs += ['-i', sv['path']]
+    v_filters = []
+    a_filters = []
+    xfade = 0.3
+    for i in range(len(scene_videos)):
+        v_filters.append(f'[{i}:v]fps=25,format=yuv420p[v{i}]')
+        a_filters.append(f'[{i}:a]aformat=sample_rates=44100:channel_layouts=stereo[a{i}]')
+    cur_v = 'v0'
+    cur_a = 'a0'
+    offset = 0.0
+    for i in range(1, len(scene_videos)):
+        if i == 1:
+            offset = scene_videos[0]['duration'] - xfade
+        else:
+            offset = offset + scene_videos[i-1]['duration'] - xfade
+        out_v = f'vx{i}'
+        out_a = f'ax{i}'
+        v_filters.append(f'[{cur_v}][v{i}]xfade=transition=fade:duration={xfade}:offset={max(0,offset):.3f}[{out_v}]')
+        a_filters.append(f'[{cur_a}][a{i}]acrossfade=d={xfade}[{out_a}]')
+        cur_v = out_v
+        cur_a = out_a
+    filter_complex = ';'.join(v_filters + a_filters)
+    cmd = [ffmpeg_bin(), '-y'] + inputs + ['-filter_complex', filter_complex, '-map', f'[{cur_v}]', '-map', f'[{cur_a}]', '-c:v', 'libx264', '-preset', 'veryfast', '-crf', '23', '-c:a', 'aac', '-b:a', '128k', '-pix_fmt', 'yuv420p', '-movflags', '+faststart', out_name]
+    code, out, err = run_cmd(cmd, capture=True)
+    if code != 0 or not os.path.exists(out_name) or os.path.getsize(out_name) <= 0:
+        log('xfade join failed, falling back to concat: ' + safe_msg((err or out)[-300:]))
+        list_path = out_name + '.txt'
+        with open(list_path, 'w') as f:
+            for sv in scene_videos:
+                f.write("file '" + os.path.abspath(sv['path']) + "'\n")
+        run_cmd([ffmpeg_bin(), '-y', '-f', 'concat', '-safe', '0', '-i', list_path, '-c:v', 'libx264', '-preset', 'veryfast', '-crf', '23', '-c:a', 'aac', '-b:a', '128k', '-pix_fmt', 'yuv420p', '-movflags', '+faststart', out_name], capture=True, check=True)
+    return out_name
+
+
+def _story_join_chapters(files, out_name):
+    if len(files) == 1:
+        return files[0]
+    list_path = out_name + '.txt'
+    with open(list_path, 'w') as f:
+        for p in files:
+            f.write("file '" + os.path.abspath(p) + "'\n")
+    # Re-encode on join for clean timestamps across chapters.
+    code, out, err = run_cmd([ffmpeg_bin(), '-y', '-f', 'concat', '-safe', '0', '-i', list_path, '-c:v', 'libx264', '-preset', 'veryfast', '-crf', '23', '-c:a', 'aac', '-b:a', '128k', '-pix_fmt', 'yuv420p', '-movflags', '+faststart', out_name], capture=True)
+    if code != 0 or not os.path.exists(out_name) or os.path.getsize(out_name) <= 0:
+        raise RuntimeError('Chapter join failed: ' + safe_msg((err or out)[-300:]))
+    return out_name
+
+
 def story_render_main():
     project = story_get_project()
     options = project.get('options') if isinstance(project.get('options'), dict) else {}
@@ -6152,33 +6395,30 @@ def story_render_main():
     voiceover_cfg = options.get('voiceover') if isinstance(options.get('voiceover'), dict) else {}
     voice_enabled = bool(voiceover_cfg.get('enabled', True)) and bool(elevenlabs_key())
 
-    # ensure images exist
-    missing = [i for i,sc in enumerate(scenes) if not (isinstance(sc,dict) and sc.get('image_path'))]
+    missing = [i for i, sc in enumerate(scenes) if not (isinstance(sc, dict) and sc.get('image_path'))]
     if missing:
         raise RuntimeError('Some scenes have no images yet. Generate images first.')
 
-    # download images
-    story_step(35, 'Preparing scene images', 'rendering')
-    for i, sc in enumerate(scenes):
-        img_local = f'story_img_{i+1}.jpg'
-        if not os.path.exists(img_local):
-            url = sc.get('image_url') or (cfg['supabaseUrl'] + '/storage/v1/object/public/clips/' + sc.get('image_path'))
-            # try public URL first, then authenticated
-            r = requests.get(url, timeout=60)
-            if not r.ok:
-                # try authenticated download
-                r = requests.get(cfg['supabaseUrl'] + '/storage/v1/object/clips/' + sc.get('image_path'), headers={'apikey': cfg['supabaseKey'], 'Authorization': 'Bearer ' + cfg['jwt']}, timeout=60)
-            if not r.ok:
-                raise RuntimeError(f'Could not download scene {i+1} image')
-            with open(img_local, 'wb') as f: f.write(r.content)
-        sc['_img_local'] = img_local
+    # Group scenes into chapters. Long storyboards have explicit chapters;
+    # short ones render as a single chapter.
+    chapters_meta = storyboard.get('chapters') if isinstance(storyboard.get('chapters'), list) else []
+    groups = []
+    if chapters_meta:
+        for ch in chapters_meta:
+            if not isinstance(ch, dict): continue
+            ci = int(ch.get('index') if ch.get('index') is not None else len(groups))
+            items = [(gi, sc) for gi, sc in enumerate(scenes) if isinstance(sc, dict) and int(sc.get('chapter') or 0) == ci]
+            if items:
+                groups.append({'index': ci, 'meta': ch, 'items': items})
+    if not groups:
+        groups = [{'index': 0, 'meta': None, 'items': list(enumerate(scenes))}]
+    multi_chapter = len(groups) > 1
 
-    # voice per scene
+    # Voice per scene (resume-friendly: cached audio is reused).
     total_chars = 0
     if voice_enabled:
-        story_step(45, 'Creating voiceover', 'voicing')
+        story_step(42, 'Creating voiceover', 'voicing')
         story_save_project({'status': 'voicing'})
-        # pick voice
         voice_id = str(voiceover_cfg.get('voiceId') or story.get('voiceId') or '').strip()
         voice_name = str(voiceover_cfg.get('voiceName') or '').strip()
         if (voiceover_cfg.get('mode') or story.get('voiceMode') or 'auto') != 'manual' or not voice_id:
@@ -6189,15 +6429,14 @@ def story_render_main():
                     voice_id = pick_id; voice_name = pick_name or voice_name
                 if not voice_id:
                     fb = elevenlabs_pick_premade_fallback(voices_cache)
-                    if fb: voice_id = fb.get('id',''); voice_name = fb.get('name','')
+                    if fb: voice_id = fb.get('id', ''); voice_name = fb.get('name', '')
             except Exception as e:
                 log('voice pick failed: ' + safe_msg(e))
         if not voice_id:
-            # fallback hardcoded premade Rachel
             voice_id = '21m00Tcm4TlvDq8ikWAM'
             voice_name = voice_name or 'Rachel'
         for i, sc in enumerate(scenes):
-            story_step(45 + int((i/max(1,len(scenes)))*20), f'Voicing scene {i+1}/{len(scenes)}', 'voicing')
+            story_step(42 + int((i / max(1, len(scenes))) * 16), f'Voicing scene {i+1}/{len(scenes)}', 'voicing')
             try:
                 audio_path, dur_actual, chars = _story_scene_audio(sc, i, voice_id, voice_name, options, project, len(scenes))
                 sc['audio_path'] = audio_path
@@ -6207,7 +6446,6 @@ def story_render_main():
                 log(f'voice failed for scene {i+1}: {safe_msg(e)}')
                 sc['audio_path'] = None
                 sc['duration_actual'] = float(sc.get('duration_est') or 4.0)
-        # store voice meta
         try:
             opts2 = dict(options)
             vo2 = dict(voiceover_cfg)
@@ -6218,110 +6456,109 @@ def story_render_main():
             story_save_project({'options': opts2})
         except Exception:
             pass
+        if total_chars > 0:
+            try:
+                insert('ai_logs', {
+                    'project_id': cfg['projectId'],
+                    'model': 'elevenlabs/story',
+                    'prompt_tokens': int(total_chars),
+                    'completion_tokens': int(len(scenes)),
+                    'success': True,
+                    'error': (f"chars={total_chars} scenes={len(scenes)} voice={voice_name or voice_id}")[:280],
+                })
+            except Exception:
+                pass
     else:
-        # no voice: use estimated duration
         for sc in scenes:
             sc['duration_actual'] = float(sc.get('duration_est') or 4.0)
             sc['audio_path'] = None
 
     storyboard['scenes'] = scenes
     story_save_project({'storyboard': storyboard, 'status': 'rendering'})
-    story_step(68, 'Rendering scenes', 'rendering')
+    story_step(62, 'Rendering chapters', 'rendering')
 
-    # build motion clips per scene
-    scene_videos = []
-    for i, sc in enumerate(scenes):
-        dur = max(1.0, float(sc.get('duration_actual') or sc.get('duration_est') or 4.0))
-        out_seg = f'story_seg_{i+1}.mp4'
-        story_make_kenburns(sc['_img_local'], out_seg, dur, fmt, i)
-        # attach audio if present
-        final_seg = f'story_seg_{i+1}_av.mp4'
-        if sc.get('audio_path') and os.path.exists(sc['audio_path']):
-            run_cmd([ffmpeg_bin(), '-y', '-i', out_seg, '-i', sc['audio_path'], '-map', '0:v:0', '-map', '1:a:0', '-c:v', 'copy', '-c:a', 'aac', '-b:a', '128k', '-t', f'{dur:.3f}', '-movflags', '+faststart', final_seg], capture=True, check=True)
-            seg_path = final_seg
-        else:
-            # add silent audio
-            run_cmd([ffmpeg_bin(), '-y', '-i', out_seg, '-f', 'lavfi', '-i', 'anullsrc=r=44100:cl=stereo', '-map', '0:v:0', '-map', '1:a:0', '-c:v', 'copy', '-c:a', 'aac', '-b:a', '96k', '-t', f'{dur:.3f}', '-shortest', '-movflags', '+faststart', final_seg], capture=True, check=True)
-            seg_path = final_seg
-        scene_videos.append({'path': seg_path, 'duration': dur})
+    chapter_files = []
+    total_groups = len(groups)
+    for gi_order, group in enumerate(groups):
+        ch_idx = int(group['index'])
+        ch_meta = group['meta']
+        items = group['items']
+        chapter_scenes = [sc for _, sc in items]
+        ch_local = f'story_chapter_{ch_idx+1}.mp4'
+        reused = False
+        if multi_chapter and isinstance(ch_meta, dict) and ch_meta.get('render_path'):
+            if _story_download_clip(ch_meta.get('render_path'), ch_local):
+                reused = True
+                log(f'chapter {ch_idx+1}: reused saved render')
+        if reused:
+            chapter_files.append(ch_local)
+            continue
 
-    # join with crossfades (0.3s)
-    story_step(82, 'Joining scenes', 'rendering')
-    if len(scene_videos) == 1:
-        joined = scene_videos[0]['path']
-    else:
-        # build xfade chain
-        inputs = []
-        for sv in scene_videos:
-            inputs += ['-i', sv['path']]
-        # video xfade chain
-        v_filters = []
-        a_filters = []
-        xfade = 0.3
-        # We need to normalize to same size/fps
-        for i in range(len(scene_videos)):
-            v_filters.append(f'[{i}:v]fps=25,format=yuv420p[v{i}]')
-            a_filters.append(f'[{i}:a]aformat=sample_rates=44100:channel_layouts=stereo[a{i}]')
-        cur_v = 'v0'
-        cur_a = 'a0'
-        offset = 0.0
-        for i in range(1, len(scene_videos)):
-            prev_dur = scene_videos[i-1]['duration'] if i-1 == 0 else scene_videos[i-1]['duration']
-            # offset is cumulative start of transition
-            if i == 1:
-                offset = scene_videos[0]['duration'] - xfade
+        story_step(62 + int((gi_order / max(1, total_groups)) * 22), f'Rendering chapter {gi_order+1}/{total_groups}', 'rendering')
+        scene_videos = []
+        for g, sc in items:
+            dur = max(1.0, float(sc.get('duration_actual') or sc.get('duration_est') or 4.0))
+            _story_ensure_image(sc, g)
+            out_seg = f'story_seg_{g+1}.mp4'
+            story_make_kenburns(sc['_img_local'], out_seg, dur, fmt, g)
+            final_seg = f'story_seg_{g+1}_av.mp4'
+            if sc.get('audio_path') and os.path.exists(sc['audio_path']):
+                run_cmd([ffmpeg_bin(), '-y', '-i', out_seg, '-i', sc['audio_path'], '-map', '0:v:0', '-map', '1:a:0', '-c:v', 'copy', '-c:a', 'aac', '-b:a', '128k', '-t', f'{dur:.3f}', '-movflags', '+faststart', final_seg], capture=True, check=True)
             else:
-                offset = offset + scene_videos[i-1]['duration'] - xfade
-            out_v = f'vx{i}'
-            out_a = f'ax{i}'
-            v_filters.append(f'[{cur_v}][v{i}]xfade=transition=fade:duration={xfade}:offset={max(0,offset):.3f}[{out_v}]')
-            a_filters.append(f'[{cur_a}][a{i}]acrossfade=d={xfade}[{out_a}]')
-            cur_v = out_v
-            cur_a = out_a
-        filter_complex = ';'.join(v_filters + a_filters)
-        joined = 'story_joined.mp4'
-        cmd = [ffmpeg_bin(), '-y'] + inputs + ['-filter_complex', filter_complex, '-map', f'[{cur_v}]', '-map', f'[{cur_a}]', '-c:v', 'libx264', '-preset', 'veryfast', '-crf', '23', '-c:a', 'aac', '-b:a', '128k', '-pix_fmt', 'yuv420p', '-movflags', '+faststart', joined]
-        code, out, err = run_cmd(cmd, capture=True)
-        if code != 0 or not os.path.exists(joined):
-            # fallback: concat demuxer
-            log('xfade join failed, falling back to concat: ' + safe_msg((err or out)[-300:]))
-            list_path = 'story_concat.txt'
-            with open(list_path, 'w') as f:
-                for sv in scene_videos:
-                    f.write("file '" + os.path.abspath(sv['path']) + "'\n")
-            joined = 'story_joined.mp4'
-            run_cmd([ffmpeg_bin(), '-y', '-f', 'concat', '-safe', '0', '-i', list_path, '-c:v', 'libx264', '-preset', 'veryfast', '-crf', '23', '-c:a', 'aac', '-b:a', '128k', '-pix_fmt', 'yuv420p', '-movflags', '+faststart', joined], capture=True, check=True)
+                run_cmd([ffmpeg_bin(), '-y', '-i', out_seg, '-f', 'lavfi', '-i', 'anullsrc=r=44100:cl=stereo', '-map', '0:v:0', '-map', '1:a:0', '-c:v', 'copy', '-c:a', 'aac', '-b:a', '96k', '-t', f'{dur:.3f}', '-shortest', '-movflags', '+faststart', final_seg], capture=True, check=True)
+            scene_videos.append({'path': final_seg, 'duration': dur})
 
-    final_video = joined
+        chapter_video = _story_join_xfade(scene_videos, f'story_chapter_{ch_idx+1}_joined.mp4')
 
-    # captions
-    if captions_on:
-        story_step(88, 'Burning captions', 'rendering')
-        ass_path = 'story_captions.ass'
-        with open(ass_path, 'w', encoding='utf-8') as f:
-            f.write(story_build_ass(scenes, fmt, caption_size))
-        captioned = 'story_captioned.mp4'
-        code, out, err = run_cmd([ffmpeg_bin(), '-y', '-i', final_video, '-vf', f"ass={ass_path}", '-c:v', 'libx264', '-preset', 'veryfast', '-crf', '23', '-c:a', 'copy', '-pix_fmt', 'yuv420p', '-movflags', '+faststart', captioned], capture=True)
-        if code == 0 and os.path.exists(captioned) and os.path.getsize(captioned) > 0:
-            final_video = captioned
-        else:
-            log('caption burn failed, continuing without burned captions: ' + safe_msg((err or out)[-300:]))
+        if captions_on:
+            ass_path = f'story_chapter_{ch_idx+1}.ass'
+            with open(ass_path, 'w', encoding='utf-8') as f:
+                f.write(story_build_ass(chapter_scenes, fmt, caption_size))
+            captioned = f'story_chapter_{ch_idx+1}_cap.mp4'
+            code, out, err = run_cmd([ffmpeg_bin(), '-y', '-i', chapter_video, '-vf', f"ass={ass_path}", '-c:v', 'libx264', '-preset', 'veryfast', '-crf', '23', '-c:a', 'copy', '-pix_fmt', 'yuv420p', '-movflags', '+faststart', captioned], capture=True)
+            if code == 0 and os.path.exists(captioned) and os.path.getsize(captioned) > 0:
+                chapter_video = captioned
+            else:
+                log('caption burn failed, continuing without burned captions: ' + safe_msg((err or out)[-300:]))
 
-    # hook overlay (simple drawtext in first 3s)
-    if hook_overlay:
-        hook = str(scenes[0].get('narration') or project.get('title') or 'Story').strip()[:60]
-        hook = hook.replace("'", "").replace(':', ' ').replace('\\', ' ')
-        overlay_out = 'story_hook.mp4'
-        # use a basic drawtext; font may vary but should work
-        cmd = [ffmpeg_bin(), '-y', '-i', final_video, '-vf', f"drawtext=text='{hook}':fontcolor=white:fontsize=56:borderw=3:bordercolor=black:x=(w-text_w)/2:y=h*0.12:enable='between(t,0,3)'", '-c:v', 'libx264', '-preset', 'veryfast', '-crf', '23', '-c:a', 'copy', '-pix_fmt', 'yuv420p', '-movflags', '+faststart', overlay_out]
-        code, out, err = run_cmd(cmd, capture=True)
-        if code == 0 and os.path.exists(overlay_out) and os.path.getsize(overlay_out) > 0:
-            final_video = overlay_out
+        if hook_overlay and gi_order == 0:
+            hook = str(scenes[0].get('narration') or project.get('title') or 'Story').strip()[:60]
+            hook = hook.replace("'", '').replace(':', ' ').replace('\\', ' ')
+            overlay_out = f'story_chapter_{ch_idx+1}_hook.mp4'
+            cmd = [ffmpeg_bin(), '-y', '-i', chapter_video, '-vf', f"drawtext=text='{hook}':fontcolor=white:fontsize=56:borderw=3:bordercolor=black:x=(w-text_w)/2:y=h*0.12:enable='between(t,0,3)'", '-c:v', 'libx264', '-preset', 'veryfast', '-crf', '23', '-c:a', 'copy', '-pix_fmt', 'yuv420p', '-movflags', '+faststart', overlay_out]
+            code, out, err = run_cmd(cmd, capture=True)
+            if code == 0 and os.path.exists(overlay_out) and os.path.getsize(overlay_out) > 0:
+                chapter_video = overlay_out
+
+        os.replace(chapter_video, ch_local)
+        if multi_chapter:
+            try:
+                storage_path_ch = f"{cfg['userId']}/{cfg['projectId']}/story_chapters/chapter_{ch_idx+1}.mp4"
+                pub = _story_upload_video_file(ch_local, storage_path_ch)
+                if not isinstance(ch_meta, dict):
+                    ch_meta = {'index': ch_idx}
+                    if not isinstance(storyboard.get('chapters'), list):
+                        storyboard['chapters'] = []
+                    storyboard['chapters'].append(ch_meta)
+                    group['meta'] = ch_meta
+                ch_meta['render_path'] = storage_path_ch
+                ch_meta['render_url'] = pub
+                ch_meta['status'] = 'rendered'
+                storyboard['scenes'] = scenes
+                story_save_project({'storyboard': storyboard, 'status': 'rendering'})
+            except Exception as e:
+                log('chapter upload failed (will still try final): ' + safe_msg(e))
+        chapter_files.append(ch_local)
+
+    story_step(84, 'Joining chapters', 'rendering')
+    storyboard['scenes'] = scenes
+    storyboard['render_progress'] = {'chapters': len(chapter_files), 'total': total_groups}
+    story_save_project({'storyboard': storyboard, 'status': 'rendering'})
+    final_video = _story_join_chapters(chapter_files, 'story_joined.mp4')
 
     story_step(94, 'Saving result', 'rendering')
-    # upload
+    # upload final video
     size = os.path.getsize(final_video)
-    clip_id = str(uuid.uuid4()) if 'uuid' in globals() else story_hash(cfg.get('projectId'), time.time())[:32]
     try:
         import uuid as _uuid
         clip_id = str(_uuid.uuid4())
@@ -6343,7 +6580,6 @@ def story_render_main():
         up_url = cfg['supabaseUrl'] + '/storage/v1/object/clips/' + storage_path
         r = requests.post(up_url, headers={'apikey': cfg['supabaseKey'], 'Authorization': 'Bearer ' + cfg['jwt'], 'Content-Type': 'video/mp4', 'x-upsert': 'true'}, data=data, timeout=300)
         if not r.ok:
-            # try blob as fallback
             try:
                 up = upload_to_blob(final_video, storage_path, 'video/mp4')
                 blob_url = up.get('url')
@@ -6357,18 +6593,18 @@ def story_render_main():
     thumb_path = None
     thumb_url = None
     try:
+        _story_ensure_image(scenes[0], 0)
         thumb_local = 'story_thumb.jpg'
         run_cmd([ffmpeg_bin(), '-y', '-i', scenes[0]['_img_local'], '-vf', 'scale=640:-2', thumb_local], capture=True)
         if os.path.exists(thumb_local):
             thumb_path = f"{cfg['userId']}/{cfg['projectId']}/story_thumb_{clip_id[:8]}.jpg"
-            with open(thumb_local,'rb') as f: td=f.read()
+            with open(thumb_local, 'rb') as f: td = f.read()
             requests.post(cfg['supabaseUrl'] + '/storage/v1/object/clips/' + thumb_path, headers={'apikey': cfg['supabaseKey'], 'Authorization': 'Bearer ' + cfg['jwt'], 'Content-Type': 'image/jpeg', 'x-upsert': 'true'}, data=td, timeout=60)
             thumb_url = cfg['supabaseUrl'] + '/storage/v1/object/public/clips/' + thumb_path
     except Exception:
         pass
 
     duration_total = sum(float(sc.get('duration_actual') or sc.get('duration_est') or 0) for sc in scenes)
-    # save clip row
     clip_row = {
         'project_id': cfg['projectId'],
         'title': (storyboard.get('title') or project.get('title') or 'Story video')[:200],
@@ -6385,13 +6621,12 @@ def story_render_main():
         'thumbnail_path': thumb_path,
         'thumbnail_url': thumb_url,
         'kind': 'story',
-        'outputs': {fmt.replace(':','x'): {'url': out_url, 'storage_path': storage_path if not blob_url else None, 'blob_url': blob_url}},
+        'outputs': {fmt.replace(':', 'x'): {'url': out_url, 'storage_path': storage_path if not blob_url else None, 'blob_url': blob_url}},
         'post_copy': {'hook': (scenes[0].get('narration') or '')[:200], 'script': ' '.join([str(sc.get('narration') or '') for sc in scenes])[:2000]},
     }
     try:
         insert('clips', clip_row)
     except Exception as e:
-        # maybe columns missing (kind) - try without kind
         log('clip insert failed, retrying without kind: ' + safe_msg(e))
         clip_row.pop('kind', None)
         insert('clips', clip_row)
