@@ -371,7 +371,7 @@ def main():
 
     tts_meta = []
 
-    def fake_tts(text, voice_id, voices_cache, model_id='eleven_multilingual_v2', language_code=None, voice_settings=None):
+    def fake_tts(text, voice_id, voices_cache, model_id='eleven_multilingual_v2', language_code=None, voice_settings=None, gender=None):
         tts_calls.append(text)
         tts_meta.append({'text': text, 'model_id': model_id, 'language_code': language_code, 'voice_settings': voice_settings})
         out = workroot / f'tts_{len(tts_calls)}.mp3'
@@ -379,6 +379,7 @@ def main():
         tts_raw_durations[text] = dur
         return data, voice_id, 'Mock Voice', None
 
+    orig_pick_voice = pipeline.pick_voice_with_llm
     pipeline.story_llm_json = fake_llm_json
     pipeline.cf_generate_image = fake_cf_image
     pipeline.elevenlabs_fetch_voices = fake_fetch_voices
@@ -491,6 +492,31 @@ def main():
         return scenes, clip
 
     try:
+        # ---------- Voice auto-pick respects gender ----------
+        fb_m = pipeline.elevenlabs_pick_premade_fallback([], gender='male')
+        fb_f = pipeline.elevenlabs_pick_premade_fallback([], gender='female')
+        assert fb_m and fb_m.get('name') == 'Adam' and fb_m.get('id')
+        assert fb_f and fb_f.get('name') == 'Rachel' and fb_f.get('id')
+        sample_voices = [
+            {'voice_id': 'm1', 'name': 'Male One', 'category': 'premade', 'labels': {'gender': 'male'}},
+            {'voice_id': 'f1', 'name': 'Female One', 'category': 'premade', 'labels': {'gender': 'female'}},
+        ]
+        prompt_holder = {}
+        old_llm = pipeline.llm
+        pipeline.llm = lambda prompt, **kw: (prompt_holder.setdefault('p', prompt), {'voice_id': 'm1', 'reason': 'test'})[1]
+        try:
+            vid, reason, name, err = orig_pick_voice(sample_voices, video_summary='t', topics=[], language='en', clip_tone='x', caption_language='en', gender='male')
+            assert vid == 'm1' and name == 'Male One'
+            assert 'Required voice gender: male' in prompt_holder['p']
+            assert 'Female One' not in prompt_holder['p']
+            # A mismatched LLM pick must be rejected.
+            pipeline.llm = lambda prompt, **kw: {'voice_id': 'f1', 'reason': 'wrong'}
+            vid2, _, _, err2 = orig_pick_voice(sample_voices, video_summary='t', topics=[], language='en', clip_tone='x', caption_language='en', gender='male')
+            assert vid2 is None, (vid2, err2)
+        finally:
+            pipeline.llm = old_llm
+        print('[ok] auto voice pick respects gender')
+
         # ---------- Image format / neuron estimate helpers ----------
         assert pipeline.story_image_dimensions('9:16') == (720, 1280)
         assert pipeline.story_image_dimensions('16:9') == (1280, 720)

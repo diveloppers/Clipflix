@@ -1,6 +1,7 @@
 import { userClient, bearer } from '../../../../lib/server';
 import { normalizeNarrationForTts, parsePronunciations } from '../../../../lib/narration';
-import { synthesizeElevenSpeech, resolveBestElevenModel, DEFAULT_PREMADE_VOICE_ID } from '../../../../lib/elevenlabs';
+import { synthesizeElevenSpeech, resolveBestElevenModel } from '../../../../lib/elevenlabs';
+import { defaultPremadeForGender, normalizeGender } from '../../../../lib/voices';
 
 export const runtime = 'nodejs';
 export const maxDuration = 60;
@@ -53,9 +54,10 @@ export async function POST(req) {
   const spokenText = normalizeNarrationForTts(rawNarration, langCode, pronunciations);
 
   const vo = options.voiceover && typeof options.voiceover === 'object' ? options.voiceover : {};
-  let voiceId = norm(body.voiceId) || norm(vo.selectedVoiceId) || norm(vo.voiceId) || norm(story.voiceId) || '';
+  const gender = normalizeGender(body.gender || story.voiceGender || vo.gender || vo.voiceGender || storyboard?.meta?.voiceGender || '');
+  let voiceId = norm(body.voiceId) || norm(vo.voiceId) || norm(story.voiceId) || '';
   const auto = !voiceId;
-  if (auto) voiceId = DEFAULT_PREMADE_VOICE_ID;
+  if (auto) voiceId = defaultPremadeForGender(gender).id;
 
   try {
     const resolved = await resolveBestElevenModel(apiKey, langCode);

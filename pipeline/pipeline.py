@@ -1084,8 +1084,10 @@ def _map_voice_for_pick(v):
     labels = (v or {}).get('labels') or {}
     if not isinstance(labels, dict): labels = {}
     def g(k): return str(labels.get(k) or labels.get(k.lower()) or '').strip()
+    vid = str(v.get('voice_id') or '').strip()
     return {
-        'id': str(v.get('voice_id') or '').strip(),
+        'id': vid,
+        'voice_id': vid,
         'name': str(v.get('name') or '').strip(),
         'gender': g('gender'),
         'age': g('age'),
@@ -1096,13 +1098,36 @@ def _map_voice_for_pick(v):
         'is_owner': bool(v.get('is_owner')),
     }
 
-def elevenlabs_pick_premade_fallback(voices):
+def _norm_voice_gender(value):
+    s = str(value or '').strip().lower()
+    if s in ('male', 'm', 'man', 'masculine', 'boy'):
+        return 'male'
+    if s in ('female', 'f', 'woman', 'feminine', 'girl'):
+        return 'female'
+    return ''
+
+
+def elevenlabs_pick_premade_fallback(voices, gender=None):
+    req_g = _norm_voice_gender(gender)
     mapped = [_map_voice_for_pick(v) for v in voices if _voice_allowed_for_app(v)]
+    if req_g:
+        mapped = [v for v in mapped if _norm_voice_gender(v.get('gender')) == req_g]
     premade = [v for v in mapped if v.get('category') == 'premade']
     pool = premade or mapped
     if not pool:
+        if req_g:
+            # Guaranteed premade defaults when the account voice list is missing/empty.
+            defaults = {
+                'male': {'id': 'pNInz6obpgDQGcFmaJgB', 'voice_id': 'pNInz6obpgDQGcFmaJgB', 'name': 'Adam', 'gender': 'male', 'category': 'premade'},
+                'female': {'id': '21m00Tcm4TlvDq8ikWAM', 'voice_id': '21m00Tcm4TlvDq8ikWAM', 'name': 'Rachel', 'gender': 'female', 'category': 'premade'},
+            }
+            return defaults.get(req_g)
         return None
     preferred_names = ['Rachel', 'Adam', 'Sarah', 'Charlie', 'Matilda', 'Brian', 'Daniel']
+    if req_g == 'male':
+        preferred_names = ['Adam', 'Brian', 'George', 'Daniel', 'Charlie', 'Josh', 'Antoni', 'Arnold']
+    elif req_g == 'female':
+        preferred_names = ['Rachel', 'Sarah', 'Bella', 'Charlotte', 'Lily', 'Alice', 'Matilda', 'Elli']
     by_name = {v['name'].lower(): v for v in pool}
     for name in preferred_names:
         if name.lower() in by_name:
@@ -1152,7 +1177,7 @@ def elevenlabs_tts_bytes(text, voice_id, model_id=None, output_format='mp3_44100
         raise err
     return r.content
 
-def elevenlabs_tts_with_fallback(text, voice_id, voices_cache, model_id=None, language_code=None, voice_settings=None):
+def elevenlabs_tts_with_fallback(text, voice_id, voices_cache, model_id=None, language_code=None, voice_settings=None, gender=None):
     warning = None
     chosen = voice_id
     lang = normalize_lang_code(language_code)
@@ -1184,7 +1209,7 @@ def elevenlabs_tts_with_fallback(text, voice_id, voices_cache, model_id=None, la
                 log(f'elevenlabs model {mid} unavailable on plan, trying next: {detail[:180]}')
                 continue
             if status in (400, 401, 402, 403, 404, 422):
-                fb = elevenlabs_pick_premade_fallback(voices_cache or [])
+                fb = elevenlabs_pick_premade_fallback(voices_cache or [], gender=gender)
                 if fb and fb.get('id') and fb.get('id') != chosen:
                     try:
                         audio = elevenlabs_tts_bytes(text, fb['id'], model_id=mid, language_code=lang, voice_settings=settings)
@@ -1290,18 +1315,22 @@ def fit_audio_to_duration(in_path, out_path, target_sec):
     try: os.remove(tmp)
     except Exception: pass
 
-def pick_voice_with_llm(voices, *, video_summary, topics, language, clip_tone, caption_language):
+def pick_voice_with_llm(voices, *, video_summary, topics, language, clip_tone, caption_language, gender=None):
     """Pick best ElevenLabs voice via one LLM call. Uses llm() which tries DeepSeek first, then OpenRouter chain."""
+    req_g = _norm_voice_gender(gender)
     allowed = []
     for v in (voices or []):
         if not isinstance(v, dict) or not v.get('voice_id'):
             continue
         labels = v.get('labels') or {}
+        g = str(labels.get('gender') or '').strip()
+        if req_g and _norm_voice_gender(g) != req_g:
+            continue
         allowed.append({
             'id': v.get('voice_id'),
             'name': v.get('name') or '',
             'category': v.get('category') or '',
-            'gender': (labels.get('gender') or ''),
+            'gender': g,
             'age': (labels.get('age') or ''),
             'accent': (labels.get('accent') or ''),
             'use_case': (labels.get('use_case') or labels.get('use case') or ''),
@@ -1310,13 +1339,14 @@ def pick_voice_with_llm(voices, *, video_summary, topics, language, clip_tone, c
     # keep prompt small
     allowed = allowed[:80]
     if not allowed:
-        return None, '', 'No voices available for auto selection.', None
+        return None, '', ('No ' + req_g + ' voices available for auto selection.' if req_g else 'No voices available for auto selection.'), None
 
     prompt = (
         'Choose the best ElevenLabs voice for this video voiceover. '
         'Return ONLY valid JSON: {"voice_id":"...","reason":"short reason"}. '
         'Pick from the provided voices only. Prefer a natural voice that matches language, tone, and audience. '
         'Never pick or suggest a real-person imitation.\n'
+        + ('Required voice gender: ' + req_g + ' (you MUST pick a ' + req_g + ' voice).\n' if req_g else '')
         + 'Video summary: ' + str(video_summary or '')[:800] + '\n'
         + 'Topics: ' + ', '.join([str(t) for t in (topics or [])][:12]) + '\n'
         + 'Language: ' + str(language or 'unknown') + '\n'
@@ -1337,6 +1367,10 @@ def pick_voice_with_llm(voices, *, video_summary, topics, language, clip_tone, c
             reason = str(obj.get('reason') or '').strip()[:300]
             ids = {str(v.get('id') or '') for v in allowed}
             if vid and vid in ids:
+                if req_g:
+                    hit = next((v for v in allowed if str(v.get('id')) == vid), None)
+                    if not hit or _norm_voice_gender(hit.get('gender')) != req_g:
+                        return None, '', 'AI voice selection did not match the required gender; using default premade voice.', 'gender_mismatch'
                 name = ''
                 for v in allowed:
                     if str(v.get('id')) == vid:
@@ -1352,6 +1386,7 @@ def pick_voice_with_llm(voices, *, video_summary, topics, language, clip_tone, c
 def synthesize_voiceover_track(segments, clip_start, clip_end, voice_id, voice_name, options, clip_idx):
     # Build one voice track for a clip. segments are [{s,e,t}] in original/source timeline.
     vo_opts = (options or {}).get('voiceover') or {}
+    vo_gender = vo_opts.get('gender') or vo_opts.get('voiceGender') or (options or {}).get('voiceGender')
     vo_lang = normalize_lang_code((options or {}).get('captionLanguage') or (options or {}).get('language') or (options or {}).get('language_code'))
     model_id = elevenlabs_best_model(vo_lang)
     warnings = []
@@ -1401,7 +1436,7 @@ def synthesize_voiceover_track(segments, clip_start, clip_end, voice_id, voice_n
             cache_hits += 1
         else:
             try:
-                audio_bytes, new_voice_id, new_voice_name, warn = elevenlabs_tts_with_fallback(text, used_voice_id, voices_cache, model_id=model_id, language_code=vo_lang)
+                audio_bytes, new_voice_id, new_voice_name, warn = elevenlabs_tts_with_fallback(text, used_voice_id, voices_cache, model_id=model_id, language_code=vo_lang, gender=vo_gender)
                 if warn:
                     warnings.append(warn)
                 if new_voice_id and new_voice_id != used_voice_id:
@@ -3589,6 +3624,7 @@ def resolve_voiceover_config(options, *, language, caption_language, segs, picke
         warnings.append('Could not load ElevenLabs voices: ' + safe_msg(e)[:180])
 
     mode = str(vo.get('mode') or 'auto').strip().lower()
+    gender = _norm_voice_gender(vo.get('gender') or vo.get('voiceGender') or (options or {}).get('voiceGender'))
     voice_id = str(vo.get('voiceId') or vo.get('voice_id') or '').strip() or None
     voice_name = str(vo.get('voiceName') or vo.get('voice_name') or '').strip() or None
     reason = str(vo.get('reason') or '').strip() or None
@@ -3599,7 +3635,7 @@ def resolve_voiceover_config(options, *, language, caption_language, segs, picke
         if voices_raw:
             ids = {str(v.get('voice_id') or '') for v in voices_raw}
             if voice_id not in ids:
-                fb = elevenlabs_pick_premade_fallback(voices_raw)
+                fb = elevenlabs_pick_premade_fallback(voices_raw, gender=gender)
                 if fb:
                     warnings.append(f'Selected voice is not available on this plan/account; fell back to premade voice "{fb.get("name") or fb.get("voice_id")}".')
                     voice_id = fb.get('voice_id')
@@ -3633,11 +3669,12 @@ def resolve_voiceover_config(options, *, language, caption_language, segs, picke
         language=language,
         clip_tone=clip_tone,
         caption_language=caption_language,
+        gender=gender,
     )
     if picked_id:
         return True, picked_id, picked_name or picked_id, picked_reason or 'Selected by AI.', warnings
     # fallback
-    fb = elevenlabs_pick_premade_fallback(voices_raw)
+    fb = elevenlabs_pick_premade_fallback(voices_raw, gender=gender)
     if fb:
         if picked_reason:
             warnings.append(picked_reason)
@@ -4221,6 +4258,7 @@ def _resolve_dub_voice(target_lang_code, dub_cfg, source_lang=None):
     voices_cfg = (dub_cfg.get('voices') or {}) if isinstance(dub_cfg, dict) else {}
     vcfg = voices_cfg.get(target_lang_code) or {}
     mode = str(vcfg.get('mode') or 'auto').strip().lower()
+    req_gender = _norm_voice_gender(vcfg.get('gender') or vcfg.get('voiceGender'))
     requested_id = str(vcfg.get('voiceId') or '').strip()
     requested_name = str(vcfg.get('voiceName') or '').strip()
     if mode == 'manual' and requested_id:
@@ -4231,6 +4269,9 @@ def _resolve_dub_voice(target_lang_code, dub_cfg, source_lang=None):
     except Exception as e:
         return '', '', 'Could not load voices: ' + safe_msg(e), []
     if not voices:
+        fb = elevenlabs_pick_premade_fallback([], gender=req_gender)
+        if fb:
+            return fb.get('id') or '', fb.get('name') or '', 'Default premade voice used.', []
         return '', '', 'No ElevenLabs voices available.', []
 
     allowed = []
@@ -4241,6 +4282,8 @@ def _resolve_dub_voice(target_lang_code, dub_cfg, source_lang=None):
         if not vid:
             continue
         labels = v.get('labels') or {}
+        if req_gender and _norm_voice_gender(labels.get('gender')) != req_gender:
+            continue
         allowed.append({
             'id': vid,
             'name': str(v.get('name') or ''),
@@ -4249,6 +4292,17 @@ def _resolve_dub_voice(target_lang_code, dub_cfg, source_lang=None):
         })
         if len(allowed) >= 60:
             break
+    if req_gender and not allowed:
+        fb = elevenlabs_pick_premade_fallback(voices, gender=req_gender)
+        if fb:
+            return fb.get('id') or '', fb.get('name') or '', 'Default ' + req_gender + ' premade voice used.', []
+        for v in voices:
+            if not _voice_allowed_for_app(v):
+                continue
+            labels = v.get('labels') or {}
+            if _norm_voice_gender(labels.get('gender')) == req_gender:
+                allowed.append({'id': str(v.get('voice_id') or ''), 'name': str(v.get('name') or ''), 'category': str(v.get('category') or ''), 'labels': {k: str(labels.get(k) or '') for k in ['accent', 'gender', 'age', 'use_case', 'language'] if labels.get(k)}})
+                break
     lang_name = dub_lang_name(target_lang_code).lower()
     lang_code = normalize_lang_code(target_lang_code) or target_lang_code
     def score_voice(v):
@@ -4264,7 +4318,8 @@ def _resolve_dub_voice(target_lang_code, dub_cfg, source_lang=None):
         prompt = (
             f"Choose the best ElevenLabs voice for a full-video dub in {lang_name} ({lang_code}). "
             f"The source language is {dub_lang_name(source_lang) if source_lang else 'unknown'}. "
-            f"Pick one voice id from this JSON list. Prefer a natural voice that fits general narration and the target language/accent when possible. "
+            + (f"Required voice gender: {req_gender}. Pick a {req_gender} voice. " if req_gender else "")
+            + f"Pick one voice id from this JSON list. Prefer a natural voice that fits general narration and the target language/accent when possible. "
             f"Return JSON {{\"voice_id\":\"...\",\"reason\":\"short reason\"}}.\n" + json.dumps(allowed_sorted[:40], ensure_ascii=False)
         )
         res = llm(prompt, system='You select a TTS voice. Reply with ONLY valid JSON.', tag='dub-voice-pick', temperature=0.2, json_mode=True)
@@ -4272,7 +4327,11 @@ def _resolve_dub_voice(target_lang_code, dub_cfg, source_lang=None):
         reason = str((res or {}).get('reason') or '').strip()
         by_id = {v['id']: v for v in allowed_sorted}
         if vid and vid in by_id:
-            return vid, by_id[vid].get('name') or vid, reason or 'Auto-selected for target language.', []
+            if req_gender and _norm_voice_gender((by_id[vid].get('labels') or {}).get('gender')) != req_gender:
+                if pick:
+                    return pick['id'], pick.get('name') or pick['id'], 'Auto-selected default ' + req_gender + ' voice.', []
+            else:
+                return vid, by_id[vid].get('name') or vid, reason or 'Auto-selected for target language.', []
         if pick:
             return pick['id'], pick.get('name') or pick['id'], 'Auto-selected default voice (LLM pick unavailable).', []
     except Exception as e:
@@ -7045,7 +7104,7 @@ Scenes JSON:
     return scenes, language
 
 
-def _story_scene_audio(scene, scene_index, voice_id, voice_name, options, project, total_scenes, language=None, pronunciations=None, model_id=None):
+def _story_scene_audio(scene, scene_index, voice_id, voice_name, options, project, total_scenes, language=None, pronunciations=None, model_id=None, gender=None):
     """Synthesize one scene's voice and return (audio_path, duration_seconds, chars_used)."""
     raw_narration = str(scene.get('narration') or '').strip()
     if not raw_narration:
@@ -7070,7 +7129,7 @@ def _story_scene_audio(scene, scene_index, voice_id, voice_name, options, projec
         except Exception: pass
         audio_bytes, used_voice_id, used_voice_name, warn = elevenlabs_tts_with_fallback(
             spoken_text, voice_id, voices_cache, model_id=model_id,
-            language_code=language, voice_settings=settings,
+            language_code=language, voice_settings=settings, gender=gender,
         )
         maybe_store_cached_voice_bytes(key, audio_bytes)
         if warn:
@@ -7439,6 +7498,7 @@ def story_render_main():
     voice_id = ''
     voice_name = ''
     total_chars = 0
+    voice_gender = _norm_voice_gender(voiceover_cfg.get('gender') or voiceover_cfg.get('voiceGender') or story.get('voiceGender') or story.get('voice_gender'))
     if voice_enabled:
         story_step(3, 'Preparing voiceover', 'voicing')
         story_save_project({'status': 'voicing'})
@@ -7449,7 +7509,16 @@ def story_render_main():
             if voiceover_cfg.get('selectedVoiceId'):
                 voice_id = str(voiceover_cfg.get('selectedVoiceId'))
                 voice_name = str(voiceover_cfg.get('selectedVoiceName') or voice_name)
-            else:
+                if voice_gender:
+                    try:
+                        _vc = elevenlabs_fetch_voices()
+                        _hit = next((v for v in _vc if str(v.get('voice_id') or '') == voice_id), None)
+                        if _hit and _norm_voice_gender((_hit.get('labels') or {}).get('gender')) != voice_gender:
+                            voice_id = ''
+                            voice_name = ''
+                    except Exception:
+                        pass
+            if not voice_id:
                 try:
                     voices_cache = elevenlabs_fetch_voices()
                     pick_id, reason, pick_name, _ = pick_voice_with_llm(
@@ -7459,20 +7528,22 @@ def story_render_main():
                         language=resolved_language or options.get('language') or 'auto',
                         clip_tone='story narration, tone: ' + str(story.get('tone') or 'cinematic'),
                         caption_language=resolved_language or options.get('language') or 'auto',
+                        gender=voice_gender,
                     )
                     if pick_id:
                         voice_id = pick_id
                         voice_name = pick_name or voice_name
                     if not voice_id:
-                        fb = elevenlabs_pick_premade_fallback(voices_cache)
+                        fb = elevenlabs_pick_premade_fallback(voices_cache, gender=voice_gender)
                         if fb:
                             voice_id = fb.get('id', '')
                             voice_name = fb.get('name', '')
                 except Exception as e:
                     log('voice pick failed: ' + safe_msg(e))
         if not voice_id:
-            voice_id = '21m00Tcm4TlvDq8ikWAM'
-            voice_name = voice_name or 'Rachel'
+            fb = elevenlabs_pick_premade_fallback([], gender=voice_gender)
+            voice_id = (fb or {}).get('id') or ('pNInz6obpgDQGcFmaJgB' if voice_gender == 'male' else '21m00Tcm4TlvDq8ikWAM')
+            voice_name = voice_name or (fb or {}).get('name') or ('Adam' if voice_gender == 'male' else 'Rachel')
 
     scene_keys = {}
     # Voice stage: reusable rendered scenes are skipped to make Retry resume.
@@ -7489,7 +7560,7 @@ def story_render_main():
         if voice_enabled:
             story_step(3 + int(30 * i / total_scenes), f'Voicing scene {i+1}/{len(scenes)}', 'voicing')
             try:
-                audio_path, dur_actual, chars = _story_scene_audio(sc, i, voice_id, voice_name, options, project, len(scenes), language=resolved_language, pronunciations=pronunciations, model_id=tts_model)
+                audio_path, dur_actual, chars = _story_scene_audio(sc, i, voice_id, voice_name, options, project, len(scenes), language=resolved_language, pronunciations=pronunciations, model_id=tts_model, gender=voice_gender)
                 sc['audio_path'] = audio_path
                 sc['duration_actual'] = dur_actual
                 total_chars += chars
@@ -7509,6 +7580,8 @@ def story_render_main():
             vo2 = dict(voiceover_cfg)
             vo2['selectedVoiceId'] = voice_id
             vo2['selectedVoiceName'] = voice_name
+            if voice_gender:
+                vo2['gender'] = voice_gender
             vo2['lastCharsUsed'] = total_chars
             opts2['voiceover'] = vo2
             story_save_project({'options': opts2})

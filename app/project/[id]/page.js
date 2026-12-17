@@ -5,6 +5,8 @@ import Link from 'next/link';
 import { useParams } from 'next/navigation';
 import { supabase } from '../../../lib/supabase';
 import { parsePronunciationLines, pronunciationLines } from '../../../lib/narration';
+import { VoicePickerList, GenderFilter } from '../../components/VoicePicker';
+import { mergeVoices, getCachedVoiceList, fetchVoicesWithRetry, normalizeGender } from '../../../lib/voices';
 
 const STORY_CF_MODELS = ['cloudflare-flux-2-klein-4b', 'cloudflare-flux-1-schnell'];
 const STORY_CF_MODEL = 'cloudflare-flux-2-klein-4b';
@@ -169,7 +171,7 @@ export default function ProjectPage() {
   const [genLongMode, setGenLongMode] = useState('best_segment');
   const [genCaptionSize, setGenCaptionSize] = useState('large');
   const [genCaptions, setGenCaptions] = useState(true);
-  const [genVoiceover, setGenVoiceover] = useState({ enabled: false, mode: 'auto', voiceId: '', voiceName: '', mix: 'duck', volume: 0.9, language: 'same' });
+  const [genVoiceover, setGenVoiceover] = useState({ enabled: false, mode: 'auto', voiceId: '', voiceName: '', mix: 'duck', volume: 0.9, language: 'same', gender: 'all' });
   const [usage, setUsage] = useState({ cfToday: 0, voiceMonth: 0 });
   const [storyAngle, setStoryAngle] = useState('60s_story');
   const [storyAngleText, setStoryAngleText] = useState('');
@@ -181,15 +183,17 @@ export default function ProjectPage() {
   const [storyCaptions, setStoryCaptions] = useState(true);
   const [storyVoiceId, setStoryVoiceId] = useState('');
   const [storyVoiceMode, setStoryVoiceMode] = useState('auto');
+  const [storyVoiceGender, setStoryVoiceGender] = useState('all');
   const [storyVoiceEnabled, setStoryVoiceEnabled] = useState(true);
   const [storyRightsOk, setStoryRightsOk] = useState(false);
   const [storyIdeaText, setStoryIdeaText] = useState('');
-  const [voices, setVoices] = useState([]);
+  const [voices, setVoices] = useState(() => getCachedVoiceList() || mergeVoices([]));
   const [voicesLoading, setVoicesLoading] = useState(false);
   const [voicesError, setVoicesError] = useState('');
-  const [voiceQuery, setVoiceQuery] = useState('');
-  const [voicePreviewing, setVoicePreviewing] = useState('');
+  const voiceQuery = '';
+  const voicePreviewing = '';
   const voiceAudioRef = useRef(null);
+  const voicesFetchedRef = useRef(false);
   const hydratedProjectIdRef = useRef(null);
   const autoStartedRef = useRef('');
   const [dubTestMode, setDubTestMode] = useState(true);
@@ -281,6 +285,8 @@ export default function ProjectPage() {
         if (typeof o.story.captions === 'boolean') setStoryCaptions(o.story.captions);
         if (o.story.voiceMode) setStoryVoiceMode(o.story.voiceMode);
         if (o.story.voiceId) setStoryVoiceId(o.story.voiceId);
+        if (o.story.voiceGender) setStoryVoiceGender(o.story.voiceGender);
+        else if (o.voiceover && o.voiceover.gender) setStoryVoiceGender(o.voiceover.gender);
         if (o.story.ideaText) setStoryIdeaText(o.story.ideaText);
         if (typeof o.story.voiceEnabled === 'boolean') setStoryVoiceEnabled(o.story.voiceEnabled);
         else if (o.voiceover && typeof o.voiceover.enabled === 'boolean') setStoryVoiceEnabled(o.voiceover.enabled);
@@ -311,30 +317,28 @@ export default function ProjectPage() {
     })();
   }, [project?.id, project?.status, project?.options?.autoStartStage]);
 
+  const loadVoices = useCallback(async (force = false) => {
+    if (voicesLoading) return;
+    setVoicesLoading(true);
+    setVoicesError('');
+    try {
+      const { data: { session } } = await supabase.auth.getSession();
+      const res = await fetchVoicesWithRetry(session?.access_token || '', { force, timeoutMs: 8000, retries: 1 });
+      if (res.voices && res.voices.length) setVoices(res.voices);
+      if (res.error) setVoicesError(res.error);
+      voicesFetchedRef.current = true;
+    } catch (e) {
+      setVoicesError((e && e.message) || 'Could not load voices. Showing built-in voices.');
+    }
+    setVoicesLoading(false);
+  }, [voicesLoading]);
+
   useEffect(() => {
-    const needVoices = genVoiceover.enabled || genOutputType === 'dub' || (genOutputType === 'story' && storyVoiceEnabled && storyVoiceMode === 'manual');
+    const needVoices = genVoiceover.enabled || genOutputType === 'dub' || (genOutputType === 'story' && storyVoiceEnabled);
     if (!needVoices) return;
-    if (voices.length > 0 || voicesLoading) return;
-    let cancelled = false;
-    (async () => {
-      setVoicesLoading(true);
-      setVoicesError('');
-      try {
-        const { data: { session } } = await supabase.auth.getSession();
-        const r = await fetch('/api/voices', { headers: { Authorization: 'Bearer ' + (session?.access_token || '') } });
-        const j = await r.json().catch(() => ({}));
-        if (!r.ok) throw new Error(j.error || 'Could not load voices');
-        if (!cancelled) {
-          setVoices(Array.isArray(j.voices) ? j.voices : []);
-          if (j.error) setVoicesError(j.error);
-        }
-      } catch (e) {
-        if (!cancelled) setVoicesError((e && e.message) || String(e));
-      }
-      if (!cancelled) setVoicesLoading(false);
-    })();
-    return () => { cancelled = true; };
-  }, [genVoiceover.enabled, genOutputType, storyVoiceEnabled, storyVoiceMode, voices.length, voicesLoading]);
+    if (voicesFetchedRef.current) return;
+    loadVoices();
+  }, [genVoiceover.enabled, genOutputType, storyVoiceEnabled, loadVoices]);
 
   useEffect(() => {
     const ch = supabase
@@ -390,6 +394,7 @@ export default function ProjectPage() {
           captions: !!storyCaptions,
           voiceMode: storyVoiceMode || 'auto',
           voiceId: storyVoiceMode === 'manual' ? (storyVoiceId || '') : '',
+          voiceGender: storyVoiceGender || 'all',
           ideaText: storyIdeaText || '',
           captionSize: genCaptionSize || 'large',
           language: genLanguage || 'auto',
@@ -400,7 +405,7 @@ export default function ProjectPage() {
           quality: String(genQuality),
           ai_query: genQuery.trim() || null,
           output_formats: [storyFormat || '9:16'],
-          options: { ...(project?.options || {}), outputType: 'story', language: genLanguage, captionSize: genCaptionSize, captionStyle: genCaptionStyle, hookOverlay: genHookOverlay, voiceover: { enabled: !!storyVoiceEnabled, mode: storyVoiceMode || 'auto', voiceId: storyVoiceMode === 'manual' ? (storyVoiceId || '') : '', voiceName: '', mix: 'replace', volume: 1.0, language: 'same' }, story: storyOpts },
+          options: { ...(project?.options || {}), outputType: 'story', language: genLanguage, captionSize: genCaptionSize, captionStyle: genCaptionStyle, hookOverlay: genHookOverlay, voiceover: { enabled: !!storyVoiceEnabled, mode: storyVoiceMode || 'auto', voiceId: storyVoiceMode === 'manual' ? (storyVoiceId || '') : '', voiceName: '', mix: 'replace', volume: 1.0, language: 'same', gender: storyVoiceGender || 'all' }, story: storyOpts },
           error: null,
         }).eq('id', project.id);
       } else if (String(stage).startsWith('story_')) {
@@ -416,6 +421,7 @@ export default function ProjectPage() {
           captions: !!storyCaptions,
           voiceMode: storyVoiceMode || 'auto',
           voiceId: storyVoiceMode === 'manual' ? (storyVoiceId || '') : '',
+          voiceGender: storyVoiceGender || 'all',
           ideaText: storyIdeaText || (project?.options?.story?.ideaText || ''),
           captionSize: genCaptionSize || 'large',
           language: genLanguage || 'auto',
@@ -424,7 +430,7 @@ export default function ProjectPage() {
         };
         await supabase.from('projects').update({
           output_formats: [storyFormat || '9:16'],
-          options: { ...(project?.options || {}), outputType: 'story', language: genLanguage, captionSize: genCaptionSize, captionStyle: genCaptionStyle, hookOverlay: genHookOverlay, voiceover: { enabled: !!storyVoiceEnabled, mode: storyVoiceMode || 'auto', voiceId: storyVoiceMode === 'manual' ? (storyVoiceId || '') : '', voiceName: (project?.options?.voiceover?.voiceName || ''), mix: 'replace', volume: 1.0, language: 'same' }, story: storyOpts },
+          options: { ...(project?.options || {}), outputType: 'story', language: genLanguage, captionSize: genCaptionSize, captionStyle: genCaptionStyle, hookOverlay: genHookOverlay, voiceover: { enabled: !!storyVoiceEnabled, mode: storyVoiceMode || 'auto', voiceId: storyVoiceMode === 'manual' ? (storyVoiceId || '') : '', voiceName: (project?.options?.voiceover?.voiceName || ''), mix: 'replace', volume: 1.0, language: 'same', gender: storyVoiceGender || 'all' }, story: storyOpts },
           error: null,
         }).eq('id', project.id);
       } else {
@@ -813,30 +819,53 @@ export default function ProjectPage() {
                       {!storyVoiceEnabled && <p className='tiny' style={{ margin: 0 }}>Captions only: no ElevenLabs characters are used.</p>}
                       {storyVoiceEnabled && <>
                       <div className='tlabel' style={{ marginBottom: 6 }}>Voice</div>
+                      <div style={{ marginBottom: 10 }}>
+                        <div className='tlabel' style={{ marginBottom: 6 }}>Voice gender</div>
+                        <GenderFilter value={storyVoiceGender} onChange={(g) => {
+                          setStoryVoiceGender(g);
+                          if (storyVoiceMode === 'manual') {
+                            const cur = voices.find((v) => v.id === storyVoiceId);
+                            const ng = normalizeGender(g);
+                            if (ng && cur && normalizeGender(cur.gender) !== ng) { setStoryVoiceId(''); setStoryVoiceMode('auto'); }
+                          }
+                        }} />
+                      </div>
                       <div className='choice-grid' style={{ marginBottom: 10 }}>
                         <label className={'choice-card' + (storyVoiceMode !== 'manual' ? ' active' : '')}>
                           <input type='radio' name='storyvoicemode' checked={storyVoiceMode !== 'manual'} onChange={() => setStoryVoiceMode('auto')} />
                           <div className='choice-body'>
                             <div className='choice-title'>Auto (recommended)</div>
-                            <div className='choice-desc'>Pick a good ElevenLabs voice automatically.</div>
+                            <div className='choice-desc'>Pick a good ElevenLabs voice automatically{storyVoiceGender !== 'all' ? ` (${storyVoiceGender} only)` : ''}.</div>
                           </div>
                         </label>
                         <label className={'choice-card' + (storyVoiceMode === 'manual' ? ' active' : '')}>
-                          <input type='radio' name='storyvoicemode' checked={storyVoiceMode === 'manual'} onChange={() => { setStoryVoiceMode('manual'); if (!voices.length && !voicesLoading) { /* loaded by effect */ } }} />
+                          <input type='radio' name='storyvoicemode' checked={storyVoiceMode === 'manual'} onChange={() => { setStoryVoiceMode('manual'); if (!voices.length && !voicesLoading) loadVoices(); }} />
                           <div className='choice-body'>
                             <div className='choice-title'>Choose a voice</div>
-                            <div className='choice-desc'>Use a specific ElevenLabs voice.</div>
+                            <div className='choice-desc'>Use a specific ElevenLabs voice with a playable sample.</div>
                           </div>
                         </label>
                       </div>
                       {storyVoiceMode === 'manual' && (
                         <div style={{ marginBottom: 8 }}>
-                          {voicesLoading && <p className='muted'>Loading voices...</p>}
-                          {voicesError && <p className='warn'>{voicesError}</p>}
-                          <select value={storyVoiceId} onChange={(e) => setStoryVoiceId(e.target.value)}>
-                            <option value=''>Select a voice...</option>
-                            {voices.map(v => <option key={v.id} value={v.id}>{v.name}{v.accent ? ` (${v.accent})` : ''}</option>)}
-                          </select>
+                          <VoicePickerList
+                            voices={voices}
+                            value={storyVoiceId}
+                            onSelect={(id) => setStoryVoiceId(id)}
+                            gender={storyVoiceGender}
+                            onGenderChange={(g) => {
+                              setStoryVoiceGender(g);
+                              const cur = voices.find((v) => v.id === storyVoiceId);
+                              const ng = normalizeGender(g);
+                              if (ng && cur && normalizeGender(cur.gender) !== ng) setStoryVoiceId('');
+                            }}
+                            allowAuto={false}
+                            loading={voicesLoading}
+                            error={voicesError}
+                            onRetry={() => loadVoices(true)}
+                            onToast={showToast}
+                            maxHeight={240}
+                          />
                         </div>
                       )}
                       <p className='tiny' style={{ marginTop: 6, marginBottom: 0 }}>Voice is generated with ElevenLabs. If voiceover is unavailable, captions-only timing is used.</p>
@@ -905,6 +934,7 @@ export default function ProjectPage() {
                     dubOriginalAudio={dubOriginalAudio} setDubOriginalAudio={setDubOriginalAudio}
                     dubBurnCaptions={dubBurnCaptions} setDubBurnCaptions={setDubBurnCaptions}
                     voices={voices} voicesLoading={voicesLoading} voicesError={voicesError}
+                    onRetryVoices={() => loadVoices(true)} onToast={showToast}
                     project={project} onPlayPreview={(v) => {
                       if (!v?.preview_url) return;
                       try {
@@ -1015,8 +1045,6 @@ export default function ProjectPage() {
                   </div>
 
                   {genVoiceover.enabled && (() => {
-                    const q = voiceQuery.trim().toLowerCase();
-                    const filteredVoices = !q ? voices : voices.filter((v) => [v.name, v.gender, v.age, v.accent, v.description, v.use_case].join(' ').toLowerCase().includes(q));
                     const clipCount = genOutputType === 'long_cut' ? 1 : (Number(genMax) || 5);
                     const lenMap = { '15-30':[15,30], '30-60':[30,60], '60-90':[60,90], '90-180':[90,180] };
                     const pair = lenMap[genLen] || [30,60];
@@ -1024,28 +1052,30 @@ export default function ProjectPage() {
                     const estChars = Math.round(clipCount * avgSec * 12); // ~12 chars/sec speech estimate
                     const overFree = estChars > 10000;
                     const selectedVoice = voices.find((v) => v.id === genVoiceover.voiceId);
-                    const playPreview = (v) => {
-                      if (!v?.preview_url) return;
-                      try {
-                        if (voiceAudioRef.current) { voiceAudioRef.current.pause(); voiceAudioRef.current = null; }
-                        if (voicePreviewing === v.id) { setVoicePreviewing(''); return; }
-                        const a = new Audio(v.preview_url);
-                        voiceAudioRef.current = a;
-                        setVoicePreviewing(v.id);
-                        a.onended = () => { setVoicePreviewing((cur) => cur === v.id ? '' : cur); };
-                        a.onerror = () => { setVoicePreviewing((cur) => cur === v.id ? '' : cur); };
-                        a.play().catch(() => { setVoicePreviewing(''); });
-                      } catch { setVoicePreviewing(''); }
+                    const gender = genVoiceover.gender || 'all';
+                    const changeGender = (g) => {
+                      setGenVoiceover((v) => {
+                        const next = { ...v, gender: g };
+                        const cur = voices.find((x) => x.id === v.voiceId);
+                        if (v.mode === 'manual' && normalizeGender(g) && cur && normalizeGender(cur.gender) !== normalizeGender(g)) {
+                          next.mode = 'auto'; next.voiceId = ''; next.voiceName = '';
+                        }
+                        return next;
+                      });
                     };
                     return (
                       <div style={{ marginTop: 10 }}>
                         <label style={{ marginTop: 0 }}>Voice</label>
+                        <div className='tlabel' style={{ marginBottom: 6 }}>Voice gender</div>
+                        <div style={{ marginBottom: 10 }}>
+                          <GenderFilter value={gender} onChange={changeGender} />
+                        </div>
                         <div className='choice-grid' style={{ marginBottom: 10 }}>
                           <label className={'choice-card' + (genVoiceover.mode !== 'manual' ? ' active' : '')}>
                             <input type='radio' name='voicemode' checked={genVoiceover.mode !== 'manual'} onChange={() => setGenVoiceover((v) => ({ ...v, mode: 'auto' }))} />
                             <div className='choice-body'>
-                              <div className='choice-title'>Auto (AI picks)</div>
-                              <div className='choice-desc'>DeepSeek chooses the best voice for the clip tone and language.</div>
+                              <div className='choice-title'>Auto (AI picks{gender !== 'all' ? ` ${gender}` : ''})</div>
+                              <div className='choice-desc'>DeepSeek chooses the best voice for the clip tone and language{gender !== 'all' ? `, restricted to ${gender} voices` : ''}.</div>
                             </div>
                           </label>
                           <label className={'choice-card' + (genVoiceover.mode === 'manual' ? ' active' : '')}>
@@ -1059,28 +1089,19 @@ export default function ProjectPage() {
 
                         {genVoiceover.mode === 'manual' && (
                           <div style={{ marginBottom: 10 }}>
-                            <div className='input-wrap'>
-                              <input placeholder='Search voices (name, accent, gender...)' value={voiceQuery} onChange={(e) => setVoiceQuery(e.target.value)} />
-                              {voiceQuery ? <button type='button' className='clear-btn' aria-label='Clear' onClick={() => setVoiceQuery('')}>×</button> : null}
-                            </div>
-                            {voicesLoading && <p className='muted' style={{ marginTop: 8 }}>Loading voices...</p>}
-                            {voicesError && <p className='warn' style={{ marginTop: 8 }}>{voicesError}</p>}
-                            {!voicesLoading && !voicesError && voices.length === 0 && <p className='muted' style={{ marginTop: 8 }}>No voices available.</p>}
-                            <div style={{ maxHeight: 260, overflow: 'auto', marginTop: 8, display: 'flex', flexDirection: 'column', gap: 8 }}>
-                              {filteredVoices.slice(0, 60).map((v) => (
-                                <div key={v.id} className={'choice-card' + (genVoiceover.voiceId === v.id ? ' active' : '')} style={{ alignItems: 'center' }} onClick={() => setGenVoiceover((vv) => ({ ...vv, voiceId: v.id, voiceName: v.name }))}>
-                                  <input type='radio' name='voicepick' checked={genVoiceover.voiceId === v.id} onChange={() => setGenVoiceover((vv) => ({ ...vv, voiceId: v.id, voiceName: v.name }))} />
-                                  <div className='choice-body' style={{ minWidth: 0 }}>
-                                    <div className='choice-title' style={{ display: 'flex', gap: 8, alignItems: 'center', flexWrap: 'wrap' }}>
-                                      <span>{v.name}</span>
-                                      {v.category === 'premade' && <span className='tiny' style={{ padding: '2px 6px', border: '1px solid #333', borderRadius: 999 }}>Premade</span>}
-                                    </div>
-                                    <div className='choice-desc'>{[v.gender, v.age, v.accent, v.use_case].filter(Boolean).join(' · ') || v.description || 'Voice'}</div>
-                                  </div>
-                                  {v.preview_url ? <button type='button' className='btn ghost small' onClick={(e) => { e.stopPropagation(); playPreview(v); }} style={{ flexShrink: 0 }}>{voicePreviewing === v.id ? 'Stop' : 'Preview'}</button> : null}
-                                </div>
-                              ))}
-                            </div>
+                            <VoicePickerList
+                              voices={voices}
+                              value={genVoiceover.voiceId || ''}
+                              onSelect={(id) => { const v = voices.find((x) => x.id === id); setGenVoiceover((vv) => ({ ...vv, voiceId: id, voiceName: v ? v.name : '' })); }}
+                              gender={gender}
+                              onGenderChange={changeGender}
+                              allowAuto={false}
+                              loading={voicesLoading}
+                              error={voicesError}
+                              onRetry={() => loadVoices(true)}
+                              onToast={showToast}
+                              maxHeight={260}
+                            />
                             {selectedVoice && <p className='tiny' style={{ marginTop: 8 }}>Selected: <b>{selectedVoice.name}</b></p>}
                           </div>
                         )}
@@ -1245,7 +1266,7 @@ const DUB_LANG_OPTIONS = [
   ['sw','Swahili'],['ro','Romanian'],['el','Greek'],['cs','Czech'],['hu','Hungarian'],
 ];
 
-function DubOptionsPanel({ dubLangs, setDubLangs, dubVoices, setDubVoices, dubOriginalAudio, setDubOriginalAudio, dubBurnCaptions, setDubBurnCaptions, voices, voicesLoading, voicesError, project, onPlayPreview }) {
+function DubOptionsPanel({ dubLangs, setDubLangs, dubVoices, setDubVoices, dubOriginalAudio, setDubOriginalAudio, dubBurnCaptions, setDubBurnCaptions, voices, voicesLoading, voicesError, onRetryVoices, onToast, project, onPlayPreview }) {
   const [voiceQueryLocal, setVoiceQueryLocal] = useState({});
   const transcript = project ? (project.transcript || (Array.isArray(project.transcripts) ? project.transcripts[0] : null)) : null;
   const segs = Array.isArray(transcript?.segments) ? transcript.segments : [];
@@ -1285,19 +1306,28 @@ function DubOptionsPanel({ dubLangs, setDubLangs, dubVoices, setDubVoices, dubOr
       <p className='tiny' style={{ marginTop: -4 }}>Selected: {dubLangs.length ? dubLangs.join(', ') : 'none'}</p>
 
       {dubLangs.map((lang) => {
-        const cfg = (dubVoices || {})[lang] || { mode: 'auto', voiceId: '', voiceName: '' };
-        const q = String(voiceQueryLocal[lang] || '').trim().toLowerCase();
-        const filtered = !q ? voices : voices.filter((v) => [v.name, v.gender, v.age, v.accent, v.description, v.use_case].join(' ').toLowerCase().includes(q));
+        const cfg = { mode: 'auto', voiceId: '', voiceName: '', gender: 'all', ...((dubVoices || {})[lang] || {}) };
         const selected = voices.find((v) => v.id === cfg.voiceId);
+        const gender = cfg.gender || 'all';
+        const changeGender = (g) => {
+          const cur = voices.find((v) => v.id === cfg.voiceId);
+          const ng = normalizeGender(g);
+          if (cfg.mode === 'manual' && ng && cur && normalizeGender(cur.gender) !== ng) setVoiceCfg(lang, { gender: g, mode: 'auto', voiceId: '', voiceName: '' });
+          else setVoiceCfg(lang, { gender: g });
+        };
         return (
           <div key={lang} style={{ marginTop: 10, padding: 12, background: '#0d0d10', border: '1px solid #24242a', borderRadius: 10 }}>
             <div style={{ fontWeight: 700, marginBottom: 8 }}>{DUB_LANG_OPTIONS.find(([c]) => c === lang)?.[1] || lang} voice</div>
+            <div className='tlabel' style={{ marginBottom: 6 }}>Voice gender</div>
+            <div style={{ marginBottom: 8 }}>
+              <GenderFilter value={gender} onChange={changeGender} />
+            </div>
             <div className='choice-grid' style={{ marginBottom: 8 }}>
               <label className={'choice-card' + (cfg.mode !== 'manual' ? ' active' : '')}>
                 <input type='radio' name={`dub-voice-mode-${lang}`} checked={cfg.mode !== 'manual'} onChange={() => setVoiceCfg(lang, { mode: 'auto' })} />
                 <div className='choice-body'>
-                  <div className='choice-title'>Auto (recommended)</div>
-                  <div className='choice-desc'>ClipFlix picks a suitable ElevenLabs voice for this language.</div>
+                  <div className='choice-title'>Auto (recommended{gender !== 'all' ? `, ${gender}` : ''})</div>
+                  <div className='choice-desc'>ClipFlix picks a suitable ElevenLabs voice for this language{gender !== 'all' ? ` (${gender} only)` : ''}.</div>
                 </div>
               </label>
               <label className={'choice-card' + (cfg.mode === 'manual' ? ' active' : '')}>
@@ -1310,24 +1340,19 @@ function DubOptionsPanel({ dubLangs, setDubLangs, dubVoices, setDubVoices, dubOr
             </div>
             {cfg.mode === 'manual' && (
               <div>
-                <div className='input-wrap'>
-                  <input placeholder='Search voices...' value={voiceQueryLocal[lang] || ''} onChange={(e) => setVoiceQueryLocal((m) => ({ ...m, [lang]: e.target.value }))} />
-                  {(voiceQueryLocal[lang] || '') ? <button type='button' className='clear-btn' onClick={() => setVoiceQueryLocal((m) => ({ ...m, [lang]: '' }))}>×</button> : null}
-                </div>
-                {voicesLoading && <p className='muted' style={{ marginTop: 8 }}>Loading voices...</p>}
-                {voicesError && <p className='warn' style={{ marginTop: 8 }}>{voicesError}</p>}
-                <div style={{ maxHeight: 220, overflow: 'auto', marginTop: 8, display: 'flex', flexDirection: 'column', gap: 8 }}>
-                  {filtered.slice(0, 50).map((v) => (
-                    <div key={v.id} className={'choice-card' + (cfg.voiceId === v.id ? ' active' : '')} style={{ alignItems: 'center' }} onClick={() => setVoiceCfg(lang, { voiceId: v.id, voiceName: v.name })}>
-                      <input type='radio' name={`dub-voice-${lang}`} checked={cfg.voiceId === v.id} onChange={() => setVoiceCfg(lang, { voiceId: v.id, voiceName: v.name })} />
-                      <div className='choice-body' style={{ minWidth: 0 }}>
-                        <div className='choice-title'>{v.name}</div>
-                        <div className='choice-desc'>{[v.gender, v.age, v.accent].filter(Boolean).join(' · ') || v.description || 'Voice'}</div>
-                      </div>
-                      {v.preview_url ? <button type='button' className='btn ghost small' onClick={(e) => { e.stopPropagation(); onPlayPreview(v); }}>Preview</button> : null}
-                    </div>
-                  ))}
-                </div>
+                <VoicePickerList
+                  voices={voices}
+                  value={cfg.voiceId || ''}
+                  onSelect={(id) => { const v = voices.find((x) => x.id === id); setVoiceCfg(lang, { voiceId: id, voiceName: v ? v.name : '' }); }}
+                  gender={gender}
+                  onGenderChange={changeGender}
+                  allowAuto={false}
+                  loading={voicesLoading}
+                  error={voicesError}
+                  onRetry={onRetryVoices}
+                  onToast={onToast}
+                  maxHeight={220}
+                />
                 {selected && <p className='tiny' style={{ marginTop: 8 }}>Selected: <b>{selected.name}</b></p>}
               </div>
             )}
@@ -1667,7 +1692,8 @@ function StoryboardPanel({ project, storyboard, busy, onStart, onReload, showToa
           projectId: project.id,
           sceneIndex: i,
           narration: scene.narration || '',
-          voiceId: project?.options?.voiceover?.voiceId || project?.options?.voiceover?.selectedVoiceId || project?.options?.story?.voiceId || '',
+          voiceId: storyVoiceMode === 'manual' ? (storyVoiceId || '') : '',
+          gender: storyVoiceGender || 'all',
           pronunciations: parsePronunciationLines(pronText),
         }),
       });
