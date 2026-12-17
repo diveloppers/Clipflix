@@ -6068,6 +6068,121 @@ def choose_animated_templates(clips, options, language, video_summary, save_clip
     log('remotion style plan: ' + json.dumps([{k: p[k] for k in ('template', 'captionPreset', 'theme', 'engine')} for p in plan])[:900])
     return plan
 
+REMOTION_FORMAT_SIZES = {'9:16': (1080, 1920), '1:1': (1080, 1080), '4:5': (1080, 1350), '16:9': (1920, 1080)}
+REMOTION_FONT_IDS = ['anton', 'montserrat', 'poppins', 'bebas_neue', 'bangers', 'noto_sans']
+
+def remotion_language_info(text, language, caption_language):
+    script = detect_script(str(text or '')[:2000])
+    code = normalize_lang_code(str(caption_language or language or 'en')) or 'en'
+    return {'code': str(code)[:20], 'dir': 'rtl' if script_is_rtl(script) else 'ltr', 'lang': str(code)[:40]}
+
+def remotion_captions_from_words(words, start, end):
+    """Convert pipeline word timings to @remotion/captions Caption JSON.
+    TikTok-style paging needs leading whitespace before every word."""
+    out = []
+    for w in (words or []):
+        try:
+            s, e = float(w.get('s', 0)), float(w.get('e', 0))
+        except Exception:
+            continue
+        if s < float(start) - 0.05 or e > float(end) + 0.05:
+            continue
+        text = str(w.get('w', w.get('word', '')) or '')
+        if not text.strip():
+            continue
+        out.append({
+            'text': (' ' if out else '') + text,
+            'startMs': max(0, int(round((s - float(start)) * 1000))),
+            'endMs': max(1, int(round((e - float(start)) * 1000))),
+            'timestampMs': None,
+            'confidence': None,
+        })
+    return out[:5000]
+
+def build_remotion_clip_props(cs, ce, fmt, options, language, caption_language, words, caption_words, work_source, choice, lower_third=''):
+    seconds = max(0.5, float(ce) - float(cs))
+    frames = max(1, min(5400, int(round(seconds * 30))))
+    script_text = ' '.join(str(w.get('w', '')) for w in (caption_words or words or [])[:120])
+    lang = remotion_language_info(script_text, language, caption_language)
+    font = normalize_caption_font(options.get('captionFont')) or 'anton'
+    if font not in REMOTION_FONT_IDS:
+        font = 'noto_sans' if lang['dir'] == 'rtl' else 'anton'
+    crop = {'mode': 'blur', 'samples': []}
+    if options.get('smartReframe', True) and fmt in ('9:16', '4:5', '1:1'):
+        try:
+            samples = smooth_positions(detect_face_positions(work_source, cs, ce, step_s=0.5), alpha=0.25)
+            if samples:
+                crop = {'mode': 'face', 'samples': samples[:600]}
+        except Exception as e:
+            log('remotion face tracking unavailable: ' + safe_msg(e))
+    return {
+        'format': fmt if fmt in REMOTION_FORMAT_SIZES else '9:16',
+        'template': choice.get('template') or 'clip_modern',
+        'captionPreset': choice.get('captionPreset') or 'pop',
+        'captionSize': str(options.get('captionSize') or 'large').lower(),
+        'theme': choice.get('theme') or 'viral',
+        'language': lang,
+        'fps': 30,
+        'durationInFrames': frames,
+        'sourceUrl': 'source.mp4',
+        'clipStart': float(cs),
+        'clipEnd': float(ce),
+        'crop': crop,
+        'captions': remotion_captions_from_words(caption_words or words, cs, ce),
+        'hookText': str(choice.get('hook') or '')[:300],
+        'showHook': bool(options.get('hookOverlay', True)) and bool(choice.get('hook')),
+        'emojis': choice.get('emojis') or {},
+        'showEmojis': bool((choice.get('emojis') or {})) and str(options.get('renderEmojis', 'on')).lower() != 'off',
+        'lowerThird': str(lower_third or '')[:120],
+        'creditLine': str(options.get('creditLine') or '')[:160],
+        'font': font,
+        'progressBar': True,
+    }
+
+def start_remotion_render(kind, specs, estimate_seconds):
+    """Create and start a separate detached render_remotion sandbox job."""
+    try:
+        job_rows = insert('jobs', {'project_id': cfg['projectId'], 'type': 'render_remotion', 'status': 'queued', 'progress': 0, 'stage': 'Queued animated render'})
+        new_job = (job_rows[0] if isinstance(job_rows, list) and job_rows else None) or {}
+        new_job_id = str(new_job.get('id') or '')
+    except Exception as e:
+        raise RuntimeError('Could not create animated render job: ' + safe_msg(e))
+    if not new_job_id:
+        raise RuntimeError('Could not create animated render job (no id returned)')
+    try:
+        proj_rows = rest('projects?id=eq.' + cfg['projectId'] + '&select=options,error&limit=1', 'GET')
+        cur = {}
+        cur_error = None
+        if isinstance(proj_rows, list) and proj_rows:
+            if isinstance(proj_rows[0].get('options'), dict):
+                cur = dict(proj_rows[0].get('options') or {})
+            cur_error = proj_rows[0].get('error') or None
+        cur['remotionRender'] = {'kind': kind, 'jobId': new_job_id, 'specs': specs, 'estimateSeconds': int(estimate_seconds)}
+        patch('projects', 'id=eq.' + cfg['projectId'], {'options': cur, 'status': 'rendering', 'error': cur_error})
+    except Exception as e:
+        log('failed to save remotion handoff: ' + safe_msg(e))
+    # Mark this Python job done BEFORE starting the next one: /api/start only
+    # allows one healthy running job per user.
+    try:
+        patch('jobs', 'id=eq.' + cfg['jobId'], {'status': 'done', 'progress': 100, 'stage': 'Handed off to animated render'})
+    except Exception:
+        pass
+    try:
+        TIMINGS['remotionEstimateSeconds'] = int(estimate_seconds)
+        TIMINGS['remotionJobId'] = new_job_id
+        push_timings()
+    except Exception:
+        pass
+    r = requests.post(
+        cfg['appUrl'] + '/api/start',
+        headers={'Content-Type': 'application/json', 'Authorization': 'Bearer ' + cfg['jwt']},
+        json={'projectId': cfg['projectId'], 'jobId': new_job_id, 'stage': 'render_remotion'},
+        timeout=120,
+    )
+    if not r.ok:
+        raise RuntimeError('Could not start animated render sandbox: ' + r.text[:300])
+    log('started animated render job ' + new_job_id + ' estimated ' + str(int(estimate_seconds)) + 's')
+
 def generate_main():
     trimmed_note = None
     options = cfg.get('options') if isinstance(cfg.get('options'), dict) else {}
@@ -6972,6 +7087,9 @@ def generate_main():
             if not vo_warnings:
                 caption_warnings.append('[Voiceover] Voiceover was requested but no voice could be selected.')
             vo_enabled = False
+    if vo_enabled and remotion_engine_for(options) == 'remotion':
+        caption_warnings.append('Added voiceover is not supported by Animated rendering, so these clips use FFmpeg instead.')
+        log('voiceover forces FFmpeg for animated clips')
 
     # Project thumbnail (generate if missing) - best-effort, must never fail the run
     try:
@@ -7007,6 +7125,7 @@ def generate_main():
     except Exception as pte_outer:
         log('project thumbnail block failed (non-fatal): ' + safe_msg(pte_outer))
     TIMINGS['renders'] = []
+    remotion_specs = []
     ready_count = 0
     failed_count = 0
     failed_errors = []
@@ -7016,6 +7135,31 @@ def generate_main():
             ce = float(c['end_seconds'])
             cw = [w for w in words if float(w['s']) >= cs - 0.05 and float(w['e']) <= ce + 0.05]
             cw_caps = [w for w in caption_words if float(w['s']) >= cs - 0.05 and float(w['e']) <= ce + 0.05]
+            if remotion_engine_for(options, ce - cs) == 'remotion' and not vo_enabled:
+                choice = remotion_plan[i] if isinstance(remotion_plan, list) and i < len(remotion_plan) else {}
+                for fmt in output_formats:
+                    props = build_remotion_clip_props(cs, ce, fmt, options, language, caption_language, cw, cw_caps, work_source, choice)
+                    remotion_specs.append({
+                        'clipId': c['id'], 'index': i, 'format': fmt, 'props': props,
+                        'fallbackWords': [
+                            {'w': str(w.get('w', w.get('word', '')) or ''), 's': float(w.get('s', 0)), 'e': float(w.get('e', 0))}
+                            for w in (cw_caps or cw)
+                        ],
+                    })
+                try:
+                    breakdown = dict(c.get('breakdown') or {})
+                    rmeta = dict(breakdown.get('remotion') or {})
+                    rmeta['renderProps'] = [s['props'] for s in remotion_specs if s['clipId'] == c['id']]
+                    breakdown['remotion'] = rmeta
+                    patch('clips', 'id=eq.' + c['id'], {
+                        'breakdown': breakdown,
+                        'engine': 'remotion',
+                        'template': (choice or {}).get('template') or 'clip_modern',
+                        'status': 'rendering',
+                    })
+                except Exception as e:
+                    log('failed to save animated render spec: ' + safe_msg(e))
+                continue
             outputs = {}
             primary_path = None
             render_ms_total = 0
@@ -7192,6 +7336,52 @@ def generate_main():
                     patch('clips', 'id=eq.' + c['id'], {'status': 'failed'})
                 except Exception:
                     pass
+
+    if remotion_specs:
+        estimate = int(25 + sum(20 + (s['props']['durationInFrames'] / 30.0) * 0.75 for s in remotion_specs))
+        try:
+            step(99, 'Starting animated render', 'rendering')
+            start_remotion_render('clips', remotion_specs, estimate)
+            return
+        except Exception as e:
+            log('animated handoff failed, marking clips for FFmpeg fallback: ' + safe_msg(e))
+            caption_warnings.append('Animated render could not start; these clips will be rendered with FFmpeg instead.')
+            try:
+                for s in remotion_specs:
+                    patch('clips', 'id=eq.' + s['clipId'], {'engine': 'ffmpeg', 'status': 'queued', 'error': None})
+                cur_rows = rest('projects?id=eq.' + cfg['projectId'] + '&select=options&limit=1', 'GET')
+                cur = {}
+                if isinstance(cur_rows, list) and cur_rows and isinstance(cur_rows[0].get('options'), dict):
+                    cur = dict(cur_rows[0].get('options') or {})
+                fb_job_rows = insert('jobs', {'project_id': cfg['projectId'], 'type': 'render_clip_fallback', 'status': 'queued', 'progress': 0, 'stage': 'Queued FFmpeg fallback'})
+                fb_job = (fb_job_rows[0] if isinstance(fb_job_rows, list) and fb_job_rows else None) or {}
+                fb_job_id = str(fb_job.get('id') or '')
+                if not fb_job_id:
+                    raise RuntimeError('Could not create FFmpeg fallback job')
+                cur['remotionFallback'] = {
+                    'specs': remotion_specs,
+                    'warnings': ['Animated render could not start; these clips will be rendered with FFmpeg instead.'],
+                }
+                patch('projects', 'id=eq.' + cfg['projectId'], {'options': cur, 'status': 'rendering'})
+                # Mark this job done BEFORE starting the fallback job (one healthy job per user).
+                patch('jobs', 'id=eq.' + cfg['jobId'], {'status': 'done', 'progress': 100, 'stage': 'Animated render failed; FFmpeg fallback queued'})
+                fb_res = requests.post(
+                    cfg['appUrl'] + '/api/start',
+                    headers={'Content-Type': 'application/json', 'Authorization': 'Bearer ' + cfg['jwt']},
+                    json={'projectId': cfg['projectId'], 'jobId': fb_job_id, 'stage': 'render_clip_fallback'},
+                    timeout=120,
+                )
+                if not fb_res.ok:
+                    raise RuntimeError('fallback start failed: ' + fb_res.text[:200])
+                return
+            except Exception as e2:
+                log('fallback queue failed: ' + safe_msg(e2))
+                failed_count += len(remotion_specs)
+                for s in remotion_specs:
+                    try:
+                        patch('clips', 'id=eq.' + s['clipId'], {'status': 'failed', 'error': 'Animated render unavailable'})
+                    except Exception:
+                        pass
 
     # Voiceover usage logging / summary
     if voiceover_cfg.get('enabled'):
@@ -8745,7 +8935,9 @@ def story_render_main():
         if story.get(_ok):
             story_opts[_ok] = story[_ok]
     story_seconds = sum(max(2.0, float(sc.get('duration_actual') or sc.get('duration_est') or 4.0)) for sc in scenes if isinstance(sc, dict))
-    if remotion_engine_for(story_opts, story_seconds, 'story') == 'remotion':
+    story_remotion = remotion_engine_for(story_opts, story_seconds, 'story') == 'remotion'
+    story_remotion_reason = remotion_fallback_reason(story_opts, story_seconds, 'story') if story_remotion else ''
+    if story_remotion:
         story_step(2, 'Choosing animated style', 'rendering')
         pseudo = [{
             'id': cfg['projectId'],
@@ -8762,12 +8954,11 @@ def story_render_main():
             )
         except Exception as e:
             log('story remotion style failed, using defaults: ' + safe_msg(e))
-        reason = remotion_fallback_reason(story_opts, story_seconds, 'story')
-        if reason:
-            log('animated story fallback: ' + reason)
+        if story_remotion_reason:
+            log('animated story fallback: ' + story_remotion_reason)
             try:
                 prev = str(project.get('error') or '')
-                story_save_project({'error': ((prev + ' | ') if prev else '') + reason[:1000]})
+                story_save_project({'error': ((prev + ' | ') if prev else '') + story_remotion_reason[:1000]})
             except Exception:
                 pass
 
@@ -8879,6 +9070,112 @@ def story_render_main():
 
     storyboard['scenes'] = scenes
     story_save_project({'storyboard': storyboard, 'status': 'rendering'})
+
+    # Animated story handoff happens after voice generation so every scene has
+    # its narration audio path and real duration. The separate render_remotion
+    # job downloads these private objects with the user's JWT and stores the
+    # result in Supabase only.
+    if story_remotion and not story_remotion_reason:
+        story_seconds = sum(max(2.0, float(sc.get('duration_actual') or sc.get('duration_est') or 4.0)) for sc in scenes if isinstance(sc, dict))
+        story_remotion_reason = remotion_fallback_reason(story_opts, story_seconds, 'story')
+    if story_remotion and not story_remotion_reason:
+        try:
+            proj_rows = rest('projects?id=eq.' + cfg['projectId'] + '&select=options&limit=1', 'GET')
+            opts_now = {}
+            if isinstance(proj_rows, list) and proj_rows and isinstance(proj_rows[0].get('options'), dict):
+                opts_now = dict(proj_rows[0].get('options') or {})
+            plan = opts_now.get('remotionPlan') or []
+            choice = plan[0] if isinstance(plan, list) and plan and isinstance(plan[0], dict) else {}
+            ken = ['zoom-in', 'pan-left', 'zoom-out', 'pan-right']
+            story_scenes = []
+            scene_meta = []
+            total_frames = 0
+            for si, sc in enumerate([s for s in scenes if isinstance(s, dict)]):
+                dur = max(2.0, float(sc.get('duration_actual') or sc.get('duration_est') or 4.0))
+                frames = max(1, min(600, int(round(dur * 30))))
+                total_frames += frames
+                narration_ref = ''
+                audio_local = str(sc.get('audio_path') or '')
+                try:
+                    if audio_local and os.path.exists(audio_local):
+                        audio_storage = f"{cfg['userId']}/{cfg['projectId']}/story/audio_{si + 1}_{story_hash(audio_local, str(sc.get('narration') or ''))[:10]}.mp3"
+                        storage_put(audio_local, audio_storage, 'audio/mpeg', bucket=BUCKET)
+                        narration_ref = audio_storage
+                    elif audio_local and '/' in audio_local:
+                        narration_ref = audio_local
+                except Exception as ae:
+                    log('story audio upload for animated render failed (scene ' + str(si + 1) + '): ' + safe_msg(ae))
+                story_scenes.append({
+                    'imageUrl': str(sc.get('image_path') or ''),
+                    'narrationUrl': narration_ref,
+                    'durationInFrames': frames,
+                    'caption': str(sc.get('narration') or '')[:700],
+                    'kenBurns': ken[si % len(ken)],
+                })
+                scene_meta.append({'frames': frames, 'caption': str(sc.get('narration') or '')[:700]})
+            crossfade = 9
+            total_frames = max(1, total_frames - crossfade * max(0, len(story_scenes) - 1))
+            # Word-level caption timings distributed across each scene's narration
+            # so StoryAnimated can animate captions with the chosen preset.
+            story_captions = []
+            cursor_ms = 0.0
+            for si, meta in enumerate(scene_meta):
+                words_txt = meta['caption'].split()
+                display_ms = meta['frames'] / 30.0 * 1000.0
+                if words_txt:
+                    slot = display_ms / len(words_txt)
+                    for wi, word in enumerate(words_txt):
+                        story_captions.append({
+                            'text': (' ' if story_captions else '') + word,
+                            'startMs': int(round(cursor_ms + wi * slot)),
+                            'endMs': int(round(cursor_ms + (wi + 1) * slot)),
+                            'timestampMs': None,
+                            'confidence': None,
+                            'pageBreakAfter': wi == len(words_txt) - 1,
+                        })
+                cursor_ms += display_ms - (crossfade / 30.0 * 1000.0 if si < len(scene_meta) - 1 else 0)
+            lang = remotion_language_info(' '.join(str(s.get('narration') or '') for s in scenes[:8]), resolved_language, resolved_language)
+            font = normalize_caption_font(story.get('captionFont') or options.get('captionFont')) or 'anton'
+            if font not in REMOTION_FONT_IDS:
+                font = 'noto_sans' if lang['dir'] == 'rtl' else 'anton'
+            props = {
+                'format': fmt,
+                'template': 'story_animated',
+                'captionPreset': choice.get('captionPreset') or 'pop',
+                'captionSize': str(story.get('captionSize') or options.get('captionSize') or 'large').lower(),
+                'theme': choice.get('theme') or 'viral',
+                'language': lang,
+                'fps': 30,
+                'durationInFrames': min(5400, total_frames),
+                'scenes': story_scenes,
+                'captions': story_captions[:5000],
+                'introTitle': str((storyboard.get('title') or '') or '')[:200],
+                'outroText': '',
+                'crossfadeFrames': crossfade,
+                'font': font,
+                'creditLine': str(options.get('creditLine') or '')[:160],
+            }
+            estimate = int(30 + sum(20 + s['durationInFrames'] / 30.0 * 0.7 for s in story_scenes))
+            spec = {'clipId': None, 'index': 0, 'format': fmt, 'props': props, 'kind': 'story'}
+            story_step(99, 'Starting animated render', 'rendering')
+            start_remotion_render('story', [spec], estimate)
+            return
+        except Exception as e:
+            log('animated story handoff failed: ' + safe_msg(e))
+            caption_warn = 'Animated story render could not start; FFmpeg was used instead.'
+            try:
+                prev = str((story_get_project().get('error') or ''))
+                story_save_project({'error': ((prev + ' | ') if prev else '') + caption_warn})
+            except Exception:
+                pass
+    elif story_remotion_reason:
+        try:
+            prev = str((story_get_project().get('error') or ''))
+            if story_remotion_reason[:200] not in prev:
+                story_save_project({'error': ((prev + ' | ') if prev else '') + story_remotion_reason[:1000]})
+        except Exception:
+            pass
+
     story_step(36, 'Rendering scenes', 'rendering')
 
     # Render scene by scene, checkpointing each finished scene to storage.
@@ -9111,6 +9408,126 @@ def story_main():
         raise RuntimeError('Unknown story stage: ' + str(stage))
 
 
+def render_fallback_main():
+    """Render clips that failed in the Remotion sandbox with FFmpeg instead."""
+    rows = rest('projects?id=eq.' + cfg['projectId'] + '&select=*&limit=1', 'GET')
+    project = (rows[0] if isinstance(rows, list) and rows else {}) or {}
+    options = project.get('options') if isinstance(project.get('options'), dict) else {}
+    fb = options.get('remotionFallback') if isinstance(options.get('remotionFallback'), dict) else {}
+    specs = fb.get('specs') if isinstance(fb.get('specs'), list) else []
+    warnings = [str(w) for w in (fb.get('warnings') or []) if str(w or '').strip()]
+    if not specs:
+        patch('jobs', 'id=eq.' + cfg['jobId'], {'status': 'done', 'progress': 100, 'stage': 'Done'})
+        patch('projects', 'id=eq.' + cfg['projectId'], {'status': 'done'})
+        return
+    step(3, 'Downloading stored source', 'downloading')
+    source_file = 'source.mp4'
+    source_file = download_source_to_local(source_ref(), 'source.mp4')
+    if not source_file or not os.path.exists(source_file):
+        raise RuntimeError('Could not download the stored source parts. Fetch or upload the video again.')
+    captions_disabled = options.get('captions') is False
+    if captions_disabled:
+        subs_ok, caption_reason = False, 'disabled by user'
+    else:
+        subs_ok, caption_reason = verify_subtitles()
+    caption_state = {'warnings': []}
+    groups = []
+    for spec in specs:
+        if not isinstance(spec, dict):
+            continue
+        cid = str(spec.get('clipId') or '')
+        if not cid:
+            continue
+        g = next((x for x in groups if x['clipId'] == cid), None)
+        if not g:
+            g = {'clipId': cid, 'specs': [], 'index': int(spec.get('index') or 0)}
+            groups.append(g)
+        g['specs'].append(spec)
+    for gi, g in enumerate(groups):
+        cid = g['clipId']
+        clip_rows = rest('clips?id=eq.' + cid + '&select=*&limit=1', 'GET')
+        clip = (clip_rows[0] if isinstance(clip_rows, list) and clip_rows else {}) or {}
+        existing_outputs = clip.get('outputs') if isinstance(clip.get('outputs'), dict) else {}
+        outputs = dict(existing_outputs)
+        primary_path = clip.get('output_path') or None
+        try:
+            for si, spec in enumerate(g['specs']):
+                fmt = spec.get('format') or '9:16'
+                props = spec.get('props') if isinstance(spec.get('props'), dict) else {}
+                cs = float(props.get('clipStart') or clip.get('start_seconds') or 0)
+                ce = float(props.get('clipEnd') or clip.get('end_seconds') or 0)
+                raw_words = spec.get('fallbackWords') or []
+                hook = str(props.get('hookText') or clip.get('hook') or '')
+                pct = 5 + int(85 * (gi + si / max(1, len(g['specs']))) / max(1, len(groups)))
+                step(pct, f"Fallback rendering clip {g['index'] + 1} ({fmt})", 'rendering')
+                safe_fmt = fmt.replace(':', 'x')
+                out = f"fb_{cid}_{safe_fmt}.mp4"
+                render_words = [
+                    {'w': str(w.get('w', '')), 's': float(w.get('s', 0)), 'e': float(w.get('e', 0))}
+                    for w in raw_words if isinstance(w, dict)
+                ]
+                render_clip(source_file, cs, ce, render_words, hook, options, out, g['index'], subs_ok, fmt=fmt, caption_state=caption_state, caption_words=render_words)
+                clip_dur = max(0.0, ce - cs)
+                try:
+                    clip_dur = get_duration(out) or clip_dur
+                except Exception:
+                    pass
+                pth = f"{cfg['userId']}/{cfg['projectId']}/clip_{cid}_{safe_fmt}.mp4"
+                ref = prepare_output_for_storage(out, pth, clip_dur, options, fmt=fmt)
+                outputs[fmt] = ref
+                primary_path = ref.get('path') or primary_path
+                try:
+                    os.remove(out)
+                except Exception:
+                    pass
+            patch_body = {
+                'status': 'ready', 'output_path': primary_path, 'outputs': outputs,
+                'engine': 'ffmpeg', 'template': None, 'error': None,
+            }
+            if not clip.get('thumbnail_path'):
+                try:
+                    thumb_t = float(clip.get('start_seconds') or 0) + 0.5
+                    thumb_local = f"fb_thumb_{cid}.jpg"
+                    code_t, _, _ = run_cmd([ffmpeg_bin(), '-y', '-ss', str(max(0.0, thumb_t)), '-i', source_file, '-frames:v', '1', '-q:v', '3', thumb_local], capture=True)
+                    if code_t == 0 and os.path.exists(thumb_local) and os.path.getsize(thumb_local) > 0:
+                        tp = f"{cfg['userId']}/{cfg['projectId']}/thumb_{cid}.jpg"
+                        storage_put(thumb_local, tp, 'image/jpeg', bucket=BUCKET)
+                        patch_body['thumbnail_path'] = tp
+                        patch_body['thumbnail_url'] = storage_public_url(tp, bucket=BUCKET)
+                except Exception as te:
+                    log('fallback thumbnail failed (non-fatal): ' + safe_msg(te))
+            mark_clip_ready(cid, patch_body)
+        except Exception as e:
+            em = safe_msg(e)[:600]
+            log('FFmpeg fallback failed for clip ' + str(g['index'] + 1) + ': ' + em)
+            try:
+                patch('clips', 'id=eq.' + cid, {'status': 'failed', 'error': em[:500], 'engine': 'ffmpeg'})
+            except Exception:
+                pass
+            warnings.append('Clip ' + str(g['index'] + 1) + ' could not be rendered with FFmpeg either: ' + em)
+    # Never leave any clip stuck in "rendering".
+    try:
+        patch('clips', 'project_id=eq.' + cfg['projectId'] + '&status=eq.rendering', {'status': 'failed', 'error': 'Render did not finish.'})
+    except Exception:
+        pass
+    prev = str(project.get('error') or '').strip()
+    all_warnings = []
+    for w in ([prev] if prev else []) + warnings + list(caption_state.get('warnings') or []):
+        w = str(w or '').strip()
+        if w and w not in all_warnings:
+            all_warnings.append(w)
+    final_warning = ' | '.join(all_warnings)[:2000] if all_warnings else None
+    try:
+        with TIMINGS_LOCK:
+            TIMINGS['remotionFallback'] = True
+        patch('jobs', 'id=eq.' + cfg['jobId'], {'status': 'done', 'progress': 100, 'stage': 'Done', 'timings': dict(TIMINGS)})
+    except Exception:
+        patch('jobs', 'id=eq.' + cfg['jobId'], {'status': 'done', 'progress': 100, 'stage': 'Done'})
+    patch('projects', 'id=eq.' + cfg['projectId'], {'status': 'done', 'error': final_warning})
+    if cfg.get('keepSource') is False:
+        cleanup_source_parts()
+
+
 def main():
     job_type = cfg.get('jobType') or 'process_video'
     stage = str(cfg.get('stage') or '')
@@ -9142,6 +9559,8 @@ def main():
         log('startup cleanup failed: ' + safe_msg(e))
     if job_type == 'fetch':
         fetch_main()
+    elif job_type == 'render_clip_fallback':
+        render_fallback_main()
     elif job_type == 'story' or stage.startswith('story_'):
         story_main()
     else:

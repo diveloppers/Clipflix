@@ -1,4 +1,5 @@
 import { Sandbox } from '@vercel/sandbox';
+import { createSandbox, addBundleToSandbox } from '@remotion/vercel';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
@@ -34,6 +35,150 @@ function isFontBinary(buf) {
     sig.toString('ascii') === 'true';
 }
 
+// zod is needed by the shared remotionSchema validator inside the render
+// sandbox. createSandbox only installs @remotion packages, so copy the pinned
+// zod package files instead of running pnpm (which could overwrite the patched
+// Remotion compositor or prune the renderer).
+function collectZodFiles(cwd) {
+  const root = path.join(cwd, 'node_modules', 'zod');
+  const out = [];
+  const walk = (dir, rel) => {
+    for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
+      const relPath = rel ? rel + '/' + entry.name : entry.name;
+      if (entry.isDirectory()) {
+        if (entry.name === 'src' || entry.name === 'tests' || entry.name === '.git') continue;
+        walk(path.join(dir, entry.name), relPath);
+      } else if (entry.name === 'package.json' || /\.(js|mjs|cjs)$/.test(entry.name)) {
+        out.push({ path: 'node_modules/zod/' + relPath, content: fs.readFileSync(path.join(dir, entry.name)) });
+      }
+    }
+  };
+  if (fs.existsSync(root)) walk(root, '');
+  return out;
+}
+
+async function startRemotionRender({ sb, token, user, projectId, jobId, project, req }) {
+  const appUrl = new URL(req.url).origin;
+  const options = (project && project.options && typeof project.options === 'object') ? project.options : {};
+  const rr = (options.remotionRender && typeof options.remotionRender === 'object') ? options.remotionRender : {};
+  const kind = rr.kind === 'story' ? 'story' : 'clips';
+  const specs = Array.isArray(rr.specs) ? rr.specs : [];
+  const existingError = project && project.error ? String(project.error) : '';
+  if (!jobId) return Response.json({ error: 'Missing render job id' }, { status: 400 });
+  if (!specs.length) {
+    await sb.from('jobs').update({ status: 'failed', error: 'No animated render specs found.' }).eq('id', jobId);
+    await sb.from('projects').update({ status: 'failed', error: 'No animated render specs found.' }).eq('id', projectId);
+    return Response.json({ error: 'No animated render specs found.' }, { status: 400 });
+  }
+
+  const failWithFallback = async (reason) => {
+    const msg = String(reason || 'unknown error').slice(0, 500);
+    console.log('[start] remotion render could not start', JSON.stringify({ projectId, jobId, kind, reason: msg }));
+    try {
+      if (kind === 'clips') {
+        const { data: p } = await sb.from('projects').select('options,error').eq('id', projectId).maybeSingle();
+        const opts = (p && p.options && typeof p.options === 'object') ? { ...p.options } : {};
+        const warning = 'Animated render could not start; these clips will be rendered with FFmpeg instead.';
+        opts.remotionFallback = { specs, warnings: [warning] };
+        const { data: fbJob } = await sb
+          .from('jobs')
+          .insert({ project_id: projectId, type: 'render_clip_fallback', status: 'queued', progress: 0, stage: 'Queued FFmpeg fallback' })
+          .select()
+          .single();
+        await sb.from('projects').update({ options: opts, status: 'rendering', error: warning }).eq('id', projectId);
+        await sb.from('jobs').update({ status: 'done', progress: 100, stage: 'Animated render failed; FFmpeg fallback queued', error: msg }).eq('id', jobId);
+        if (fbJob && fbJob.id) {
+          const r = await fetch(appUrl + '/api/start', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json', Authorization: 'Bearer ' + token },
+            body: JSON.stringify({ projectId, jobId: fbJob.id, stage: 'render_clip_fallback' }),
+          });
+          if (r.ok) return;
+        }
+        throw new Error('FFmpeg fallback start failed');
+      }
+      await sb.from('jobs').update({ status: 'failed', error: msg }).eq('id', jobId);
+      await sb.from('projects').update({ status: 'failed', error: ('Animated story render could not start: ' + msg).slice(0, 1000) }).eq('id', projectId);
+    } catch (e) {
+      try { await sb.from('jobs').update({ status: 'failed', error: msg }).eq('id', jobId); } catch {}
+      try { await sb.from('projects').update({ status: 'failed', error: msg }).eq('id', projectId); } catch {}
+    }
+  };
+
+  await sb.from('jobs').update({ status: 'running', stage: 'Starting animated renderer', progress: 2, error: null }).eq('id', jobId);
+  await sb.from('projects').update({ status: 'rendering' }).eq('id', projectId);
+
+  try {
+    if (!process.env.NEXT_PUBLIC_SUPABASE_URL) throw new Error('Missing NEXT_PUBLIC_SUPABASE_URL');
+    if (kind === 'clips' && !(Array.isArray(project.source_parts) && project.source_parts.length)) {
+      throw new Error('No stored source video parts found.');
+    }
+    const sandbox = await createSandbox({
+      resources: { vcpus: 4 },
+      timeoutInMilliseconds: MAX_SANDBOX_TIMEOUT_MS,
+      onProgress: async ({ progress, message }) => {
+        try {
+          const pct = Math.max(2, Math.min(30, Math.round(2 + Number(progress || 0) * 28)));
+          await sb.from('jobs').update({ stage: 'Preparing animated renderer: ' + (message || ''), progress: pct }).eq('id', jobId);
+        } catch {}
+      },
+    });
+    console.log('[start] remotion sandbox created', JSON.stringify({ projectId, jobId, sandboxId: sandbox.sandboxId }));
+    try { await sb.from('jobs').update({ stage: 'Uploading Remotion bundle', progress: 32 }).eq('id', jobId); } catch {}
+    await addBundleToSandbox({ sandbox, bundleDir: 'remotion-bundle' });
+
+    const cwd = process.cwd();
+    const renderJob = {
+      supabaseUrl: process.env.NEXT_PUBLIC_SUPABASE_URL,
+      supabaseKey: process.env.NEXT_PUBLIC_SUPABASE_PUBLISHABLE_KEY || '',
+      jwt: token,
+      appUrl,
+      projectId,
+      userId: user.id,
+      jobId,
+      sandboxId: sandbox.sandboxId,
+      kind,
+      specs,
+      sourceParts: Array.isArray(project.source_parts) ? project.source_parts : [],
+      sourceSize: Number(project.source_size) || 0,
+      outputBucket: 'clips',
+      sourceBucket: 'sources',
+      outputLimitBytes: 48 * 1024 * 1024,
+      outputTargetBytes: 46 * 1024 * 1024,
+      estimateSeconds: Number(rr.estimateSeconds) || 0,
+      existingError,
+    };
+    const files = [
+      { path: 'remotionRenderScript.mjs', content: fs.readFileSync(path.join(cwd, 'lib', 'remotionRenderScript.mjs')) },
+      { path: 'remotionSchema.mjs', content: fs.readFileSync(path.join(cwd, 'lib', 'remotionSchema.mjs')) },
+      { path: 'remotionOptions.mjs', content: fs.readFileSync(path.join(cwd, 'lib', 'remotionOptions.mjs')) },
+      { path: 'render-job.json', content: Buffer.from(JSON.stringify(renderJob)) },
+      ...collectZodFiles(cwd),
+    ];
+    await sandbox.writeFiles(files);
+    if (Number(sandbox.timeout || 0) > 0 && Number(sandbox.timeout) < MAX_SANDBOX_TIMEOUT_MS) {
+      const extra = MAX_SANDBOX_TIMEOUT_MS - Number(sandbox.timeout);
+      if (extra > 0) {
+        try { await sandbox.extendTimeout(extra); } catch {}
+      }
+    }
+    await sandbox.runCommand({ cmd: 'node', args: ['remotionRenderScript.mjs'], detached: true });
+    try {
+      await sb.from('jobs').update({
+        status: 'running',
+        stage: 'Rendering animated video',
+        progress: 5,
+        timings: { remotionEstimateSeconds: Number(rr.estimateSeconds) || null },
+      }).eq('id', jobId);
+    } catch {}
+    return Response.json({ ok: true, sandboxId: sandbox.sandboxId, stage: 'render_remotion' });
+  } catch (e) {
+    const reason = e && e.message ? e.message : String(e);
+    await failWithFallback(reason);
+    return Response.json({ error: 'Could not start animated render: ' + reason }, { status: 500 });
+  }
+}
+
 export async function POST(req) {
   const token = bearer(req);
   if (!token) return Response.json({ error: 'Not signed in' }, { status: 401 });
@@ -50,11 +195,20 @@ export async function POST(req) {
   let { data: project } = await sb.from('projects').select('*').eq('id', projectId).maybeSingle();
   if (!project) return Response.json({ error: 'Project not found' }, { status: 404 });
 
+  if (stage === 'render_remotion') {
+    if (jobId) {
+      const { data: jr } = await sb.from('jobs').select('id,project_id').eq('id', jobId).maybeSingle();
+      if (!jr || jr.project_id !== projectId) return Response.json({ error: 'Render job not found' }, { status: 404 });
+    }
+    return startRemotionRender({ sb, token, user, projectId, jobId, project, req });
+  }
+
   const hasSource = Array.isArray(project.source_parts) && project.source_parts.length > 0;
   const legacyBlobSource = !hasSource && !!project.source_blob_url && /blob\.vercel-storage\.com/i.test(String(project.source_blob_url));
   const storyStages = new Set(['story_script','story_images','story_voice','story_render','story_full']);
-  const requestedStage = storyStages.has(stage) ? stage : (stage === 'generate' ? 'generate' : (stage === 'fetch' ? 'fetch' : (hasSource ? 'generate' : 'fetch')));
-  const jobType = requestedStage === 'fetch' ? 'fetch' : (storyStages.has(requestedStage) ? 'story' : 'process_video');
+  const clipFallbackStage = stage === 'render_clip_fallback';
+  const requestedStage = clipFallbackStage ? 'render_clip_fallback' : (storyStages.has(stage) ? stage : (stage === 'generate' ? 'generate' : (stage === 'fetch' ? 'fetch' : (hasSource ? 'generate' : 'fetch'))));
+  const jobType = requestedStage === 'fetch' ? 'fetch' : (storyStages.has(requestedStage) ? 'story' : (requestedStage === 'render_clip_fallback' ? 'render_clip_fallback' : 'process_video'));
 
   // Only one healthy running job per user at a time. Never stop/kill a healthy
   // job just because a request is repeated, a page refreshed, or a double start
@@ -171,12 +325,14 @@ export async function POST(req) {
     : requestedStage === 'story_images' ? 'imaging'
     : requestedStage === 'story_voice' ? 'voicing'
     : (requestedStage === 'story_render' || requestedStage === 'story_full') ? 'rendering'
+    : requestedStage === 'render_clip_fallback' ? 'rendering'
     : 'downloading';
   const initialStage = requestedStage === 'fetch' ? 'Fetching source'
     : requestedStage === 'story_script' ? 'Writing script'
     : requestedStage === 'story_images' ? 'Generating images'
     : requestedStage === 'story_voice' ? 'Creating voiceover'
     : (requestedStage === 'story_render' || requestedStage === 'story_full') ? 'Rendering story video'
+    : requestedStage === 'render_clip_fallback' ? 'Starting FFmpeg fallback'
     : 'Starting cloud worker';
   if (jobRowId) {
     await sb.from('jobs').update({ status: 'running', stage: initialStage, progress: 1, type: jobType, error: null }).eq('id', jobRowId);

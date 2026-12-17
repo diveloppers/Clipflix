@@ -1,7 +1,14 @@
 /** @type {import('next').NextConfig} */
 const nextConfig = {
   outputFileTracingIncludes: {
-    '/api/start': ['./pipeline/**/*', './remotion-bundle/**/*', './lib/remotionRenderScript.mjs'],
+    '/api/start': [
+      './pipeline/**/*',
+      './remotion-bundle/**/*',
+      './lib/remotionRenderScript.mjs',
+      './lib/remotionSchema.mjs',
+      './lib/remotionOptions.mjs',
+      './node_modules/zod/**/*',
+    ],
   },
 };
 export default nextConfig;
