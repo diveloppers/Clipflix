@@ -5921,6 +5921,153 @@ def run_dub_main():
         cleanup_source_parts()
 
 
+# ---- Remotion animated rendering: safe JSON choices only -------------------
+REMOTION_TEMPLATES = ['clip_modern', 'clip_neon', 'clip_minimal', 'clip_cinematic', 'story_animated']
+REMOTION_PRESETS = ['pop', 'karaoke', 'box', 'typewriter', 'bounce']
+REMOTION_THEMES = ['viral', 'neon', 'sunset', 'ocean', 'mono']
+REMOTION_MAX_SECONDS = 180
+
+def remotion_engine_for(options, clip_seconds=0, output_type=None):
+    """Only short clips/story use Remotion. Never long cuts or dubs."""
+    requested = str((options or {}).get('renderEngine') or 'ffmpeg').strip().lower()
+    if requested != 'remotion':
+        return 'ffmpeg'
+    ot = str(output_type or (options or {}).get('outputType') or 'shorts').strip().lower()
+    if ot in ('long_cut', 'dub'):
+        return 'ffmpeg'
+    if float(clip_seconds or 0) > REMOTION_MAX_SECONDS:
+        return 'ffmpeg'
+    return 'remotion'
+
+def remotion_fallback_reason(options, clip_seconds=0, output_type=None):
+    requested = str((options or {}).get('renderEngine') or '').strip().lower()
+    if requested != 'remotion':
+        return ''
+    ot = str(output_type or (options or {}).get('outputType') or 'shorts').strip().lower()
+    if ot in ('long_cut', 'dub'):
+        return 'Animated rendering is only available for clips and story videos. Long cuts and dubs use FFmpeg.'
+    if float(clip_seconds or 0) > REMOTION_MAX_SECONDS:
+        return 'This clip is longer than 3 minutes, so FFmpeg was used instead of Remotion.'
+    return ''
+
+def _remotion_choice(raw, options, index, clip):
+    """Validate a single AI choice against allowlists. Never trust AI text as code."""
+    choice = {
+        'template': 'clip_modern',
+        'captionPreset': 'pop',
+        'theme': 'viral',
+        'emojis': {},
+        'hook': str(clip.get('hook') or '')[:300],
+    }
+    if isinstance(raw, dict):
+        t = str(raw.get('template') or '').strip().lower()
+        p = str(raw.get('captionPreset') or raw.get('caption_preset') or '').strip().lower()
+        th = str(raw.get('theme') or '').strip().lower()
+        if t in REMOTION_TEMPLATES:
+            choice['template'] = t
+        if p in REMOTION_PRESETS:
+            choice['captionPreset'] = p
+        if th in REMOTION_THEMES:
+            choice['theme'] = th
+        hook = str(raw.get('hook') or raw.get('hookText') or '').strip()
+        if hook:
+            choice['hook'] = hook[:300]
+        emojis = raw.get('emojis')
+        normalized = {}
+        if isinstance(emojis, dict):
+            for k, v in list(emojis.items())[:12]:
+                key = str(k).strip()
+                val = str(v or '').strip()[:8]
+                if key and val:
+                    normalized[key] = val
+        elif isinstance(emojis, list):
+            for i, v in enumerate(emojis[:12]):
+                val = str(v or '').strip()[:8]
+                if val:
+                    normalized[str(i)] = val
+        choice['emojis'] = normalized
+    # Explicit user choices always win over AI suggestions.
+    user_template = str((options or {}).get('renderTemplate') or '').strip().lower()
+    user_preset = str((options or {}).get('renderCaptionPreset') or '').strip().lower()
+    user_theme = str((options or {}).get('renderTheme') or '').strip().lower()
+    if user_template in REMOTION_TEMPLATES:
+        choice['template'] = user_template
+    if user_preset in REMOTION_PRESETS:
+        choice['captionPreset'] = user_preset
+    if user_theme in REMOTION_THEMES:
+        choice['theme'] = user_theme
+    if str((options or {}).get('renderEmojis') or '').strip().lower() == 'off':
+        choice['emojis'] = {}
+    return choice
+
+def choose_animated_templates(clips, options, language, video_summary, save_clips=True):
+    """One LLM call for all clips. Returns only validated JSON choices."""
+    if remotion_engine_for(options) != 'remotion':
+        return []
+    items = [{
+        'index': i,
+        'title': str(c.get('title') or '')[:120],
+        'hook': str(c.get('hook') or '')[:300],
+        'reason': str(c.get('reason') or '')[:400],
+    } for i, c in enumerate(clips)]
+    prompt = (
+        'Design a short-form motion style for each clip. Choose only from the allowed values. '
+        'Do NOT write code, scripts, URLs or Markdown. Return JSON: '
+        '{"clips":[{"template":"clip_modern|clip_neon|clip_minimal|clip_cinematic",'
+        '"captionPreset":"pop|karaoke|box|typewriter|bounce",'
+        '"theme":"viral|neon|sunset|ocean|mono","emojis":["emoji per caption page, max 8"],'
+        '"hook":"short on-screen hook text"}]}. '
+        'Allowed templates: ' + ', '.join(REMOTION_TEMPLATES) + '. '
+        'Allowed caption presets: ' + ', '.join(REMOTION_PRESETS) + '. '
+        'Allowed themes: ' + ', '.join(REMOTION_THEMES) + '. '
+        'Language: ' + str(language or 'auto') + '. '
+        'Video summary: ' + str(video_summary or '')[:700] + '\n'
+        'Clips: ' + json.dumps(items, ensure_ascii=False)[:4000]
+    )
+    raw_list = None
+    try:
+        res = llm(
+            prompt,
+            system='You choose video motion styles from a fixed allowlist. Reply with ONLY valid JSON.',
+            tag='remotion-style',
+            temperature=0.4,
+        )
+        if isinstance(res, dict) and isinstance(res.get('clips'), list):
+            raw_list = res['clips']
+    except Exception as e:
+        log('remotion style AI failed, using safe defaults: ' + safe_msg(e))
+
+    plan = []
+    for i, clip in enumerate(clips):
+        raw = raw_list[i] if isinstance(raw_list, list) and i < len(raw_list) else None
+        choice = _remotion_choice(raw, options, i, clip)
+        seconds = max(0.0, float(clip.get('end_seconds') or 0) - float(clip.get('start_seconds') or 0))
+        choice['engine'] = remotion_engine_for(options, seconds)
+        choice['fallbackReason'] = remotion_fallback_reason(options, seconds)
+        plan.append(choice)
+        if save_clips:
+            try:
+                breakdown = dict(clip.get('breakdown') or {})
+                breakdown['remotion'] = dict(choice)
+                patch('clips', 'id=eq.' + clip['id'], {
+                    'breakdown': breakdown,
+                    'template': choice['template'],
+                    'hook': choice['hook'] or clip.get('hook') or '',
+                })
+            except Exception as e:
+                log('failed to save remotion choice for clip ' + str(i + 1) + ': ' + safe_msg(e))
+    try:
+        proj_rows = rest('projects?id=eq.' + cfg['projectId'] + '&select=options&limit=1', 'GET')
+        cur = {}
+        if isinstance(proj_rows, list) and proj_rows and isinstance(proj_rows[0].get('options'), dict):
+            cur = dict(proj_rows[0].get('options') or {})
+        cur['remotionPlan'] = plan
+        patch('projects', 'id=eq.' + cfg['projectId'], {'options': cur})
+    except Exception as e:
+        log('failed to save remotion plan: ' + safe_msg(e))
+    log('remotion style plan: ' + json.dumps([{k: p[k] for k in ('template', 'captionPreset', 'theme', 'engine')} for p in plan])[:900])
+    return plan
+
 def generate_main():
     trimmed_note = None
     options = cfg.get('options') if isinstance(cfg.get('options'), dict) else {}
@@ -6696,6 +6843,8 @@ def generate_main():
         'hook': str(c.get('hook') or '')[:300],
         'reason': str(c.get('reason') or '')[:400],
         'status': 'rendering',
+        'engine': remotion_engine_for(options, max(0.0, float(c.get('end') or 0) - float(c.get('start') or 0))),
+        'template': 'clip_modern',
         'breakdown': {
             'hook': clamp_score(c.get('hookScore'), c.get('score')),
             'emotion': clamp_score(c.get('emotionScore'), c.get('score')),
@@ -6703,6 +6852,18 @@ def generate_main():
             'shareability': clamp_score(c.get('shareabilityScore'), c.get('score')),
         },
     } for c in picked])
+
+    # Step 3: one LLM call picks a validated template/caption preset/theme/emoji
+    # plan for every animated clip. The AI never writes code or runs anything.
+    step(59, 'Choosing animated styles', 'rendering')
+    remotion_plan = choose_animated_templates(clips, options, language, (insights.get('summary') or '') if isinstance(insights, dict) else '')
+    for c in clips:
+        reason = remotion_fallback_reason(
+            options,
+            max(0.0, float(c.get('end_seconds') or 0) - float(c.get('start_seconds') or 0)),
+        )
+        if reason:
+            log('animated fallback: ' + reason)
 
     # Post copy (best-effort)
     step(60, 'Writing post copy', 'rendering')
@@ -6729,11 +6890,18 @@ def generate_main():
     else:
         subs_ok, caption_reason = verify_subtitles()
     caption_warnings = []
+    for c in clips:
+        reason = remotion_fallback_reason(
+            options,
+            max(0.0, float(c.get('end_seconds') or 0) - float(c.get('start_seconds') or 0)),
+        )
+        if reason and reason not in caption_warnings:
+            caption_warnings.append(reason)
     if selection_note:
         caption_warnings.append(str(selection_note))
         log('selection note (user-visible): ' + str(selection_note))
         try:
-            patch('projects', 'id=eq.' + cfg['projectId'], {'error': str(selection_note)})
+            patch('projects', 'id=eq.' + cfg['projectId'], {'error': ' | '.join(caption_warnings)[:2000]})
         except Exception:
             pass
     if not subs_ok and not captions_disabled:
@@ -6741,9 +6909,12 @@ def generate_main():
         log(msg)
         caption_warnings.append(msg)
         try:
-            # preserve selection note if present
-            combined = (str(selection_note) + ' | ' + msg) if selection_note else msg
-            patch('projects', 'id=eq.' + cfg['projectId'], {'error': combined})
+            patch('projects', 'id=eq.' + cfg['projectId'], {'error': ' | '.join(caption_warnings)[:2000]})
+        except Exception:
+            pass
+    if caption_warnings:
+        try:
+            patch('projects', 'id=eq.' + cfg['projectId'], {'error': ' | '.join(caption_warnings)[:2000]})
         except Exception:
             pass
 
@@ -8566,6 +8737,39 @@ def story_render_main():
     multi_chapter = len(groups) > 1
 
     total_scenes = max(1, len(scenes))
+
+    # Step 3 for story: one validated AI style choice for the whole story.
+    story_opts = dict(options)
+    story_opts['renderEngine'] = story.get('renderEngine') or options.get('renderEngine') or 'ffmpeg'
+    for _ok in ('renderTemplate', 'renderCaptionPreset', 'renderTheme', 'renderEmojis'):
+        if story.get(_ok):
+            story_opts[_ok] = story[_ok]
+    story_seconds = sum(max(2.0, float(sc.get('duration_actual') or sc.get('duration_est') or 4.0)) for sc in scenes if isinstance(sc, dict))
+    if remotion_engine_for(story_opts, story_seconds, 'story') == 'remotion':
+        story_step(2, 'Choosing animated style', 'rendering')
+        pseudo = [{
+            'id': cfg['projectId'],
+            'start_seconds': 0,
+            'end_seconds': story_seconds,
+            'title': project.get('title') or story.get('angle') or '',
+            'hook': str((storyboard.get('title') or '') or '')[:300],
+            'reason': 'narrated story with ' + str(len(scenes)) + ' scenes',
+        }]
+        try:
+            choose_animated_templates(
+                pseudo, story_opts, resolved_language or options.get('language') or 'auto',
+                project.get('title') or '', save_clips=False,
+            )
+        except Exception as e:
+            log('story remotion style failed, using defaults: ' + safe_msg(e))
+        reason = remotion_fallback_reason(story_opts, story_seconds, 'story')
+        if reason:
+            log('animated story fallback: ' + reason)
+            try:
+                prev = str(project.get('error') or '')
+                story_save_project({'error': ((prev + ' | ') if prev else '') + reason[:1000]})
+            except Exception:
+                pass
 
     # Resolve voice once so resume keys stay stable between Retry attempts.
     voice_id = ''
