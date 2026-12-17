@@ -135,6 +135,38 @@ class Handler(BaseHTTPRequestHandler):
     def do_POST(self):
         u = urlparse(self.path)
         body = self._read_body()
+        if u.path.startswith('/storage/v1/object/list/'):
+            bucket = u.path[len('/storage/v1/object/list/'):]
+            payload = json.loads(body.decode('utf-8') or '{}')
+            prefix = str(payload.get('prefix') or '').strip('/')
+            limit = int(payload.get('limit') or 1000)
+            offset = int(payload.get('offset') or 0)
+            entries = {}
+            for key, data in STATE['storage'].items():
+                if prefix:
+                    if not key.startswith(prefix + '/'):
+                        continue
+                    rel = key[len(prefix) + 1:]
+                else:
+                    rel = key
+                if not rel:
+                    continue
+                first, sep, rest = rel.partition('/')
+                if sep:
+                    entries[first] = {'name': first, 'id': None, 'metadata': None}
+                else:
+                    meta = entries.get(first, {}).get('metadata')
+                    if meta is None:
+                        entries[first] = {'name': first, 'id': 'obj-' + first, 'metadata': {'size': len(data)}}
+            rows = list(entries.values())[offset:offset + limit]
+            return self._send(200, rows)
+        if u.path.startswith('/storage/v1/object/') and u.path.endswith('/delete'):
+            bucket = u.path[len('/storage/v1/object/'):-len('/delete')]
+            payload = json.loads(body.decode('utf-8') or '{}')
+            prefixes = payload.get('prefixes') or []
+            for key in prefixes:
+                STATE['storage'].pop(str(key).strip('/'), None)
+            return self._send(200, [])
         if u.path.startswith('/rest/v1/'):
             table = _strip_table(u.path[len('/rest/v1/'):])
             payload = json.loads(body.decode('utf-8') or 'null')
