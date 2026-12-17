@@ -4,8 +4,9 @@
   "private": true,
   "scripts": {
     "dev": "next dev",
-    "build": "next build",
-    "start": "next start"
+    "build": "node tools/audit-css.mjs --warn; next build",
+    "start": "next start",
+    "audit:css": "node tools/audit-css.mjs"
   },
   "dependencies": {
     "@supabase/supabase-js": "^2.120.1",
