@@ -1,0 +1,119 @@
+import React, {useMemo} from 'react';
+import {createTikTokStyleCaptions, type TikTokPage, type TikTokToken} from '@remotion/captions';
+import {interpolate, useCurrentFrame, useVideoConfig} from 'remotion';
+import {captionFontFamily} from '../fonts';
+import {CAPTION_SIZE_PX, getTheme, type CaptionPreset, type CaptionToken, type ClipProps} from '../props';
+
+const sizeScale = (size: ClipProps['captionSize']): number =>
+  ({small: 0.66, medium: 0.82, large: 1, xl: 1.2} as Record<ClipProps['captionSize'], number>)[size] || 1;
+
+function findPage(pages: TikTokPage[], tMs: number): {page: TikTokPage; index: number} | null {
+  for (let i = pages.length - 1; i >= 0; i--) {
+    const page = pages[i];
+    if (tMs >= page.startMs && tMs < page.startMs + page.durationMs) return {page, index: i};
+  }
+  return null;
+}
+
+function activeTokenIndex(tokens: TikTokToken[], tMs: number): number {
+  for (let i = tokens.length - 1; i >= 0; i--) {
+    if (tMs >= tokens[i].fromMs) return i;
+  }
+  return 0;
+}
+
+export const CaptionLayer: React.FC<{
+  captions: CaptionToken[];
+  preset: CaptionPreset;
+  captionSize: ClipProps['captionSize'];
+  theme: ClipProps['theme'];
+  font: ClipProps['font'];
+  language: ClipProps['language'];
+  emojis: Record<string, string>;
+  showEmojis: boolean;
+}> = ({captions, preset, captionSize, theme, font, language, emojis, showEmojis}) => {
+  const frame = useCurrentFrame();
+  const {fps, width} = useVideoConfig();
+  const pal = getTheme(theme);
+  const rtl = language.dir === 'rtl';
+  const pages = useMemo(
+    () => createTikTokStyleCaptions({captions, combineTokensWithinMilliseconds: 950}).pages,
+    [captions],
+  );
+  const hit = findPage(pages, (frame / fps) * 1000);
+  if (!hit) return null;
+
+  const {page, index} = hit;
+  const pageProgress = interpolate((frame / fps) * 1000, [page.startMs, page.startMs + page.durationMs], [0, 1], {
+    extrapolateLeft: 'clamp',
+    extrapolateRight: 'clamp',
+  });
+  const active = activeTokenIndex(page.tokens, (frame / fps) * 1000);
+  const fontSize = Math.round(CAPTION_SIZE_PX[captionSize] * sizeScale(captionSize) * (width < 1100 ? 0.78 : 1));
+  const family = captionFontFamily(font, rtl);
+  const emoji = showEmojis ? (emojis[String(index)] || emojis[index] || '') : '';
+
+  const textStyle: React.CSSProperties = {
+    fontFamily: family,
+    fontSize,
+    fontWeight: 700,
+    lineHeight: 1.08,
+    letterSpacing: rtl ? 0 : 0.3,
+    whiteSpace: 'pre-wrap',
+    unicodeBidi: 'plaintext',
+    WebkitTextStroke: `${Math.max(1.5, fontSize / 34)}px #000`,
+    textShadow: '0 4px 14px rgba(0,0,0,.75)',
+  };
+
+  const tokenView = (token: TikTokToken, i: number) => {
+    const isActive = i === active;
+    let style: React.CSSProperties = {color: pal.text};
+    if (preset === 'pop') {
+      style = {
+        color: isActive ? pal.accent : pal.text,
+        display: 'inline-block',
+        transform: isActive ? `scale(${1 + 0.1 * (1 - Math.abs(pageProgress - 0.5) * 2)})` : 'scale(1)',
+      };
+    } else if (preset === 'karaoke') {
+      style = {color: isActive ? pal.accent : pal.text};
+    } else if (preset === 'box') {
+      style = isActive
+        ? {color: pal.bg, background: pal.accent, borderRadius: fontSize * 0.18, padding: `0 ${fontSize * 0.08}px`, boxDecorationBreak: 'clone'}
+        : {color: pal.text};
+    } else if (preset === 'bounce') {
+      const lift = isActive ? Math.sin(pageProgress * Math.PI) * fontSize * 0.18 : 0;
+      style = {color: isActive ? pal.highlight : pal.text, display: 'inline-block', transform: `translateY(${-lift}px)`};
+    } else if (preset === 'typewriter') {
+      const before = page.tokens.slice(0, i).reduce((n, t) => n + t.text.length, 0);
+      const chars = Math.max(0, Math.min(token.text.length, Math.floor(pageProgress * page.text.length) - before));
+      return <span key={i} style={{...style, color: pal.text}}>{token.text.slice(0, chars)}</span>;
+    }
+    return <span key={i} style={style}>{token.text}</span>;
+  };
+
+  return (
+    <div
+      style={{
+        position: 'absolute',
+        left: '5%', right: '5%', bottom: '12%',
+        display: 'flex', flexDirection: 'column', alignItems: rtl ? 'flex-end' : 'center',
+        direction: rtl ? 'rtl' : 'ltr',
+        textAlign: rtl ? 'right' : 'center',
+      }}
+      lang={language.lang || language.code}
+      dir={rtl ? 'rtl' : 'ltr'}
+    >
+      {emoji && (
+        <div style={{fontSize: fontSize * 0.9, lineHeight: 1, marginBottom: 8, transform: `scale(${0.9 + 0.2 * Math.sin(pageProgress * Math.PI)})`}}>
+          {emoji}
+        </div>
+      )}
+      <div style={{...textStyle, maxWidth: '100%'}}>{page.tokens.map(tokenView)}</div>
+      {preset === 'karaoke' && (
+        <div style={{width: '100%', height: Math.max(4, fontSize * 0.09), background: 'rgba(255,255,255,.25)', borderRadius: 99, marginTop: 10, overflow: 'hidden'}}>
+          <div style={{width: `${pageProgress * 100}%`, height: '100%', background: pal.accent}} />
+        </div>
+      )}
+    </div>
+  );
+};
