@@ -14,6 +14,11 @@ Turn long videos into viral vertical shorts. Runs entirely on Vercel + Supabase,
 - Uses AI to generate summary/chapters/topics and pick the best viral clip moments.
 - Supports an optional AI query (e.g. “Funny moments”, “Key lessons”) to guide clip selection and insights.
 - Output types: **Shorts** (multiple short clips), **Long cut** (10–15 min), or **Dub full video** (dub the whole video into other languages).
+- **Render engine** choice on Quick clip, Clip studio and Story studio options:
+  - **Fast (FFmpeg)** — the original renderer, quickest, simple burned-in captions.
+  - **Animated (Remotion)** — animated TikTok-style captions (Pop, Karaoke bar, Box highlight, Typewriter, Bounce), hook title animation, progress bar, optional emoji, lower third, credit line, correct Arabic/Hebrew RTL with Noto fonts, and Ken Burns/crossfades for story videos. Slower and uses more of the free Hobby sandbox time.
+  - The options screen shows the estimated animated render time per clip (and total) and a live browser preview using `@remotion/player` that costs nothing. The AI only chooses a template, caption preset, theme, emoji and hook from fixed allowlists; all props are validated with zod (`lib/remotionSchema.mjs`) before rendering.
+- Per-clip cards show a **Fast** or **Animated** badge and a **Re-render animated** / **Re-render fast** action that re-renders only that clip with the other engine using its saved timings, transcript words and style plan.
 - **Dub studio** (ElevenLabs): dub a full video into up to 3 target languages. Reuses saved transcript (transcribes first if missing), translates segments in LLM batches (DeepSeek first, then OpenRouter fallback) while keeping meaning/names/timing, merges short segments into natural sentences, synthesizes with ElevenLabs multilingual voices (3–4 parallel requests with retry/backoff), fits each segment to its time slot (can borrow the next silent gap, time-stretch 0.85x–1.25x, then auto-shortens/re-synthesizes if still too long), and builds one clean audio track on a silent timeline (numpy/soundfile). Original audio can be replaced or kept quietly in the background (~12%). Exports a dubbed MP4 (size-aware re-encode to stay under Supabase's free file limit), plus separate `.m4a` audio, `.srt`, and `.vtt` subtitle files per language. Optional burn-in captions in the target language. Includes a **Test dub (first 60 seconds)** mode (default) and a character estimate/warning before full runs. Synthesized pieces are cached (voice+text+model+settings hash) so reruns don’t spend characters again; character usage is logged in AI logs.
 - Scores clips (hook, emotion, completeness, shareability), renders clips in selected formats (9:16, 1:1, 4:5, 16:9) with captions/hook overlay, and generates post copy. 16:9 is the natural default for long cuts.
 - Multilingual captions: bundled static fonts (Anton, Montserrat, Poppins, Bebas Neue, Bangers, Noto Sans, Noto Sans Arabic) with a Font style choice and live preview wherever captions are offered, script-aware selection (Latin/Arabic/Cyrillic/Hebrew/Devanagari/CJK/Thai/etc.) with Noto fallback for Arabic and other non-Latin scripts, RTL shaping support checks, and a 1-second Arabic+Latin self-test before real renders. If captions cannot be rendered safely, clips still render without captions and the exact reason is shown in Activity.
@@ -37,14 +42,33 @@ Turn long videos into viral vertical shorts. Runs entirely on Vercel + Supabase,
 5. The project page shows clips, transcript, insights, and activity in realtime with specific progress and a time estimate while processing. The Transcript tab is searchable/timestamped and supports `.txt`/`.srt` export.
 6. Finished projects can be rerun with a new AI query; reruns reuse the stored source and transcript and only redo AI + rendering.
 
+## Render engines (FFmpeg vs Remotion)
+
+### Fast (FFmpeg)
+The default engine. A Python Vercel Sandbox downloads the stored source parts, renders each clip/story scene with FFmpeg and libass, and uploads results to Supabase Storage. It supports long cuts, dubs, added voiceover and stories of any length.
+
+### Animated (Remotion)
+- **What it is:** a separate Vercel Sandbox job (`render_remotion`) built with `@remotion/vercel` `createSandbox()` and `addBundleToSandbox()`. All `remotion` / `@remotion/*` packages are pinned to the same exact version (`4.0.550`), and `zod` is pinned to `4.6.7`. `npm run build` type-checks the Remotion project (`npm run typecheck:remotion`) and bundles it into `remotion-bundle/`, which `/api/start` includes via `outputFileTracingIncludes`.
+- **How it renders:** the job downloads the private source parts from the Supabase `sources` bucket (or story images/audio from `clips`) with the user's JWT over REST, joins the parts, serves them to the renderer through a local Range-capable HTTP server inside the sandbox, and renders clips one after another with `concurrency: 2` on 4 vCPUs. Results are encoded with CRF/videoBitrate/encodingMaxRate limits and checked to stay under **48 MB**, then uploaded to the Supabase `clips` bucket with the user's JWT. A detached Node script reports progress to `jobs`, `projects` and `clips`, logs render seconds in `jobs.timings.remotionSeconds`, and calls `/api/stop` to end its own sandbox.
+- **Style choice:** after clip picking, one LLM call (DeepSeek first, then the OpenRouter chain) picks template, caption preset, theme, emoji suggestions and hook per clip. The AI never writes or runs code; it only fills JSON validated by zod. User overrides in the UI win over AI choices. Invalid props fall back to safe defaults.
+- **Limits and fallback:** Remotion is only used for clips and story videos up to **3 minutes**. Long cuts and dubs stay on FFmpeg and the reason is shown. Added clip voiceover forces FFmpeg. If an animated clip fails (or the animated job cannot start), ClipFlix queues an internal FFmpeg fallback job for that clip and records a warning in the Activity tab; clips are never left stuck in rendering.
+- **Estimates and usage:** the options screen shows an estimated animated render time per clip before starting. Each animated job logs `jobs.timings.remotionSeconds`, and the Account page shows **“Remotion render time this month”** summed from those timings.
+- **CPU cost:** animated rendering uses the free Hobby Vercel Sandbox (45-minute max session, 4 vCPUs). Remotion rendering is CPU-heavy and slower than FFmpeg, so the app shows estimates, limits animated output to 3 minutes, uses `concurrency: 2`, and keeps the Remotion browser bundle small. Prefer Fast for long videos or many clips.
+- **Storage rule (hard):** Vercel Blob is not available/suspended. ClipFlix never uses `uploadToVercelBlob`, never uses Remotion template Blob storage, and never calls `renderMediaOnVercel({ detached: true })`. Source files, story assets, and rendered outputs live only in Supabase Storage (`sources` and `clips` buckets), accessed over REST with the user's JWT.
+- **Remotion license:** Remotion is free for individuals and small companies and paid for larger companies. See https://remotion.dev/license — the app owner must check their own eligibility and buy a company license if required.
+
+### Database
+`supabase/migrations/0010_clips_engine_template.sql` adds `clips.engine` (text, default `'ffmpeg'`) and `clips.template` (text). Apply it with the other migrations in order.
+
 ## Stack
-Next.js 15 (App Router), Supabase (Postgres, Auth, Realtime, Storage), Vercel Sandbox (Python), FFmpeg (imageio-ffmpeg), yt-dlp, OpenCV, Groq, DeepSeek/OpenRouter.
+Next.js 15 (App Router), Supabase (Postgres, Auth, Realtime, Storage), Vercel Sandbox (Python and Node for Remotion), FFmpeg (imageio-ffmpeg), Remotion 4.0.550 (`@remotion/vercel`, `@remotion/renderer`, `@remotion/player`), zod 4.6.7, yt-dlp, OpenCV, Groq, DeepSeek/OpenRouter.
 
 ## Setup
 1. `cp .env.example .env.local` (Supabase public values are prefilled for the `clipflix` project).
-2. Apply `supabase/migrations/*.sql` in order in Supabase SQL editor. `0009_sources_bucket.sql` creates the private `sources` bucket (50 MB per file), its own-folder policies, and the `projects.source_parts` / `projects.keep_source` columns.
-3. Clip outputs use the existing Supabase `clips` bucket. No Vercel Blob store or Blob token is needed.
-4. In Vercel, set environment variables (no real values in repo):
+2. Apply `supabase/migrations/*.sql` in order in Supabase SQL editor. `0009_sources_bucket.sql` creates the private `sources` bucket (50 MB per file), its own-folder policies, and the `projects.source_parts` / `projects.keep_source` columns. `0010_clips_engine_template.sql` adds `clips.engine` and `clips.template` for the render engine choice.
+3. Clip outputs use the existing Supabase `clips` bucket. No Vercel Blob store or Blob token is needed for either engine. Do not set `BLOB_READ_WRITE_TOKEN`; all storage is Supabase-only.
+4. Animated (Remotion) rendering needs no extra environment variables beyond Supabase and the AI keys below — the Remotion sandbox is created on demand with your Vercel project credentials.
+5. In Vercel, set environment variables (no real values in repo):
    - `GROQ_API_KEY` (required)
    - `OPENROUTER_API_KEY` (required unless `DEEPSEEK_API_KEY` is set)
    - `DEEPSEEK_API_KEY` (optional, used first for LLM calls when set)
@@ -56,8 +80,8 @@ Next.js 15 (App Router), Supabase (Postgres, Auth, Realtime, Storage), Vercel Sa
    - `YT_COOKIES` (optional, Netscape cookies.txt content for YouTube downloads)
    - `YTDLP_PROXY` (optional, proxy URL for YouTube downloads)
    - `SANDBOX_SNAPSHOT_ID` (optional, reuse a prebuilt Vercel Sandbox snapshot for faster starts)
-5. Deploy: push to GitHub and import the repo in Vercel, or run `vercel --prod`.
-6. Open the app and sign up.
+6. Deploy: push to GitHub and import the repo in Vercel, or run `vercel --prod`.
+7. Open the app and sign up.
 
 ## Phone download helper (Termux, recommended for YouTube)
 
