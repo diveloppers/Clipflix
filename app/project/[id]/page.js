@@ -511,7 +511,7 @@ export default function ProjectPage() {
               )}
               {err && <div className='err'><div>{friendlyErr(err)}</div><details style={{ marginTop: 6 }}><summary style={{ cursor: 'pointer', color: '#cfcfd6' }}>Show details</summary><div style={{ whiteSpace: 'pre-wrap', marginTop: 6, fontSize: 12, opacity: 0.9, wordBreak: 'break-word' }}>{String(err)}</div></details></div>}
               <div style={{ marginTop: 12, display: 'flex', gap: 8, flexWrap: 'wrap' }}>
-                {(project.status === 'failed' || stuck) && <button className='btn small' onClick={retry} disabled={busy}>{busy ? 'Working...' : ((job && job.type === 'fetch') || !project.source_blob_url ? 'Retry fetch' : 'Retry')}</button>}
+                {(project.status === 'failed' || stuck) && <button className='btn small' onClick={retry} disabled={busy}>{busy ? 'Working...' : (((job && job.type === 'story') || ['scripting','storyboard_ready','imaging','voicing'].includes(project.status) || project?.options?.outputType === 'story') ? 'Retry' : (((job && job.type === 'fetch') || (!project.source_blob_url && project.source_type !== 'idea')) ? 'Retry fetch' : 'Retry'))}</button>}
                 {project.status === 'failed' && !project.source_blob_url && project.source_type === 'youtube' && (
                   <span className='tiny' style={{ alignSelf: 'center' }}>Tip: use “Download on my phone” from the New project screen.</span>
                 )}
@@ -719,6 +719,10 @@ export default function ProjectPage() {
                         </div>
                       )}
                       <p className='tiny' style={{ marginTop: 6, marginBottom: 0 }}>Voice is generated with ElevenLabs. If voiceover is unavailable, captions-only timing is used.</p>
+                    </div>
+
+                    <div style={{ marginTop: 12, padding: 10, background: '#101014', border: '1px solid #2a2a2f', borderRadius: 10 }}>
+                      <div className='tiny'>Image generation uses Cloudflare Workers AI (FLUX.1 Schnell). Free tier is about 10,000 neurons/day (~150-200 preview images). The storyboard screen shows your remaining budget for today.</div>
                     </div>
 
                     <div style={{ marginTop: 12, padding: 12, background: '#101014', border: '1px solid #2a2a2f', borderRadius: 12 }}>
@@ -1450,6 +1454,18 @@ function StoryboardPanel({ project, storyboard, busy, onStart, onReload, showToa
   const [localScenes, setLocalScenes] = useState(scenes);
   const [saving, setSaving] = useState(false);
   const [regenBusy, setRegenBusy] = useState('');
+  const [neuronsUsed, setNeuronsUsed] = useState(null);
+
+  useEffect(() => {
+    (async () => {
+      try {
+        const start = new Date(); start.setUTCHours(0,0,0,0);
+        const { data } = await supabase.from('ai_logs').select('input_tokens').eq('model','cloudflare-flux-1-schnell').gte('created_at', start.toISOString());
+        const used = (data||[]).reduce((n,r)=>n + (Number(r.input_tokens)||0), 0);
+        setNeuronsUsed(used);
+      } catch {}
+    })();
+  }, [project?.id, project?.status]);
 
   useEffect(() => { setLocalScenes(Array.isArray(storyboard?.scenes) ? storyboard.scenes : []); }, [storyboard]);
 
@@ -1592,7 +1608,55 @@ function StoryboardPanel({ project, storyboard, busy, onStart, onReload, showToa
         {project?.status === 'failed' && storyboard?.scenes?.length > 0 && <button className='btn' onClick={async () => { await saveScenes(localScenes); await onStart(localScenes.some(sc=>sc.image_path||sc.image_url) ? 'story_render' : 'story_images'); }} disabled={busy || saving}>Resume / retry</button>}
         {isBusyStatus && <span className='muted'>Working... {project?.status}</span>}
       </div>
+      {(() => {
+        const used = Number(neuronsUsed || 0);
+        const remaining = Math.max(0, 10000 - used);
+        const estPerImage = 4.8 * 4 + 9.6 * 4; // 4 tiles * 4.8 + 4 steps * 9.6 = 57.6
+        const remainingImages = Math.floor(remaining / estPerImage);
+        const needed = localScenes.filter(sc => !(sc.image_path || sc.image_url)).length;
+        const plan = needed * estPerImage;
+        return (
+          <div style={{ marginTop: 10, padding: 10, background: '#101014', border: '1px solid #2a2a2f', borderRadius: 10 }}>
+            <div className='tiny'>Image budget today (Cloudflare FLUX.1 Schnell): <b style={{ color: '#ddd' }}>{Math.round(used).toLocaleString()}</b> / 10,000 neurons used · about <b style={{ color: remainingImages < 10 ? '#f6c36a' : '#7ee2a0' }}>{remainingImages}</b> images left today.</div>
+            {needed > 0 && plan > remaining && <div className='warn' style={{ marginTop: 6, marginBottom: 0 }}>This storyboard needs about {needed} more image(s) (~{Math.round(plan)} neurons) but only ~{Math.round(remaining)} neurons remain today. You can continue anyway and retry tomorrow (saved scenes will be kept).</div>}
+            <div className='tiny' style={{ marginTop: 6 }}>Estimate is approximate (4-step preview, 1024×1024 = 4 tiles). Actual usage may vary.</div>
+          </div>
+        );
+      })()}
       <p className='tiny' style={{ marginTop: 10 }}>Preview images are generated at low step count first. Voice and final render only start when you press "Create voice & final video". If generation stops, retry resumes from saved scenes.</p>
+
+      {(project?.status === 'done' || localScenes.some(sc => sc.image_url || sc.image_path)) && (
+        <div style={{ marginTop: 14, paddingTop: 14, borderTop: '1px solid #2a2a2f' }}>
+          <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap', marginBottom: 10 }}>
+            <button className='btn ghost small' onClick={async () => {
+              const lines = localScenes.map((sc,i)=>`Scene ${i+1}: ${sc.narration || ''}`).join('\n\n');
+              try { await navigator.clipboard.writeText(lines); showToast('Script copied'); } catch { showToast('Could not copy'); }
+            }}>Copy full script</button>
+            <button className='btn ghost small' onClick={async () => {
+              try {
+                await supabase.from('projects').update({ status: 'fetched', error: null }).eq('id', project.id);
+                showToast('Ready to re-run. Change angle/style below.');
+                await onReload();
+              } catch (e) { showToast((e && e.message) || String(e)); }
+            }}>Re-run with different angle/style</button>
+          </div>
+          <details>
+            <summary style={{ cursor: 'pointer', color: '#cfcfd6', fontSize: 14, fontWeight: 700 }}>Full script & image downloads</summary>
+            <div style={{ marginTop: 10, display: 'flex', flexDirection: 'column', gap: 8 }}>
+              {localScenes.map((sc, i) => {
+                const imgUrl = sc.image_url || (sc.image_path ? publicClipUrl(sc.image_path) : '');
+                return (
+                  <div key={sc.id || i} style={{ padding: 10, background: '#0d0d10', borderRadius: 10, border: '1px solid #222' }}>
+                    <div style={{ fontWeight: 700, marginBottom: 4 }}>Scene {i+1}</div>
+                    <div className='tiny' style={{ color: '#ddd', whiteSpace: 'pre-wrap' }}>{sc.narration || ''}</div>
+                    {imgUrl && <div style={{ marginTop: 6 }}><a href={imgUrl} target='_blank' rel='noreferrer' className='btn ghost small' style={{ textDecoration: 'none', display: 'inline-block' }}>Download image</a></div>}
+                  </div>
+                );
+              })}
+            </div>
+          </details>
+        </div>
+      )}
     </div>
   );
 }
