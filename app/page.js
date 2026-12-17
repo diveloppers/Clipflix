@@ -10,6 +10,8 @@ import { CaptionFontPreviewBlock } from './components/CaptionPreview';
 import { CAPTION_FONT_OPTIONS, normalizeCaptionFont } from '../lib/captionFonts';
 import { PREMADE_VOICES, mergeVoices, getCachedVoiceList, fetchVoicesWithRetry, normalizeGender } from '../lib/voices';
 import { useBackLayer, backOne, pushSameLayerState } from '../lib/back';
+import { AppShell } from './components/AppShell';
+import { PageHeader, StatCard, SectionHead, DemoTag, ProgressBar } from './components/ui';
 
 function fmtDur(s) {
   const n = Math.max(0, Math.round(Number(s) || 0));
@@ -245,6 +247,9 @@ function Dashboard() {
 
   function goTab(next) {
     if (!next || next === tab) return;
+    // map legacy names
+    const map = { library: 'projects', new: 'create' };
+    next = map[next] || next;
     if (tab === 'home') { setTab(next); return; }
     if (next === 'home') { setTab('home'); return; }
     pushSameLayerState({ cfTab: next });
@@ -341,39 +346,38 @@ function Dashboard() {
     setBusyAction(false);
   }
 
-  return (
+  const topRight = (
     <>
-      <div className='topbar'>
-        <div className='brand'>
-          <div className='logo'>CLIPFLIX</div>
-          <div className='logo-sub'>Turn long videos into viral shorts</div>
+      <button className='btn ghost small hidden-mobile' onClick={() => goTab('create')}>+ New project</button>
+      <button className='btn ghost small' aria-label='Notifications' title='Notifications' onClick={() => goTab('notifications')} style={{ minWidth: 44, padding: '9px 10px' }}>
+        <span aria-hidden='true'>◌</span>
+      </button>
+    </>
+  );
+
+  return (
+    <AppShell tab={tab} onTab={goTab} activeCount={activeCount} notifCount={activeCount} topRight={topRight}>
+      <Toasts items={toasts} />
+
+      {health && (!health.groq || !health.openrouter) && (
+        <div className='card' style={{ borderColor: '#5a3a12' }}>
+          <p className='warn' style={{ margin: 0 }}>
+            Missing env var{!health.groq && !health.openrouter ? 's' : ''}: {!health.groq ? 'GROQ_API_KEY' : ''}{!health.groq && !health.openrouter ? ' and ' : ''}{!health.openrouter ? 'OPENROUTER_API_KEY' : ''}.
+            {' '}Set them in Vercel. (DEEPSEEK_API_KEY is optional.)
+          </p>
         </div>
-        <div className='top-actions'>
-          <button className='btn ghost small hidden-mobile' onClick={() => goTab('new')}>+ New project</button>
-          <button className='btn ghost small' aria-label='Account' title='Account' onClick={() => goTab('account')} style={{ minWidth: 44, padding: '9px 10px' }}>
-            <svg width='20' height='20' viewBox='0 0 24 24' fill='none' aria-hidden='true'><path d='M20 21a8 8 0 0 0-16 0' stroke='currentColor' strokeWidth='1.8' strokeLinecap='round'/><circle cx='12' cy='8' r='4' stroke='currentColor' strokeWidth='1.8'/></svg>
-          </button>
-        </div>
-      </div>
+      )}
 
-      <main className='wrap'>
-        <Toasts items={toasts} />
-
-        {health && (!health.groq || !health.openrouter) && (
-          <div className='card' style={{ borderColor: '#5a3a12' }}>
-            <p className='warn' style={{ margin: 0 }}>
-              Missing env var{!health.groq && !health.openrouter ? 's' : ''}: {!health.groq ? 'GROQ_API_KEY' : ''}{!health.groq && !health.openrouter ? ' and ' : ''}{!health.openrouter ? 'OPENROUTER_API_KEY' : ''}.
-              {' '}Set them in Vercel. (DEEPSEEK_API_KEY is optional.)
-            </p>
-          </div>
-        )}
-
-        {tab === 'home' && <HomeTab projects={recent} all={projects} loading={loading} onNew={() => goTab('new')} onSeeAll={() => goTab('library')} onDelete={(p) => setConfirm({ type: 'delete_project', project: p })} onRetry={retryProject} />}
-        {tab === 'new' && <NewProjectTab toast={toast} projects={projects} storageBytes={storageBytes} storageLimitBytes={storageLimitBytes} onFreeSpace={() => setConfirm({ type: 'free_space' })} onBack={() => backOne(() => setTab('home'))} onCreated={() => { goTab('library'); load(); }} onGoLibrary={() => goTab('library')} />}
-        {tab === 'library' && <LibraryTab projects={projects} loading={loading} onBack={() => backOne(() => setTab('home'))} onNew={() => goTab('new')} onDelete={(p) => setConfirm({ type: 'delete_project', project: p })} onDeleteFailed={() => setConfirm({ type: 'delete_failed' })} onFreeSpace={() => setConfirm({ type: 'free_space' })} storageBytes={storageBytes} storageLimitBytes={storageLimitBytes} onRetry={retryProject} />}
-        {tab === 'account' && <AccountTab projects={projects} storageBytes={storageBytes} storageLimitBytes={storageLimitBytes} onFreeSpace={() => setConfirm({ type: 'free_space' })} onBack={() => backOne(() => setTab('home'))} onSignOut={() => setConfirm({ type: 'sign_out' })} />}
-
-      </main>
+      {tab === 'home' && <HomeTab projects={recent} all={projects} loading={loading} onNew={() => goTab('create')} onSeeAll={() => goTab('projects')} onDelete={(p) => setConfirm({ type: 'delete_project', project: p })} onRetry={retryProject} onOpenProcessing={() => goTab('processing')} onOpenTemplates={() => goTab('templates')} />}
+      {tab === 'create' && <NewProjectTab toast={toast} projects={projects} storageBytes={storageBytes} storageLimitBytes={storageLimitBytes} onFreeSpace={() => setConfirm({ type: 'free_space' })} onBack={() => backOne(() => setTab('home'))} onCreated={() => { goTab('projects'); load(); }} onGoLibrary={() => goTab('projects')} />}
+      {tab === 'processing' && <ProcessingPage projects={projects} loading={loading} onBack={() => backOne(() => setTab('home'))} onOpenProject={(id) => window.location.assign('/project/' + id)} />}
+      {tab === 'projects' && <LibraryTab projects={projects} loading={loading} onBack={() => backOne(() => setTab('home'))} onNew={() => goTab('create')} onDelete={(p) => setConfirm({ type: 'delete_project', project: p })} onDeleteFailed={() => setConfirm({ type: 'delete_failed' })} onFreeSpace={() => setConfirm({ type: 'free_space' })} storageBytes={storageBytes} storageLimitBytes={storageLimitBytes} onRetry={retryProject} />}
+      {tab === 'templates' && <TemplatesPage onUse={(mode) => { goTab('create'); toast(mode + ' selected. Configure it in Create.', 'success'); }} onBack={() => backOne(() => setTab('home'))} />}
+      {tab === 'tools' && <ToolsPage onUse={(mode) => { goTab('create'); toast(mode + ' selected. Configure it in Create.', 'success'); }} onBack={() => backOne(() => setTab('home'))} />}
+      {tab === 'analytics' && <AnalyticsPage projects={projects} loading={loading} onBack={() => backOne(() => setTab('home'))} />}
+      {tab === 'notifications' && <NotificationsPage projects={projects} loading={loading} onBack={() => backOne(() => setTab('home'))} />}
+      {tab === 'plans' && <PlansPage onBack={() => backOne(() => setTab('home'))} />}
+      {tab === 'account' && <AccountTab projects={projects} storageBytes={storageBytes} storageLimitBytes={storageLimitBytes} onFreeSpace={() => setConfirm({ type: 'free_space' })} onBack={() => backOne(() => setTab('home'))} onSignOut={() => setConfirm({ type: 'sign_out' })} />}
 
       {confirm && confirm.type === 'delete_project' && (
         <ConfirmSheet title='Delete project?' body={`This will delete "${confirm.project.video_title || confirm.project.title || 'this project'}", its clips, transcript, and stored source video.`} confirmLabel='Delete' danger busy={busyAction} onConfirm={doConfirm} onCancel={() => !busyAction && setConfirm(null)} />
@@ -387,39 +391,9 @@ function Dashboard() {
       {confirm && confirm.type === 'sign_out' && (
         <ConfirmSheet title='Sign out?' body='You will need to sign in again to access your projects.' confirmLabel='Sign out' busy={busyAction} onConfirm={doConfirm} onCancel={() => !busyAction && setConfirm(null)} />
       )}
-
-      <nav className='bottom-nav'>
-        <button className={'nav-btn' + (tab === 'home' ? ' active' : '')} onClick={() => goTab('home')}>
-          <span className='ico'>⌂</span><span>Home</span>
-        </button>
-        <button className={'nav-btn' + (tab === 'new' ? ' active' : '')} onClick={() => goTab('new')}>
-          <span className='ico'>＋</span><span>New</span>
-        </button>
-        <button className={'nav-btn' + (tab === 'library' ? ' active' : '')} onClick={() => goTab('library')}>
-          <span className='ico'>▦</span><span>Library{activeCount ? ` (${activeCount})` : ''}</span>
-        </button>
-      </nav>
-    </>
+    </AppShell>
   );
 }
-
-function ConfirmSheet({ title, body, confirmLabel, danger, onConfirm, onCancel, busy }) {
-  useBackLayer(true, onCancel);
-  return (
-    <div style={{ position: 'fixed', inset: 0, background: 'rgba(0,0,0,.55)', display: 'flex', alignItems: 'flex-end', justifyContent: 'center', zIndex: 1000 }} onClick={onCancel}>
-      <div style={{ width: 'min(680px, 100%)', background: '#141416', border: '1px solid #2a2a2f', borderRadius: '16px 16px 0 0', padding: 20 }} onClick={(e) => e.stopPropagation()}>
-        <button type='button' className='back-btn' style={{ marginTop: 0 }} onClick={onCancel} disabled={busy}>← Back</button>
-        <div style={{ fontSize: 18, fontWeight: 800, marginBottom: 8 }}>{title}</div>
-        <div className='muted' style={{ marginBottom: 16, lineHeight: 1.5 }}>{body}</div>
-        <div style={{ display: 'flex', gap: 10, justifyContent: 'flex-end', flexWrap: 'wrap' }}>
-          <button className='btn ghost' onClick={onCancel} disabled={busy}>Cancel</button>
-          <button className={'btn' + (danger ? ' danger' : '')} onClick={onConfirm} disabled={busy}>{busy ? 'Working...' : (confirmLabel || 'Confirm')}</button>
-        </div>
-      </div>
-    </div>
-  );
-}
-
 function ProjectCard({ p, onDelete, onRetry }) {
   const clips = p.clips || [];
   const ready = clips.filter((c) => c.status === 'ready').length;
@@ -476,6 +450,7 @@ function ProjectCard({ p, onDelete, onRetry }) {
   );
 }
 
+
 function SkeletonGrid({ n = 4 }) {
   return (
     <div className='grid'>
@@ -490,10 +465,10 @@ function SkeletonGrid({ n = 4 }) {
   );
 }
 
-function EmptyState({ title, body, action, onAction }) {
+function EmptyState({ icon = '🎬', title, body, action, onAction }) {
   return (
     <div className='empty'>
-      <div className='big'>🎬</div>
+      <div className='big'>{icon}</div>
       <h3>{title}</h3>
       <p>{body}</p>
       {action && <div style={{ marginTop: 16 }}><button className='btn' onClick={onAction}>{action}</button></div>}
@@ -501,29 +476,92 @@ function EmptyState({ title, body, action, onAction }) {
   );
 }
 
-function HomeTab({ projects, all, loading, onNew, onSeeAll, onDelete, onRetry }) {
+function fmtStatus(s) { return s === 'fetched' ? 'Ready' : String(s || 'queued').replace(/_/g, ' '); }
+
+function HomeTab({ projects, all, loading, onNew, onSeeAll, onDelete, onRetry, onOpenProcessing, onOpenTemplates }) {
   const done = all.filter((p) => p.status === 'done').length;
   const clips = all.reduce((n, p) => n + (p.clips || []).filter((c) => c.status === 'ready').length, 0);
+  const active = all.filter((p) => !['done', 'failed', 'fetched'].includes(p.status));
+  const failed = all.filter((p) => p.status === 'failed').length;
   return (
     <>
-      <div className='card' style={{ padding: 20 }}>
-        <div style={{ display: 'flex', justifyContent: 'space-between', gap: 16, alignItems: 'flex-start', flexWrap: 'wrap' }}>
-          <div>
-            <div style={{ color: 'var(--muted)', fontSize: 13, fontWeight: 700, marginBottom: 6 }}>DASHBOARD</div>
-            <h1 style={{ margin: 0, fontSize: 22, lineHeight: 1.15, fontWeight: 900 }}>Make shorts that hit.</h1>
-            <p className='muted' style={{ marginTop: 8, marginBottom: 0, maxWidth: 520 }}>Drop a long video, get viral-ready clips with captions, scores, and post copy.</p>
-          </div>
-          <button className='btn' onClick={onNew}>+ New project</button>
+      <div className='page-header'>
+        <div>
+          <div className='tiny' style={{ fontWeight: 800, letterSpacing: '.6px', textTransform: 'uppercase', color: 'var(--accent2)', marginBottom: 6 }}>Dashboard</div>
+          <h1>Make shorts that hit.</h1>
+          <p>Turn long videos into viral-ready clips, captions, and post copy from one workspace.</p>
         </div>
-        <div className='stat-pills' style={{ marginTop: 18 }}>
-          <span className='pill'>{all.length} projects</span>
-          <span className='pill'>{done} completed</span>
-          <span className='pill'>{clips} clips ready</span>
+        <div className='page-header-actions'>
+          <button className='btn' onClick={onNew}>+ New project</button>
         </div>
       </div>
 
-      <div className='row' style={{ marginBottom: 12 }}>
-        <h2 className='section-title' style={{ margin: 0 }}>Recent projects</h2>
+      <div className='grid-4' style={{ marginBottom: 16 }}>
+        <StatCard icon='▦' label='Projects' value={all.length} meta={`${done} completed`} />
+        <StatCard icon='✂' label='Clips ready' value={clips} meta='Generated outputs' />
+        <StatCard icon='◔' label='In progress' value={active.length} meta={active.length ? 'Processing now' : 'All caught up'} />
+        <StatCard icon='!' label='Needs attention' value={failed} meta={failed ? 'Retry from Projects' : 'No failed jobs'} />
+      </div>
+
+      <div className='grid-2' style={{ marginBottom: 16 }}>
+        <div className='card glow' style={{ marginBottom: 0 }}>
+          <div className='section-head'>
+            <div>
+              <h2 className='section-title'>Quick actions</h2>
+              <div className='muted'>Jump into the most common workflows.</div>
+            </div>
+          </div>
+          <div style={{ display: 'grid', gridTemplateColumns: 'repeat(2,minmax(0,1fr))', gap: 10 }}>
+            {[
+              ['＋', 'New project', 'Upload or paste a link', onNew],
+              ['◔', 'Processing', 'See live stages', onOpenProcessing],
+              ['✦', 'Templates', 'Start from a preset', onOpenTemplates],
+              ['▦', 'All projects', 'Search and manage', onSeeAll],
+            ].map(([ico, title, desc, fn]) => (
+              <button key={title} className='choice-card' style={{ textAlign: 'left', width: '100%' }} onClick={fn}>
+                <div className='stat-icon' style={{ marginBottom: 0, width: 38, height: 38, fontSize: 16 }}>{ico}</div>
+                <div className='choice-body'>
+                  <div className='choice-title'>{title}</div>
+                  <div className='choice-desc'>{desc}</div>
+                </div>
+              </button>
+            ))}
+          </div>
+        </div>
+
+        <div className='card' style={{ marginBottom: 0 }}>
+          <div className='section-head'>
+            <div>
+              <h2 className='section-title'>Activity</h2>
+              <div className='muted'>Recent project updates.</div>
+            </div>
+          </div>
+          {loading ? <div className='muted'>Loading activity...</div> : all.length === 0 ? <div className='muted'>No activity yet. Create your first project.</div> : (
+            <div className='timeline'>
+              {all.slice(0, 5).map((p, i, arr) => {
+                const ok = p.status === 'done' || p.status === 'fetched';
+                const err = p.status === 'failed';
+                return (
+                  <div key={p.id} className='tl-item'>
+                    <div className={'tl-dot ' + (ok ? 'ok' : err ? 'err' : 'run')} />
+                    {i < arr.length - 1 ? <div className='tl-line' /> : null}
+                    <div style={{ minWidth: 0 }}>
+                      <div style={{ fontSize: 13, fontWeight: 700, whiteSpace: 'nowrap', overflow: 'hidden', textOverflow: 'ellipsis' }}>{p.video_title || p.title || 'Untitled project'}</div>
+                      <div className='tiny' style={{ marginTop: 2 }}>{fmtStatus(p.status)} · {fmtDate(p.updated_at || p.created_at)}</div>
+                    </div>
+                  </div>
+                );
+              })}
+            </div>
+          )}
+        </div>
+      </div>
+
+      <div className='section-head'>
+        <div>
+          <h2 className='section-title'>Recent projects</h2>
+          <div className='muted'>Pick up where you left off.</div>
+        </div>
         {all.length > 0 && <button className='btn ghost small' onClick={onSeeAll}>See all</button>}
       </div>
 
@@ -535,19 +573,37 @@ function HomeTab({ projects, all, loading, onNew, onSeeAll, onDelete, onRetry })
 }
 
 function LibraryTab({ projects, loading, onBack, onNew, onDelete, onDeleteFailed, onFreeSpace, storageBytes, storageLimitBytes, onRetry }) {
+  const [query, setQuery] = useState('');
+  const [filter, setFilter] = useState('all');
+  const [view, setView] = useState('grid');
   const failed = projects.filter((p) => p.status === 'failed').length;
   const used = Number(storageBytes || 0);
   const limit = Number(storageLimitBytes || STORAGE_LIMIT_BYTES);
   const warn = used >= 900 * 1024 * 1024 || used > limit * 0.9;
+  const filtered = projects.filter((p) => {
+    const q = query.trim().toLowerCase();
+    if (q) {
+      const hay = `${p.video_title || ''} ${p.title || ''} ${p.channel || ''} ${p.source_type || ''}`.toLowerCase();
+      if (!hay.includes(q)) return false;
+    }
+    if (filter === 'active') return !['done', 'failed', 'fetched'].includes(p.status);
+    if (filter === 'done') return p.status === 'done';
+    if (filter === 'failed') return p.status === 'failed';
+    if (filter === 'ready') return p.status === 'fetched';
+    return true;
+  });
   return (
     <>
       <button type='button' className='back-btn' onClick={onBack}>← Back</button>
-      <div className='row' style={{ marginBottom: 12 }}>
+      <div className='page-header'>
         <div>
-          <h2 className='section-title' style={{ margin: 0 }}>Library</h2>
-          <p className='muted' style={{ margin: '4px 0 0' }}>All your projects and clips.</p>
+          <div className='tiny' style={{ fontWeight: 800, letterSpacing: '.6px', textTransform: 'uppercase', color: 'var(--accent2)', marginBottom: 6 }}>Library</div>
+          <h1>Projects</h1>
+          <p>All your projects, clips, and source videos in one place.</p>
         </div>
-        <button className='btn small' onClick={onNew}>+ New</button>
+        <div className='page-header-actions'>
+          <button className='btn small' onClick={onNew}>+ New</button>
+        </div>
       </div>
 
       <div className='card' style={{ marginBottom: 14, padding: 14 }}>
@@ -558,18 +614,308 @@ function LibraryTab({ projects, loading, onBack, onNew, onDelete, onDeleteFailed
           </div>
           <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
             {onFreeSpace && <button className='btn ghost small' onClick={onFreeSpace}>Free space</button>}
-            {failed > 0 && <button className='btn ghost small' onClick={onDeleteFailed}>Delete all failed ({failed})</button>}
+            {failed > 0 && <button className='btn ghost small' onClick={onDeleteFailed}>Delete failed ({failed})</button>}
           </div>
         </div>
         {warn && <p className='warn' style={{ marginTop: 10, marginBottom: 0 }}>Storage is almost full. Free source videos to avoid upload failures.</p>}
       </div>
 
+      <div className='toolbar'>
+        <div className='search input-wrap'>
+          <input placeholder='Search projects...' value={query} onChange={(e) => setQuery(e.target.value)} />
+          {query ? <button type='button' className='clear-btn' onClick={() => setQuery('')}>×</button> : null}
+        </div>
+        <div className='filters'>
+          <select value={filter} onChange={(e) => setFilter(e.target.value)} style={{ width: 'auto', minWidth: 150 }}>
+            <option value='all'>All statuses</option>
+            <option value='active'>In progress</option>
+            <option value='ready'>Fetched</option>
+            <option value='done'>Done</option>
+            <option value='failed'>Failed</option>
+          </select>
+          <div className='seg' style={{ marginBottom: 0 }}>
+            <button type='button' className={view === 'grid' ? 'active' : ''} onClick={() => setView('grid')}>Grid</button>
+            <button type='button' className={view === 'list' ? 'active' : ''} onClick={() => setView('list')}>List</button>
+          </div>
+        </div>
+      </div>
+
       {loading ? <SkeletonGrid n={6} /> :
-        projects.length === 0 ? <EmptyState title='Your library is empty' body='Projects you create will show up here.' action='Create a project' onAction={onNew} /> :
-        <div className='grid'>{projects.map((p) => <ProjectCard key={p.id} p={p} onDelete={onDelete} onRetry={onRetry} />)}</div>}
+        filtered.length === 0 ? <EmptyState title={projects.length ? 'No matching projects' : 'Your library is empty'} body={projects.length ? 'Try a different search or filter.' : 'Projects you create will show up here.'} action={projects.length ? null : 'Create a project'} onAction={projects.length ? null : onNew} /> :
+        view === 'list' ? (
+          <div className='card' style={{ padding: 0 }}>
+            {filtered.map((p) => {
+              const clips = p.clips || [];
+              const ready = clips.filter((c) => c.status === 'ready').length;
+              return (
+                <div key={p.id} className='list-row' style={{ padding: '12px 14px' }}>
+                  <div style={{ width: 72, minWidth: 72 }}><div className='thumb' style={{ borderRadius: 10 }}><Thumb src={projectThumb(p)} loading='lazy' /></div></div>
+                  <div className='list-row-main'>
+                    <Link href={'/project/' + p.id} style={{ textDecoration: 'none', color: 'inherit' }}>
+                      <div className='list-row-title'>{p.video_title || p.title || 'Untitled project'}</div>
+                    </Link>
+                    <div className='list-row-sub'>{fmtStatus(p.status)} · {ready}/{clips.length || 0} clips · {fmtDate(p.created_at)}</div>
+                  </div>
+                  <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap', justifyContent: 'flex-end' }}>
+                    {p.status === 'failed' && onRetry && <button className='btn ghost small' onClick={() => onRetry(p)}>Retry</button>}
+                    {onDelete && <button className='btn ghost small' onClick={() => onDelete(p)}>Delete</button>}
+                  </div>
+                </div>
+              );
+            })}
+          </div>
+        ) : (
+          <div className='grid'>{filtered.map((p) => <ProjectCard key={p.id} p={p} onDelete={onDelete} onRetry={onRetry} />)}</div>
+        )}
     </>
   );
 }
+
+function ProcessingPage({ projects, loading, onBack }) {
+  const active = projects.filter((p) => !['done', 'failed', 'fetched'].includes(p.status));
+  return (
+    <>
+      <button type='button' className='back-btn' onClick={onBack}>← Back</button>
+      <div className='page-header'>
+        <div>
+          <div className='tiny' style={{ fontWeight: 800, letterSpacing: '.6px', textTransform: 'uppercase', color: 'var(--accent2)', marginBottom: 6 }}>Processing</div>
+          <h1>Live progress</h1>
+          <p>Track real project stages and jump back into a job when it finishes.</p>
+        </div>
+      </div>
+      {loading ? <SkeletonGrid n={2} /> : active.length === 0 ? <EmptyState icon='◔' title='Nothing processing right now' body='When you start a project, real progress and stages will appear here.' /> : (
+        <div className='stack'>
+          {active.map((p) => {
+            const job = [...(p.jobs || [])].sort((a,b)=> (a.created_at < b.created_at ? 1 : -1))[0];
+            const prog = job ? (job.progress || 0) : 0;
+            const stage = job?.stage || p.status || 'queued';
+            return (
+              <div key={p.id} className='card' style={{ marginBottom: 0 }}>
+                <div className='row' style={{ alignItems: 'flex-start' }}>
+                  <div style={{ minWidth: 0 }}>
+                    <div style={{ fontWeight: 800, fontSize: 16 }}>{p.video_title || p.title || 'Untitled project'}</div>
+                    <div className='muted' style={{ marginTop: 4 }}>Stage: {fmtStatus(stage)}</div>
+                  </div>
+                  <span className={'badge ' + (p.status || '')}>{fmtStatus(p.status)}</span>
+                </div>
+                <div className='bar' style={{ marginTop: 14 }}><div style={{ width: prog + '%' }} /></div>
+                <div className='row' style={{ marginTop: 6 }}>
+                  <span className='tiny'>{prog}% complete</span>
+                  <Link href={'/project/' + p.id} className='btn ghost small' style={{ textDecoration: 'none' }}>Open project</Link>
+                </div>
+              </div>
+            );
+          })}
+        </div>
+      )}
+    </>
+  );
+}
+
+function TemplatesPage({ onUse, onBack }) {
+  const items = [
+    ['Viral Shorts', 'Find punchy moments and render vertical clips with captions.'],
+    ['Podcast Highlights', 'Pull quotable moments from long conversations.'],
+    ['Story Video', 'Turn an idea into a narrated, captioned story.'],
+    ['Captioned Clip', 'Single clip with strong subtitle styling.'],
+    ['Talking Head Reframe', 'Face-aware crop for vertical platforms.'],
+    ['B-roll + Captions', 'Simple cut with readable captions.'],
+  ];
+  return (
+    <>
+      <button type='button' className='back-btn' onClick={onBack}>← Back</button>
+      <div className='page-header'>
+        <div>
+          <div className='tiny' style={{ fontWeight: 800, letterSpacing: '.6px', textTransform: 'uppercase', color: 'var(--accent2)', marginBottom: 6 }}>Templates</div>
+          <h1>Start from a template</h1>
+          <p>Templates pre-select a workflow. You can still adjust every setting in Create.</p>
+        </div>
+      </div>
+      <div className='grid-3'>
+        {items.map(([title, desc]) => (
+          <div key={title} className='card' style={{ marginBottom: 0 }}>
+            <div className='stat-icon'>✦</div>
+            <div style={{ fontWeight: 800, fontSize: 16 }}>{title}</div>
+            <p className='muted' style={{ marginTop: 8, marginBottom: 14, lineHeight: 1.55 }}>{desc}</p>
+            <button className='btn secondary small' onClick={() => onUse(title)}>Use template</button>
+          </div>
+        ))}
+      </div>
+    </>
+  );
+}
+
+function ToolsPage({ onUse, onBack }) {
+  const tools = [
+    ['AI Clip Finder', 'Detect high-impact moments automatically.', 'Ready', () => onUse('AI Clip Finder')],
+    ['Auto Captions', 'Burn styled captions with font control.', 'Ready', () => onUse('Auto Captions')],
+    ['AI Voiceover', 'Narrate with ElevenLabs voices.', 'Ready', () => onUse('AI Voiceover')],
+    ['Smart Reframe', 'Keep faces centered for vertical video.', 'Ready', () => onUse('Smart Reframe')],
+    ['Hook Overlay', 'Add an opening hook on short clips.', 'Ready', () => onUse('Hook Overlay')],
+    ['AI B-Roll', 'Auto insert supporting visuals.', 'Coming soon', null],
+    ['Script to Video', 'Generate a full video from a script.', 'Coming soon', null],
+    ['Social Scheduler', 'Plan and publish posts.', 'Coming soon', null],
+  ];
+  return (
+    <>
+      <button type='button' className='back-btn' onClick={onBack}>← Back</button>
+      <div className='page-header'>
+        <div>
+          <div className='tiny' style={{ fontWeight: 800, letterSpacing: '.6px', textTransform: 'uppercase', color: 'var(--accent2)', marginBottom: 6 }}>AI Tools</div>
+          <h1>Tools for every edit</h1>
+          <p>Real ClipFlix features are ready to use. Upcoming tools are clearly marked.</p>
+        </div>
+      </div>
+      <div className='grid-3'>
+        {tools.map(([title, desc, status, fn]) => (
+          <div key={title} className='card' style={{ marginBottom: 0 }}>
+            <div className='row' style={{ marginBottom: 10 }}>
+              <div className='stat-icon' style={{ marginBottom: 0 }}>⚡</div>
+              <span className='badge' style={{ opacity: status === 'Coming soon' ? .8 : 1 }}>{status}</span>
+            </div>
+            <div style={{ fontWeight: 800, fontSize: 16 }}>{title}</div>
+            <p className='muted' style={{ marginTop: 8, marginBottom: 14, lineHeight: 1.55 }}>{desc}</p>
+            {fn ? <button className='btn secondary small' onClick={fn}>Open</button> : <button className='btn ghost small' disabled>Coming soon</button>}
+          </div>
+        ))}
+      </div>
+    </>
+  );
+}
+
+function AnalyticsPage({ projects, loading, onBack }) {
+  const done = projects.filter((p) => p.status === 'done').length;
+  const failed = projects.filter((p) => p.status === 'failed').length;
+  const clips = projects.reduce((n, p) => n + (p.clips || []).filter((c) => c.status === 'ready').length, 0);
+  const avgScore = (() => {
+    const scores = [];
+    for (const p of projects) for (const c of (p.clips || [])) if (c.status === 'ready' && c.score != null) scores.push(Number(c.score) || 0);
+    if (!scores.length) return 0;
+    return Math.round(scores.reduce((a,b)=>a+b,0) / scores.length);
+  })();
+  return (
+    <>
+      <button type='button' className='back-btn' onClick={onBack}>← Back</button>
+      <div className='page-header'>
+        <div>
+          <div className='tiny' style={{ fontWeight: 800, letterSpacing: '.6px', textTransform: 'uppercase', color: 'var(--accent2)', marginBottom: 6 }}>Analytics</div>
+          <h1>Performance overview</h1>
+          <p>Real project stats from your workspace. External platform analytics are not connected.</p>
+        </div>
+        <DemoTag />
+      </div>
+      <div className='grid-4' style={{ marginBottom: 16 }}>
+        <StatCard icon='▦' label='Total projects' value={loading ? '—' : projects.length} meta='All time' />
+        <StatCard icon='✓' label='Completed' value={loading ? '—' : done} meta={`${failed} failed`} />
+        <StatCard icon='✂' label='Clips ready' value={loading ? '—' : clips} meta='Rendered outputs' />
+        <StatCard icon='★' label='Avg clip score' value={loading ? '—' : (avgScore || '—')} meta='From AI scoring' />
+      </div>
+      <div className='card'>
+        <div className='section-head'>
+          <div>
+            <h2 className='section-title'>Project outcomes</h2>
+            <div className='muted'>Based on real project statuses in your account.</div>
+          </div>
+        </div>
+        {loading ? <div className='muted'>Loading...</div> : (
+          <div className='stack'>
+            {[['Done', done, 'var(--ok)'], ['In progress', projects.filter(p => !['done','failed','fetched'].includes(p.status)).length, 'var(--accent)'], ['Fetched / ready to generate', projects.filter(p=>p.status==='fetched').length, '#60a5fa'], ['Failed', failed, 'var(--danger)']].map(([label, val, color]) => {
+              const pct = projects.length ? Math.round((val / projects.length) * 100) : 0;
+              return (
+                <div key={label}>
+                  <div className='sbar-label'><span>{label}</span><span>{val}</span></div>
+                  <div className='sbar-track'><div className='sbar-fill' style={{ width: pct + '%', background: color }} /></div>
+                </div>
+              );
+            })}
+          </div>
+        )}
+        <p className='tiny' style={{ marginTop: 14, marginBottom: 0 }}>Views, watch time, and social performance are marked as demo until platform integrations exist.</p>
+      </div>
+    </>
+  );
+}
+
+function NotificationsPage({ projects, loading, onBack }) {
+  const items = [];
+  for (const p of projects.slice(0, 20)) {
+    const name = p.video_title || p.title || 'Untitled project';
+    if (p.status === 'failed') items.push({ id: p.id + '-f', tone: 'err', title: 'Project failed', body: name + ' needs attention.', when: p.updated_at || p.created_at, href: '/project/' + p.id });
+    else if (p.status === 'done') items.push({ id: p.id + '-d', tone: 'ok', title: 'Project completed', body: name + ' is ready to review.', when: p.updated_at || p.created_at, href: '/project/' + p.id });
+    else if (p.status === 'fetched') items.push({ id: p.id + '-r', tone: 'run', title: 'Source ready', body: name + ' is fetched and ready to generate.', when: p.updated_at || p.created_at, href: '/project/' + p.id });
+    else items.push({ id: p.id + '-p', tone: 'run', title: 'Processing update', body: name + ' is ' + fmtStatus(p.status) + '.', when: p.updated_at || p.created_at, href: '/project/' + p.id });
+  }
+  return (
+    <>
+      <button type='button' className='back-btn' onClick={onBack}>← Back</button>
+      <div className='page-header'>
+        <div>
+          <div className='tiny' style={{ fontWeight: 800, letterSpacing: '.6px', textTransform: 'uppercase', color: 'var(--accent2)', marginBottom: 6 }}>Notifications</div>
+          <h1>Updates</h1>
+          <p>Real project status updates from your account.</p>
+        </div>
+      </div>
+      <div className='card'>
+        {loading ? <div className='muted'>Loading...</div> : items.length === 0 ? <EmptyState icon='◌' title='No notifications yet' body='Project updates will appear here as you create and process videos.' /> : (
+          <div className='timeline'>
+            {items.map((n, i) => (
+              <div key={n.id} className='tl-item'>
+                <div className={'tl-dot ' + (n.tone || '')} />
+                {i < items.length - 1 ? <div className='tl-line' /> : null}
+                <div style={{ minWidth: 0, flex: 1 }}>
+                  <div className='row' style={{ alignItems: 'flex-start' }}>
+                    <div style={{ minWidth: 0 }}>
+                      <div style={{ fontWeight: 700, fontSize: 14 }}>{n.title}</div>
+                      <div className='muted' style={{ marginTop: 3 }}>{n.body}</div>
+                    </div>
+                    <div className='tiny' style={{ flexShrink: 0 }}>{fmtDate(n.when)}</div>
+                  </div>
+                  <div style={{ marginTop: 8 }}><Link href={n.href} className='link-muted'>Open project →</Link></div>
+                </div>
+              </div>
+            ))}
+          </div>
+        )}
+      </div>
+    </>
+  );
+}
+
+function PlansPage({ onBack }) {
+  const plans = [
+    { name: 'Free', price: '$0', note: 'For trying ClipFlix', features: ['Real project creation', 'Existing AI pipeline', 'Local theme/settings', 'Community support'], cta: 'Current plan', primary: false },
+    { name: 'Pro', price: '$—', note: 'Demo pricing', features: ['More generation capacity', 'Priority processing', 'Advanced exports', 'Team features (coming soon)'], cta: 'Coming soon', primary: true },
+    { name: 'Studio', price: '$—', note: 'Demo pricing', features: ['Highest limits', 'Workspace controls', 'API access (coming soon)', 'Dedicated support (coming soon)'], cta: 'Coming soon', primary: false },
+  ];
+  return (
+    <>
+      <button type='button' className='back-btn' onClick={onBack}>← Back</button>
+      <div className='page-header'>
+        <div>
+          <div className='tiny' style={{ fontWeight: 800, letterSpacing: '.6px', textTransform: 'uppercase', color: 'var(--accent2)', marginBottom: 6 }}>Plans</div>
+          <h1>Simple plans</h1>
+          <p>Billing is not connected. These plans are shown as a demo and no payments are processed.</p>
+        </div>
+        <DemoTag />
+      </div>
+      <div className='grid-3'>
+        {plans.map((plan) => (
+          <div key={plan.name} className='card' style={{ marginBottom: 0, borderColor: plan.primary ? 'color-mix(in srgb, var(--accent) 40%, #2a2a38)' : undefined, boxShadow: plan.primary ? '0 0 0 1px var(--accent-glow2), var(--shadow-soft)' : undefined }}>
+            {plan.primary ? <div className='tiny' style={{ color: 'var(--accent2)', fontWeight: 800, marginBottom: 8 }}>RECOMMENDED</div> : null}
+            <div style={{ fontWeight: 850, fontSize: 22 }}>{plan.name}</div>
+            <div style={{ fontSize: 32, fontWeight: 900, marginTop: 8, letterSpacing: '-.5px' }}>{plan.price}<span className='muted' style={{ fontSize: 14, fontWeight: 600 }}>{plan.price === '$0' ? ' / forever' : ' / month'}</span></div>
+            <p className='muted' style={{ marginTop: 8 }}>{plan.note}</p>
+            <div style={{ marginTop: 14, display: 'flex', flexDirection: 'column', gap: 8 }}>
+              {plan.features.map((f) => <div key={f} className='tiny' style={{ color: '#d8d8e2' }}>✓ {f}</div>)}
+            </div>
+            <button className={'btn block ' + (plan.primary ? '' : 'ghost')} style={{ marginTop: 18 }} disabled={plan.cta !== 'Current plan'}>{plan.cta}</button>
+          </div>
+        ))}
+      </div>
+    </>
+  );
+}
+
 function AccountTab({ projects, storageBytes, storageLimitBytes, onFreeSpace, onBack, onSignOut }) {
   const [email, setEmail] = useState('');
   const [theme, setTheme] = useState(DEFAULT_THEME);
@@ -592,47 +938,65 @@ function AccountTab({ projects, storageBytes, storageLimitBytes, onFreeSpace, on
   return (
     <>
       <button type='button' className='back-btn' onClick={onBack}>← Back</button>
-      <div className='card'>
-        <div style={{ color: 'var(--muted)', fontSize: 13, fontWeight: 700, marginBottom: 6 }}>ACCOUNT</div>
-        <h2 className='section-title' style={{ marginBottom: 4 }}>Your account</h2>
-        <p className='muted' style={{ marginTop: 0 }}>Manage your account and see your usage.</p>
-        <div style={{ marginTop: 14, padding: 14, background: '#101014', border: '1px solid var(--line)', borderRadius: 12 }}>
-          <div className='tiny' style={{ marginBottom: 4 }}>Email</div>
-          <div style={{ fontSize: 15, fontWeight: 700, wordBreak: 'break-word' }}>{email || '—'}</div>
+      <div className='page-header'>
+        <div>
+          <div className='tiny' style={{ fontWeight: 800, letterSpacing: '.6px', textTransform: 'uppercase', color: 'var(--accent2)', marginBottom: 6 }}>Account & Settings</div>
+          <h1>Your account</h1>
+          <p>Manage your profile, preferences, theme, and connected keys.</p>
         </div>
       </div>
 
-      <div className='card'>
-        <h3 className='section-title' style={{ marginBottom: 8 }}>Theme</h3>
-        <p className='muted' style={{ marginTop: 0 }}>Choose an accent color. It is saved on this device.</p>
-        <div className='theme-grid'>
-          {THEMES.map((t) => (
-            <button key={t.id} type='button' className={'theme-card' + (theme === t.id ? ' active' : '')} onClick={() => pickTheme(t.id)} aria-pressed={theme === t.id}>
-              <span className='theme-dot' style={{ background: t.accent }} />
-              <span>{t.label}</span>
-            </button>
-          ))}
+      <div className='grid-2'>
+        <div className='card' style={{ marginBottom: 0 }}>
+          <h2 className='section-title'>Profile</h2>
+          <div style={{ marginTop: 10, padding: 14, background: '#101017', border: '1px solid var(--line)', borderRadius: 12 }}>
+            <div className='tiny' style={{ marginBottom: 4 }}>Email</div>
+            <div style={{ fontSize: 15, fontWeight: 700, wordBreak: 'break-word' }}>{email || '—'}</div>
+          </div>
+          <div style={{ marginTop: 10, padding: 14, background: '#101017', border: '1px solid var(--line)', borderRadius: 12 }}>
+            <div className='tiny' style={{ marginBottom: 4 }}>Password</div>
+            <div className='muted'>Managed by Supabase Auth. Use the sign-in flow to reset.</div>
+          </div>
+        </div>
+
+        <div className='card' style={{ marginBottom: 0 }}>
+          <h2 className='section-title'>Preferences</h2>
+          <p className='muted' style={{ marginTop: 0 }}>Theme is saved on this device.</p>
+          <div className='theme-grid'>
+            {THEMES.map((t) => (
+              <button key={t.id} type='button' className={'theme-card' + (theme === t.id ? ' active' : '')} onClick={() => pickTheme(t.id)} aria-pressed={theme === t.id}>
+                <span className='theme-dot' style={{ background: t.accent }} />
+                <span>{t.label}</span>
+              </button>
+            ))}
+          </div>
         </div>
       </div>
 
-      <div className='card'>
-        <h3 className='section-title' style={{ marginBottom: 12 }}>Usage</h3>
-        <div style={{ display: 'grid', gridTemplateColumns: 'repeat(2, minmax(0,1fr))', gap: 10 }}>
-          <div style={{ padding: 14, background: '#101014', border: '1px solid var(--line)', borderRadius: 12 }}>
-            <div className='tiny'>Projects</div>
-            <div style={{ fontSize: 24, fontWeight: 900, marginTop: 4 }}>{totalProjects}</div>
+      <div className='grid-2' style={{ marginTop: 14 }}>
+        <div className='card' style={{ marginBottom: 0 }}>
+          <h2 className='section-title'>Usage</h2>
+          <div style={{ display: 'grid', gridTemplateColumns: 'repeat(2, minmax(0,1fr))', gap: 10 }}>
+            {[['Projects', totalProjects], ['Clips ready', totalClips], ['Completed', done], ['Storage used', fmtBytes(storageBytes) || '0 MB']].map(([label, val]) => (
+              <div key={label} style={{ padding: 14, background: '#101017', border: '1px solid var(--line)', borderRadius: 12 }}>
+                <div className='tiny'>{label}</div>
+                <div style={{ fontSize: 24, fontWeight: 900, marginTop: 4 }}>{val}</div>
+              </div>
+            ))}
           </div>
-          <div style={{ padding: 14, background: '#101014', border: '1px solid var(--line)', borderRadius: 12 }}>
-            <div className='tiny'>Clips ready</div>
-            <div style={{ fontSize: 24, fontWeight: 900, marginTop: 4 }}>{totalClips}</div>
-          </div>
-          <div style={{ padding: 14, background: '#101014', border: '1px solid var(--line)', borderRadius: 12 }}>
-            <div className='tiny'>Completed</div>
-            <div style={{ fontSize: 24, fontWeight: 900, marginTop: 4 }}>{done}</div>
-          </div>
-          <div style={{ padding: 14, background: '#101014', border: '1px solid var(--line)', borderRadius: 12 }}>
-            <div className='tiny'>Storage used</div>
-            <div style={{ fontSize: 24, fontWeight: 900, marginTop: 4 }}>{fmtBytes(storageBytes) || '0 MB'}</div>
+          {failed > 0 && <p className='warn' style={{ marginTop: 12, marginBottom: 0 }}>{failed} failed project{failed === 1 ? '' : 's'} — retry from Projects.</p>}
+        </div>
+
+        <div className='card' style={{ marginBottom: 0 }}>
+          <h2 className='section-title'>Connected keys / services</h2>
+          <p className='muted' style={{ marginTop: 0 }}>Server-side status only (values are never shown).</p>
+          <div style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
+            {[['GROQ_API_KEY', health?.groq], ['OPENROUTER_API_KEY', health?.openrouter], ['ELEVENLABS_API_KEY', health?.elevenlabs], ['CLOUDFLARE (images)', health?.cloudflare]].map(([name, ok]) => (
+              <div key={name} style={{ display: 'flex', justifyContent: 'space-between', gap: 10, padding: '10px 12px', background: '#101017', border: '1px solid #2a2a38', borderRadius: 10 }}>
+                <span style={{ fontSize: 13, fontWeight: 700, wordBreak: 'break-word' }}>{name}</span>
+                <span className='tiny' style={{ color: ok ? '#7ee2a0' : '#f6c36a', fontWeight: 700, flexShrink: 0 }}>{ok ? 'Configured' : 'Missing'}</span>
+              </div>
+            ))}
           </div>
         </div>
         <div style={{ marginTop: 14 }}>
@@ -643,32 +1007,16 @@ function AccountTab({ projects, storageBytes, storageLimitBytes, onFreeSpace, on
           <div className='bar' style={{ marginTop: 8 }}><div style={{ width: Math.min(100, Math.round((Number(storageBytes || 0) / Math.max(1, Number(storageLimitBytes || STORAGE_LIMIT_BYTES))) * 100)) + '%' }} /></div>
           <p className='tiny' style={{ marginTop: 6, marginBottom: 0 }}>New uploads are blocked once you pass 900 MB. Free space deletes only stored source videos.</p>
         </div>
-        {failed > 0 && <p className='warn' style={{ marginTop: 12, marginBottom: 0 }}>{failed} failed project{failed === 1 ? '' : 's'} — you can retry them from the Library.</p>}
       </div>
 
-      <div className='card'>
-        <h3 className='section-title' style={{ marginBottom: 8 }}>Environment</h3>
-        <p className='muted' style={{ marginTop: 0 }}>Server-side API keys (values are never shown).</p>
-        <div style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
-          {[['GROQ_API_KEY', health?.groq], ['OPENROUTER_API_KEY', health?.openrouter], ['ELEVENLABS_API_KEY', health?.elevenlabs], ['CLOUDFLARE_ACCOUNT_ID + CLOUDFLARE_API_TOKEN', health?.cloudflare]].map(([name, ok]) => (
-            <div key={name} style={{ display: 'flex', justifyContent: 'space-between', gap: 10, padding: '10px 12px', background: '#101014', border: '1px solid #2a2a2f', borderRadius: 10 }}>
-              <span style={{ fontSize: 13, fontWeight: 700, wordBreak: 'break-word' }}>{name}</span>
-              <span className='tiny' style={{ color: ok ? '#7ee2a0' : '#f6c36a', fontWeight: 700, flexShrink: 0 }}>{ok ? 'Configured' : 'Missing'}</span>
-            </div>
-          ))}
-        </div>
-        <p className='tiny' style={{ marginTop: 10, marginBottom: 0 }}>ELEVENLABS_API_KEY is only needed for optional voiceover.</p>
-      </div>
-
-      <div className='card'>
-        <h3 className='section-title' style={{ marginBottom: 8 }}>Session</h3>
+      <div className='card' style={{ marginTop: 14 }}>
+        <h2 className='section-title'>Session</h2>
         <p className='muted' style={{ marginTop: 0 }}>Sign out of ClipFlix on this device.</p>
         <button className='btn danger' onClick={onSignOut}>Sign out</button>
       </div>
     </>
   );
 }
-
 const QUALITY_OPTIONS = [['720', '720p'], ['1080', '1080p'], ['1440', '1440p'], ['2160', '4K']];
 const CLIPS_OPTIONS = [[1, '1 clip'], [3, '3 clips'], [5, '5 clips'], [8, '8 clips'], [10, '10 clips']];
 const CAPTION_SIZE_OPTIONS = [['small', 'Small'], ['medium', 'Medium'], ['large', 'Large'], ['xl', 'XL']];
@@ -1364,19 +1712,28 @@ function NewProjectTab({ toast, projects = [], storageBytes, storageLimitBytes, 
   const hasSources = (projects || []).some((p) => Array.isArray(p.source_parts) && p.source_parts.length);
   return (
     <>
-      {selectedMode === null && <button type='button' className='back-btn' onClick={onBack}>← Back</button>}
       {selectedMode === null && (
-        <div className='card' style={{ padding: 14, marginBottom: 14 }}>
-          <div style={{ display: 'flex', justifyContent: 'space-between', gap: 10, alignItems: 'center', flexWrap: 'wrap' }}>
+        <>
+          <button type='button' className='back-btn' onClick={onBack}>← Back</button>
+          <div className='page-header'>
             <div>
-              <div style={{ fontWeight: 700 }}>Storage</div>
-              <div className='muted' style={{ fontSize: 13 }}>{fmtBytes(storageUsed) || '0 MB'} of {fmtBytes(storageLimit)} used in Supabase Storage</div>
+              <div className='tiny' style={{ fontWeight: 800, letterSpacing: '.6px', textTransform: 'uppercase', color: 'var(--accent2)', marginBottom: 6 }}>Create</div>
+              <h1>New project</h1>
+              <p>Upload a video, paste a link, or start from an idea. Pick a workflow and generate.</p>
             </div>
-            {onFreeSpace && hasSources && <button className='btn ghost small' onClick={onFreeSpace}>Free space</button>}
           </div>
-          <div className='bar' style={{ marginTop: 8 }}><div style={{ width: Math.min(100, Math.round((storageUsed / Math.max(1, storageLimit)) * 100)) + '%' }} /></div>
-          <p className='tiny' style={{ marginTop: 6, marginBottom: 0 }}>Uploads are blocked once storage passes 900 MB. Large videos are split into 32 MB parts automatically.</p>
-        </div>
+          <div className='card' style={{ padding: 14, marginBottom: 14 }}>
+            <div style={{ display: 'flex', justifyContent: 'space-between', gap: 10, alignItems: 'center', flexWrap: 'wrap' }}>
+              <div>
+                <div style={{ fontWeight: 700 }}>Storage</div>
+                <div className='muted' style={{ fontSize: 13 }}>{fmtBytes(storageUsed) || '0 MB'} of {fmtBytes(storageLimit)} used in Supabase Storage</div>
+              </div>
+              {onFreeSpace && hasSources && <button className='btn ghost small' onClick={onFreeSpace}>Free space</button>}
+            </div>
+            <div className='bar' style={{ marginTop: 8 }}><div style={{ width: Math.min(100, Math.round((storageUsed / Math.max(1, storageLimit)) * 100)) + '%' }} /></div>
+            <p className='tiny' style={{ marginTop: 6, marginBottom: 0 }}>Uploads are blocked once storage passes 900 MB. Large videos are split into 32 MB parts automatically.</p>
+          </div>
+        </>
       )}
       <div className={selectedMode === null ? 'mode-grid' : ''}>
       <VideoModeCard mode='captions' toast={toast} voices={voices} voicesLoading={voicesLoading} voicesError={voicesError} onRetryVoices={() => loadVoices(true)} onDone={onCreated} selectedMode={selectedMode} onOpen={() => setSelectedMode('captions')} onBack={closeScreen} />

@@ -52,6 +52,20 @@ Module._load = function (request, parent, isMain) {
     PREMADE_VOICES: [], mergeVoices: () => [], getCachedVoiceList: () => null,
     fetchVoicesWithRetry: async () => ({ voices: [] }), normalizeGender: () => '',
   };
+  if (request === './components/AppShell') return {
+    AppShell: ({ children, topRight }) => React.createElement('div', null, topRight, children),
+  };
+  if (request === './components/ui') return {
+    PageHeader: () => null, StatCard: () => null, SectionHead: () => null, DemoTag: () => null,
+    ProgressBar: () => null,
+  };
+  if (request === '../lib/storage' || request.endsWith('/lib/storage')) return {
+    getStorageUsage: async () => null, uploadSourceParts: async () => ({ parts: [] }),
+    SOURCE_PART_BYTES: 32 * 1024 * 1024, STORAGE_LIMIT_BYTES: 1024 * 1024 * 1024,
+  };
+  if (request === '../lib/back' || request.endsWith('/lib/back')) return {
+    useBackLayer: () => {}, backOne: (fn) => fn(), pushSameLayerState: () => {},
+  };
   return originalLoad.call(this, request, parent, isMain);
 };
 
