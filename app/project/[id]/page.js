@@ -1689,24 +1689,22 @@ function StoryboardPanel({ project, storyboard, busy, onStart, onReload, showToa
         {localScenes.map((scene, i) => {
           const imgUrl = scene.image_url || (scene.image_path ? publicClipUrl(scene.image_path) : '');
           return (
-            <div key={scene.id || i} style={{ border: '1px solid #2a2a2f', borderRadius: 12, overflow: 'hidden', background: '#101014' }}>
-              <div style={{ display: 'flex', gap: 12, padding: 12, flexWrap: 'wrap' }}>
-                <div style={{ width: 140, minWidth: 140, aspectRatio: project?.options?.story?.format === '16:9' ? '16/9' : (project?.options?.story?.format === '1:1' ? '1/1' : (project?.options?.story?.format === '4:5' ? '4/5' : '9/16')), background: '#1a1a20', borderRadius: 10, overflow: 'hidden', position: 'relative', flexShrink: 0 }}>
-                  {imgUrl ? <img src={imgUrl} alt={'Scene ' + (i+1)} style={{ width: '100%', height: '100%', objectFit: 'cover', display: 'block' }} /> : <div className='thumb-fallback' style={{ minHeight: 120 }}>{isBusyStatus && project.status === 'imaging' ? '...' : 'No image'}</div>}
+            <div key={scene.id || i} className='scene-card'>
+              <div className='scene-image' style={{ aspectRatio: project?.options?.story?.format === '16:9' ? '16/9' : (project?.options?.story?.format === '1:1' ? '1/1' : (project?.options?.story?.format === '4:5' ? '4/5' : '9/16')) }}>
+                {imgUrl ? <img src={imgUrl} alt={'Scene ' + (i+1)} /> : <div className='thumb-fallback'>{isBusyStatus && project.status === 'imaging' ? '...' : 'No image'}</div>}
+              </div>
+              <div className='scene-body'>
+                <div className='scene-head'>
+                  <div style={{ fontWeight: 800 }}>Scene {i + 1}</div>
+                  <div className='tiny'>{scene.duration_est ? `~${Math.round(scene.duration_est)}s` : ''}</div>
                 </div>
-                <div style={{ flex: 1, minWidth: 0 }}>
-                  <div style={{ display: 'flex', justifyContent: 'space-between', gap: 8, alignItems: 'center', marginBottom: 8, flexWrap: 'wrap' }}>
-                    <div style={{ fontWeight: 800 }}>Scene {i + 1}</div>
-                    <div className='tiny'>{scene.duration_est ? `~${Math.round(scene.duration_est)}s` : ''}</div>
-                  </div>
-                  <label style={{ marginTop: 0 }}>Narration</label>
-                  <textarea value={scene.narration || ''} onChange={(e) => updateScene(i, { narration: e.target.value })} rows={3} style={{ width: '100%', resize: 'vertical', minHeight: 72 }} />
-                  <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap', marginTop: 8 }}>
-                    <button className='btn ghost small' onClick={() => persistScene(i)} disabled={saving || busy}>{saving ? 'Saving...' : 'Save text'}</button>
-                    <button className='btn ghost small' onClick={() => regenNarration(i)} disabled={!!regenBusy || busy || isBusyStatus}>{regenBusy === 'txt-'+i ? 'Working...' : 'Regenerate narration'}</button>
-                    <button className='btn ghost small' onClick={() => regenImage(i)} disabled={!!regenBusy || busy || isBusyStatus}>{regenBusy === 'img-'+i ? 'Working...' : (imgUrl ? 'Regenerate image' : 'Generate image')}</button>
-                    <button className='btn ghost small' onClick={() => deleteScene(i)} disabled={saving || busy || isBusyStatus || localScenes.length <= 1}>Delete</button>
-                  </div>
+                <label style={{ marginTop: 0 }}>Narration</label>
+                <textarea value={scene.narration || ''} onChange={(e) => updateScene(i, { narration: e.target.value })} rows={3} style={{ width: '100%', resize: 'vertical', minHeight: 72 }} />
+                <div className='scene-actions'>
+                  <button className='btn ghost small' onClick={() => persistScene(i)} disabled={saving || busy}>{saving ? 'Saving...' : 'Save text'}</button>
+                  <button className='btn ghost small' onClick={() => regenNarration(i)} disabled={!!regenBusy || busy || isBusyStatus}>{regenBusy === 'txt-'+i ? 'Working...' : 'Regenerate narration'}</button>
+                  <button className='btn ghost small' onClick={() => regenImage(i)} disabled={!!regenBusy || busy || isBusyStatus}>{regenBusy === 'img-'+i ? 'Working...' : (imgUrl ? 'Regenerate image' : 'Generate image')}</button>
+                  <button className='btn ghost small' onClick={() => deleteScene(i)} disabled={saving || busy || isBusyStatus || localScenes.length <= 1}>Delete</button>
                 </div>
               </div>
             </div>
