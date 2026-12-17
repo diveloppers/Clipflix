@@ -4132,9 +4132,12 @@ def _cached_tts_put(key, data):
 # voiceover and dub requests all share stable settings/language/model logic.
 
 
-def synthesize_dub_segment(text, voice_id, model_id=DUB_ELEVEN_MODEL, max_retries=5):
-    settings = {'model': model_id}
-    key = _dub_cache_key(voice_id, text, model_id, settings)
+def synthesize_dub_segment(text, voice_id, model_id=DUB_ELEVEN_MODEL, max_retries=5, language_code=None):
+    lang = normalize_lang_code(language_code)
+    spoken = normalize_narration_for_tts(text, lang, None) if lang else text
+    voice_settings = _eleven_settings_for_model(model_id)
+    settings = {'model': model_id, 'lang': lang or '', 'voice_settings': voice_settings}
+    key = _dub_cache_key(voice_id, spoken, model_id, settings)
     cached = _cached_tts_get(key)
     if cached:
         return cached, True
@@ -4142,7 +4145,7 @@ def synthesize_dub_segment(text, voice_id, model_id=DUB_ELEVEN_MODEL, max_retrie
     last = None
     for attempt in range(max_retries):
         try:
-            audio = elevenlabs_tts_bytes(text, voice_id, model_id=model_id)
+            audio = elevenlabs_tts_bytes(spoken, voice_id, model_id=model_id, language_code=lang, voice_settings=voice_settings)
             if audio and len(audio) > 1000:
                 _cached_tts_put(key, audio)
                 return audio, False
@@ -4605,6 +4608,8 @@ def run_dub_main():
             _persist_dub_results(dub_results, dub_cfg)
             continue
 
+        # Use the best ElevenLabs multilingual model available on the plan for the target language.
+        dub_model = elevenlabs_best_model(lang)
         # synthesize per segment (parallel, 3-4 at a time)
         step(base_prog + 2, f'Generating {lang_name} voice ({li+1}/{total_langs})', 'rendering')
         pieces = []
@@ -4616,7 +4621,7 @@ def run_dub_main():
         def synth_one(idx_seg):
             idx, seg = idx_seg
             text = str(seg.get('t') or '').strip()
-            audio_bytes, cached = synthesize_dub_segment(text, voice_id, model_id=DUB_ELEVEN_MODEL)
+            audio_bytes, cached = synthesize_dub_segment(text, voice_id, model_id=dub_model, language_code=lang)
             return idx, seg, text, audio_bytes, cached
 
         # First pass: synthesize all
@@ -4639,7 +4644,7 @@ def run_dub_main():
                             idx2 = idx
                             seg2 = translated[idx2]
                             text2 = str(seg2.get('t') or '').strip()
-                            audio_bytes2, cached2 = synthesize_dub_segment(text2, voice_id, model_id=DUB_ELEVEN_MODEL)
+                            audio_bytes2, cached2 = synthesize_dub_segment(text2, voice_id, model_id=dub_model, language_code=lang)
                             seg_results[idx2] = {'seg': seg2, 'text': text2, 'audio': audio_bytes2, 'cached': cached2}
                         except Exception as e2:
                             warnings.append(f'Segment {idx+1} failed: {safe_msg(e2)[:180]}')
@@ -4682,7 +4687,7 @@ def run_dub_main():
                 shorter = shorten_for_dub(text, lang, max_chars)
                 if shorter and shorter != text:
                     try:
-                        audio2, cached2 = synthesize_dub_segment(shorter, voice_id, model_id=DUB_ELEVEN_MODEL)
+                        audio2, cached2 = synthesize_dub_segment(shorter, voice_id, model_id=dub_model, language_code=lang)
                         src_mp3.write_bytes(audio2)
                         if cached2: cache_hits += 1
                         total_chars += len(shorter)
@@ -7065,10 +7070,13 @@ Source/topic facts:
 Scenes JSON:
 {json.dumps(items, ensure_ascii=False)[:12000]}
 '''
+    proofread_ok = False
     try:
         out = story_llm_json(prompt, 'You are a careful script proofreader for spoken narration. Reply with ONLY valid JSON.', tag='story-proofread')
         edited = {}
         raw_list = out.get('scenes') if isinstance(out, dict) else None
+        if isinstance(raw_list, list):
+            proofread_ok = True
         if not language and isinstance(out, dict):
             detected = normalize_lang_code(out.get('language_code') or out.get('language'))
             if detected:
@@ -7092,8 +7100,9 @@ Scenes JSON:
         log(f'story proofread pass updated {changed} scene narration(s)')
     except Exception as e:
         log('story proofread failed, keeping original narration: ' + safe_msg(e))
-    storyboard['proofread_signature'] = sig
-    storyboard['proofread_version'] = 2
+    if proofread_ok:
+        storyboard['proofread_signature'] = sig
+        storyboard['proofread_version'] = 2
     try:
         meta = dict(storyboard.get('meta') or {}) if isinstance(storyboard.get('meta'), dict) else {}
         if language:
