@@ -2,8 +2,8 @@
 
 import { useEffect, useState, useCallback, useRef } from 'react';
 import Link from 'next/link';
-import { upload } from '@vercel/blob/client';
 import { supabase } from '../lib/supabase';
+import { getStorageUsage, uploadSourceParts, SOURCE_PART_BYTES, STORAGE_LIMIT_BYTES } from '../lib/storage';
 import { THEMES, DEFAULT_THEME, getStoredTheme, applyTheme, THEME_KEY } from '../lib/theme';
 import { VoicePickerSheet } from './components/VoicePicker';
 import { CaptionFontPreviewBlock } from './components/CaptionPreview';
@@ -67,6 +67,9 @@ function friendlyErr(raw) {
   if (lower.includes('groq') && lower.includes('401')) return 'Transcription key is invalid. Check GROQ_API_KEY.';
   if (lower.includes('youtube blocked')) return 'YouTube blocked the cloud download. Use “Download on my phone” instead.';
   if (lower.includes('not signed in')) return 'Your session expired. Please sign in again.';
+  if (lower.includes('not enough storage')) return 'There is not enough storage to save this video. Free space in your Library and try again.';
+  if (lower.includes('could not check storage')) return 'Could not check storage right now. Please try again.';
+  if (lower.includes('old source') || lower.includes('suspended blob')) return 'This old source was stored in the suspended Blob store, please upload it again.';
   if (lower.includes('another job is already running')) return 'Another job is already running. Wait for it to finish, then retry.';
   if (lower.includes('missing groq_api_key')) return 'Missing GROQ_API_KEY in Vercel settings.';
   if (lower.includes('missing openrouter') || lower.includes('deepseek_api_key')) return 'Missing AI key in Vercel settings (OPENROUTER_API_KEY or DEEPSEEK_API_KEY).';
@@ -228,6 +231,7 @@ function Dashboard() {
   const [projects, setProjects] = useState([]);
   const [loading, setLoading] = useState(true);
   const [health, setHealth] = useState(null);
+  const [storageUsage, setStorageUsage] = useState(null);
   const [confirm, setConfirm] = useState(null); // {type, project}
   const [busyAction, setBusyAction] = useState(false);
   const { items: toasts, push: toast } = useToasts();
@@ -253,6 +257,9 @@ function Dashboard() {
       .select('*, jobs(*), clips(*)')
       .order('created_at', { ascending: false });
     if (!error) setProjects(data || []);
+    const { data: authData } = await supabase.auth.getUser();
+    const uid = authData?.user?.id || '';
+    setStorageUsage(await getStorageUsage(supabase, uid));
     setLoading(false);
   }, []);
 
@@ -271,13 +278,16 @@ function Dashboard() {
 
   const recent = projects.slice(0, 4);
   const activeCount = projects.filter((p) => !['done', 'failed', 'fetched'].includes(p.status)).length;
-  const storageBytes = projects.reduce((n, p) => n + (p.source_blob_url && p.source_size ? Number(p.source_size) : 0), 0);
+  const localBytes = projects.reduce((n, p) => n + (Array.isArray(p.source_parts) && p.source_parts.length && p.source_size ? Number(p.source_size) : 0), 0);
+  const storageBytes = storageUsage ? storageUsage.userBytes : localBytes;
+  const storageLimitBytes = storageUsage ? storageUsage.limitBytes : STORAGE_LIMIT_BYTES;
 
   async function retryProject(p) {
     try {
       const lastJob = [...(p.jobs || [])].sort((a,b)=> (a.created_at < b.created_at ? 1 : -1))[0];
       const isStory = p.source_type === 'idea' || p?.options?.outputType === 'story' || lastJob?.type === 'story';
-      let stage = (lastJob && lastJob.type === 'fetch') ? 'fetch' : (!p.source_blob_url ? 'fetch' : 'generate');
+      const hasSource = Array.isArray(p.source_parts) && p.source_parts.length > 0;
+      let stage = (lastJob && lastJob.type === 'fetch') ? 'fetch' : (!hasSource ? 'fetch' : 'generate');
       if (isStory) {
         const st = p.status;
         const jstage = String(lastJob?.stage || '').toLowerCase();
@@ -312,7 +322,7 @@ function Dashboard() {
         toast(`Deleted ${r.deleted || 0} failed project(s)`, 'success');
       } else if (confirm.type === 'free_space') {
         // Free space for all projects that have stored source
-        const targets = projects.filter((p) => p.source_blob_url);
+        const targets = projects.filter((p) => Array.isArray(p.source_parts) && p.source_parts.length);
         for (const p of targets) {
           await authedPost('/api/delete', { projectId: p.id, action: 'free_space' });
         }
@@ -359,9 +369,9 @@ function Dashboard() {
         )}
 
         {tab === 'home' && <HomeTab projects={recent} all={projects} loading={loading} onNew={() => goTab('new')} onSeeAll={() => goTab('library')} onDelete={(p) => setConfirm({ type: 'delete_project', project: p })} onRetry={retryProject} />}
-        {tab === 'new' && <NewProjectTab toast={toast} onBack={() => backOne(() => setTab('home'))} onCreated={() => { goTab('library'); load(); }} onGoLibrary={() => goTab('library')} />}
-        {tab === 'library' && <LibraryTab projects={projects} loading={loading} onBack={() => backOne(() => setTab('home'))} onNew={() => goTab('new')} onDelete={(p) => setConfirm({ type: 'delete_project', project: p })} onDeleteFailed={() => setConfirm({ type: 'delete_failed' })} onFreeSpace={() => setConfirm({ type: 'free_space' })} storageBytes={storageBytes} onRetry={retryProject} />}
-        {tab === 'account' && <AccountTab projects={projects} storageBytes={storageBytes} onBack={() => backOne(() => setTab('home'))} onSignOut={() => setConfirm({ type: 'sign_out' })} />}
+        {tab === 'new' && <NewProjectTab toast={toast} projects={projects} storageBytes={storageBytes} storageLimitBytes={storageLimitBytes} onFreeSpace={() => setConfirm({ type: 'free_space' })} onBack={() => backOne(() => setTab('home'))} onCreated={() => { goTab('library'); load(); }} onGoLibrary={() => goTab('library')} />}
+        {tab === 'library' && <LibraryTab projects={projects} loading={loading} onBack={() => backOne(() => setTab('home'))} onNew={() => goTab('new')} onDelete={(p) => setConfirm({ type: 'delete_project', project: p })} onDeleteFailed={() => setConfirm({ type: 'delete_failed' })} onFreeSpace={() => setConfirm({ type: 'free_space' })} storageBytes={storageBytes} storageLimitBytes={storageLimitBytes} onRetry={retryProject} />}
+        {tab === 'account' && <AccountTab projects={projects} storageBytes={storageBytes} storageLimitBytes={storageLimitBytes} onFreeSpace={() => setConfirm({ type: 'free_space' })} onBack={() => backOne(() => setTab('home'))} onSignOut={() => setConfirm({ type: 'sign_out' })} />}
 
       </main>
 
@@ -372,7 +382,7 @@ function Dashboard() {
         <ConfirmSheet title='Delete all failed projects?' body='This will delete every failed project, including their clips and stored source videos.' confirmLabel='Delete failed' danger busy={busyAction} onConfirm={doConfirm} onCancel={() => !busyAction && setConfirm(null)} />
       )}
       {confirm && confirm.type === 'free_space' && (
-        <ConfirmSheet title='Free stored source videos?' body='This will delete stored source videos from Blob for your projects (keeps generated clips). You will need to fetch/upload again to re-generate.' confirmLabel='Free space' busy={busyAction} onConfirm={doConfirm} onCancel={() => !busyAction && setConfirm(null)} />
+        <ConfirmSheet title='Free stored source videos?' body='This deletes the stored source video parts from Supabase Storage for your projects (keeps generated clips and the transcript). You will need to fetch/upload again to re-generate.' confirmLabel='Free space' busy={busyAction} onConfirm={doConfirm} onCancel={() => !busyAction && setConfirm(null)} />
       )}
       {confirm && confirm.type === 'sign_out' && (
         <ConfirmSheet title='Sign out?' body='You will need to sign in again to access your projects.' confirmLabel='Sign out' busy={busyAction} onConfirm={doConfirm} onCancel={() => !busyAction && setConfirm(null)} />
@@ -524,10 +534,11 @@ function HomeTab({ projects, all, loading, onNew, onSeeAll, onDelete, onRetry })
   );
 }
 
-function LibraryTab({ projects, loading, onBack, onNew, onDelete, onDeleteFailed, onFreeSpace, storageBytes, onRetry }) {
+function LibraryTab({ projects, loading, onBack, onNew, onDelete, onDeleteFailed, onFreeSpace, storageBytes, storageLimitBytes, onRetry }) {
   const failed = projects.filter((p) => p.status === 'failed').length;
   const used = Number(storageBytes || 0);
-  const warn = used > 800 * 1024 * 1024;
+  const limit = Number(storageLimitBytes || STORAGE_LIMIT_BYTES);
+  const warn = used >= 900 * 1024 * 1024 || used > limit * 0.9;
   return (
     <>
       <button type='button' className='back-btn' onClick={onBack}>← Back</button>
@@ -543,14 +554,14 @@ function LibraryTab({ projects, loading, onBack, onNew, onDelete, onDeleteFailed
         <div style={{ display: 'flex', justifyContent: 'space-between', gap: 12, alignItems: 'center', flexWrap: 'wrap' }}>
           <div>
             <div style={{ fontWeight: 700 }}>Storage</div>
-            <div className='muted' style={{ fontSize: 13 }}>{fmtBytes(used) || '0 MB'} stored in Vercel Blob sources{warn ? ' · over 800 MB, consider freeing space' : ''}</div>
+            <div className='muted' style={{ fontSize: 13 }}>{fmtBytes(used)} of {fmtBytes(limit)} used in Supabase Storage</div>
           </div>
           <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
             {onFreeSpace && <button className='btn ghost small' onClick={onFreeSpace}>Free space</button>}
             {failed > 0 && <button className='btn ghost small' onClick={onDeleteFailed}>Delete all failed ({failed})</button>}
           </div>
         </div>
-        {warn && <p className='warn' style={{ marginTop: 10, marginBottom: 0 }}>You are using more than 800 MB of Blob storage. Free space to avoid hitting limits.</p>}
+        {warn && <p className='warn' style={{ marginTop: 10, marginBottom: 0 }}>Storage is almost full. Free source videos to avoid upload failures.</p>}
       </div>
 
       {loading ? <SkeletonGrid n={6} /> :
@@ -559,7 +570,7 @@ function LibraryTab({ projects, loading, onBack, onNew, onDelete, onDeleteFailed
     </>
   );
 }
-function AccountTab({ projects, storageBytes, onBack, onSignOut }) {
+function AccountTab({ projects, storageBytes, storageLimitBytes, onFreeSpace, onBack, onSignOut }) {
   const [email, setEmail] = useState('');
   const [theme, setTheme] = useState(DEFAULT_THEME);
   const [health, setHealth] = useState(null);
@@ -623,6 +634,14 @@ function AccountTab({ projects, storageBytes, onBack, onSignOut }) {
             <div className='tiny'>Storage used</div>
             <div style={{ fontSize: 24, fontWeight: 900, marginTop: 4 }}>{fmtBytes(storageBytes) || '0 MB'}</div>
           </div>
+        </div>
+        <div style={{ marginTop: 14 }}>
+          <div style={{ display: 'flex', justifyContent: 'space-between', gap: 10, alignItems: 'center', flexWrap: 'wrap' }}>
+            <div className='muted' style={{ fontSize: 13 }}>Supabase Storage: <b>{fmtBytes(storageBytes) || '0 MB'}</b> of {fmtBytes(storageLimitBytes || STORAGE_LIMIT_BYTES)} used</div>
+            {onFreeSpace && <button className='btn ghost small' onClick={onFreeSpace}>Free space</button>}
+          </div>
+          <div className='bar' style={{ marginTop: 8 }}><div style={{ width: Math.min(100, Math.round((Number(storageBytes || 0) / Math.max(1, Number(storageLimitBytes || STORAGE_LIMIT_BYTES))) * 100)) + '%' }} /></div>
+          <p className='tiny' style={{ marginTop: 6, marginBottom: 0 }}>New uploads are blocked once you pass 900 MB. Free space deletes only stored source videos.</p>
         </div>
         {failed > 0 && <p className='warn' style={{ marginTop: 12, marginBottom: 0 }}>{failed} failed project{failed === 1 ? '' : 's'} — you can retry them from the Library.</p>}
       </div>
@@ -775,40 +794,73 @@ async function resolveSourceInput(source) {
   const ytRe = /^https?:\/\/(www\.)?(youtube\.com\/(watch\?v=|shorts\/|embed\/)|youtu\.be\/)/i;
   if (tab === 'upload') {
     if (!s.file) throw new Error('Pick a video file first.');
-    const { data: { session } } = await supabase.auth.getSession();
-    if (!session) throw new Error('You are not signed in.');
-    const safe = s.file.name.replace(/[^a-zA-Z0-9._-]/g, '_');
-    const blob = await upload('videos/' + safe, s.file, {
-      access: 'public',
-      handleUploadUrl: '/api/blob',
-      clientPayload: session.access_token,
-      multipart: true,
-    });
-    return { type: 'upload', url: blob.url, blobUrl: blob.url, title: s.file.name, quality: s.quality || '1080' };
+    if (!s.file.size) throw new Error('This file is empty.');
+    return { type: 'upload', url: null, file: s.file, title: s.file.name, quality: s.quality || '1080' };
   }
   if (tab === 'link') {
     const v = (s.link || '').trim();
     if (!/^https?:\/\//i.test(v)) throw new Error('Paste a valid video link.');
-    return { type: ytRe.test(v) ? 'youtube' : 'url', url: v, blobUrl: '', title: v, quality: s.quality || '1080' };
+    return { type: ytRe.test(v) ? 'youtube' : 'url', url: v, title: v, quality: s.quality || '1080' };
   }
   const v = (s.yt || '').trim();
   if (!ytRe.test(v)) throw new Error('Paste a valid YouTube link (youtube.com or youtu.be).');
-  return { type: 'youtube', url: v, blobUrl: '', title: v, quality: s.quality || '1080' };
+  return { type: 'youtube', url: v, title: v, quality: s.quality || '1080' };
 }
 
-async function createVideoProject({ source, clipLength, options, outputFormats }) {
+async function createVideoProject({ source, clipLength, options, outputFormats, keepSource, existingProjectId, onUploadProgress }) {
   const r = await resolveSourceInput(source);
-  const { data: p, error } = await supabase.from('projects').insert({
-    source_type: r.type,
-    source_url: r.url,
-    title: r.title,
-    clip_length: clipLength || '30-60',
-    quality: String(r.quality || '1080'),
-    options,
-    output_formats: outputFormats || ['9:16'],
-    ...(r.blobUrl ? { source_blob_url: r.blobUrl } : {}),
-  }).select().single();
-  if (error) throw error;
+  let session = null;
+  if (r.file) {
+    const got = await supabase.auth.getSession();
+    session = got.data?.session || null;
+    if (!session) throw new Error('You are not signed in.');
+  }
+  let p = null;
+  if (existingProjectId) {
+    const { data: existing } = await supabase.from('projects').select('*').eq('id', existingProjectId).maybeSingle();
+    p = existing || null;
+  }
+  if (!p) {
+    const { data, error } = await supabase.from('projects').insert({
+      source_type: r.type,
+      source_url: r.url,
+      title: r.title,
+      clip_length: clipLength || '30-60',
+      quality: String(r.quality || '1080'),
+      options,
+      output_formats: outputFormats || ['9:16'],
+      source_size: r.file ? r.file.size : null,
+      keep_source: keepSource !== false,
+      status: 'queued',
+    }).select().single();
+    if (error) throw error;
+    p = data;
+  }
+
+  if (r.file) {
+    try {
+      const up = await uploadSourceParts({
+        client: supabase,
+        session,
+        projectId: p.id,
+        file: r.file,
+        onProgress: onUploadProgress,
+      });
+      const { error: upErr } = await supabase.from('projects').update({
+        source_parts: up.parts,
+        source_size: up.size,
+        status: 'fetched',
+        error: null,
+      }).eq('id', p.id);
+      if (upErr) throw upErr;
+    } catch (e) {
+      // Keep the same project so pressing Start again resumes and skips parts already uploaded.
+      try { await supabase.from('projects').update({ status: 'failed', error: (e && e.message) || String(e) }).eq('id', p.id); } catch {}
+      if (e && typeof e === 'object') e.projectId = p.id;
+      throw e;
+    }
+  }
+
   const { data: j, error: e2 } = await supabase.from('jobs').insert({ project_id: p.id, type: 'fetch' }).select().single();
   if (e2) throw e2;
   await startJob(p.id, j.id, 'fetch');
@@ -858,6 +910,7 @@ function VideoModeCard({ mode, toast, voices, voicesLoading, voicesError, onRetr
   const [source, setSource] = useState(emptySource());
   const [clipLen, setClipLen] = useState('30-60');
   const [maxClips, setMaxClips] = useState(5);
+  const [keepSource, setKeepSource] = useState(true);
   const [format, setFormat] = useState('9:16');
   const [captionSize, setCaptionSize] = useState('large');
   const [captionFont, setCaptionFont] = useState('anton');
@@ -880,7 +933,9 @@ function VideoModeCard({ mode, toast, voices, voicesLoading, voicesError, onRetr
   const [rights, setRights] = useState(false);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState('');
+  const [uploadProgress, setUploadProgress] = useState(null);
   const [sheet, setSheet] = useState(null);
+  const pendingUploadRef = useRef(null);
 
   const needsRights = mode === 'story';
   const meta = {
@@ -892,12 +947,12 @@ function VideoModeCard({ mode, toast, voices, voicesLoading, voicesError, onRetr
   }[mode];
 
   async function start() {
-    setBusy(true); setError('');
+    setBusy(true); setError(''); setUploadProgress(null);
     try {
       const base = {
         jumpCuts: false, hookOverlay: mode === 'post' ? false : true, smartReframe: true,
         captionStyle: 'bold', captionFont: normalizeCaptionFont(captionFont), language: 'auto', captionLanguage: 'original', copyLanguage: mode === 'post' ? copyLang : 'same',
-        outputType: 'shorts', captionSize,
+        outputType: 'shorts', outputMode: 'single', captionSize,
         voiceover: { enabled: false, mode: 'auto', voiceId: '', voiceName: '', mix: 'duck', volume: 0.9, language: 'same', gender: 'all' },
       };
       let options = base;
@@ -931,12 +986,26 @@ function VideoModeCard({ mode, toast, voices, voicesLoading, voicesError, onRetr
         };
         outputFormats = [storyFormat || '9:16'];
       }
-      const p = await createVideoProject({ source, clipLength: clipLen, options, outputFormats });
+      const srcKey = (source.tab === 'upload' && source.file) ? `${source.file.name}:${source.file.size}:${source.file.lastModified}` : '';
+      const pending = pendingUploadRef.current && pendingUploadRef.current.key === srcKey ? pendingUploadRef.current.id : null;
+      const p = await createVideoProject({
+        source,
+        clipLength: clipLen,
+        options,
+        outputFormats,
+        keepSource,
+        existingProjectId: pending,
+        onUploadProgress: (p) => setUploadProgress(p),
+      });
+      pendingUploadRef.current = null;
       toast('Project created. Starting automatically...', 'success');
       if (onDone) onDone(p);
       window.location.href = '/project/' + p.id;
     } catch (e) {
       const m = (e && e.message) || String(e);
+      if (e && e.projectId && source.tab === 'upload' && source.file) {
+        pendingUploadRef.current = { id: e.projectId, key: `${source.file.name}:${source.file.size}:${source.file.lastModified}` };
+      }
       setError(friendlyErr(m));
     }
     setBusy(false);
@@ -1017,7 +1086,9 @@ function VideoModeCard({ mode, toast, voices, voicesLoading, voicesError, onRetr
             <OptionRow label='AI voiceover' value={voiceEnabled ? 'On' : 'Off'} onClick={() => setSheet({ title: 'AI voiceover', options: [[true, 'On'], [false, 'Off']], value: voiceEnabled, onSelect: (v) => setVoiceEnabled(!!v) })} />
             {voiceEnabled && <OptionRow label='Voice' value={voiceLabel} onClick={openVoiceSheet} />}
           </>}
+          <OptionRow label='Keep source for re-runs' value={keepSource ? 'On' : 'Off'} onClick={() => setSheet({ title: 'Keep source for re-runs', options: [[true, 'On'], [false, 'Off']], value: keepSource, onSelect: (v) => setKeepSource(!!v) })} />
         </div>
+        <p className='tiny' style={{ marginTop: 6, marginBottom: 0 }}>{keepSource ? 'Stored source parts stay after generation so you can re-run with new options. Free space can remove them later.' : 'Stored source parts are deleted automatically after a successful generation.'}</p>
 
         {mode !== 'post' && (mode !== 'story' || storyCaptions) && (
           <div style={{ marginTop: 12 }}>
@@ -1041,8 +1112,17 @@ function VideoModeCard({ mode, toast, voices, voicesLoading, voicesError, onRetr
           <p className='tiny' style={{ marginTop: 6, marginBottom: 0, color: '#f6c36a' }}>Illustrated slideshow-style video with motion (not full animation). Add a new angle or real value to each remix.</p>
         </>}
 
+        {uploadProgress && (
+          <div style={{ marginTop: 10 }}>
+            <div className='bar'><div style={{ width: (uploadProgress.percent ?? uploadProgress.partPercent ?? 0) + '%' }} /></div>
+            <div className='muted' style={{ fontSize: 12, marginTop: 4 }}>
+              Uploading part {uploadProgress.part} of {uploadProgress.parts} ({uploadProgress.percent ?? uploadProgress.partPercent ?? 0}%)
+              {uploadProgress.resumed ? ' · resumed already-uploaded part' : ''}
+            </div>
+          </div>
+        )}
         {error && <p className='err' style={{ marginTop: 8, marginBottom: 0 }}>{error}</p>}
-        <button className='btn block' style={{ marginTop: 12 }} onClick={start} disabled={busy || (needsRights && !rights)}>{busy ? 'Starting...' : 'Start'}</button>
+        <button className='btn block' style={{ marginTop: 12 }} onClick={start} disabled={busy || (needsRights && !rights)}>{busy ? (uploadProgress ? 'Uploading...' : 'Starting...') : 'Start'}</button>
       </div>
       <PickerSheet sheet={sheet} onClose={() => setSheet(null)} />
       <VoicePickerSheet
@@ -1230,7 +1310,7 @@ function IdeaVideoCard({ toast, usage, voices, voicesLoading, voicesError, onRet
   );
 }
 
-function NewProjectTab({ toast, onCreated, onGoLibrary, onBack }) {
+function NewProjectTab({ toast, projects = [], storageBytes, storageLimitBytes, onFreeSpace, onCreated, onGoLibrary, onBack }) {
   const [voices, setVoices] = useState(() => getCachedVoiceList() || mergeVoices([]));
   const [voicesLoading, setVoicesLoading] = useState(false);
   const [voicesError, setVoicesError] = useState('');
@@ -1279,9 +1359,25 @@ function NewProjectTab({ toast, onCreated, onGoLibrary, onBack }) {
 
   useBackLayer(selectedMode !== null, closeScreen, { meta: { cfMode: selectedMode || '' } });
 
+  const storageUsed = Number(storageBytes || 0);
+  const storageLimit = Number(storageLimitBytes || STORAGE_LIMIT_BYTES);
+  const hasSources = (projects || []).some((p) => Array.isArray(p.source_parts) && p.source_parts.length);
   return (
     <>
       {selectedMode === null && <button type='button' className='back-btn' onClick={onBack}>← Back</button>}
+      {selectedMode === null && (
+        <div className='card' style={{ padding: 14, marginBottom: 14 }}>
+          <div style={{ display: 'flex', justifyContent: 'space-between', gap: 10, alignItems: 'center', flexWrap: 'wrap' }}>
+            <div>
+              <div style={{ fontWeight: 700 }}>Storage</div>
+              <div className='muted' style={{ fontSize: 13 }}>{fmtBytes(storageUsed) || '0 MB'} of {fmtBytes(storageLimit)} used in Supabase Storage</div>
+            </div>
+            {onFreeSpace && hasSources && <button className='btn ghost small' onClick={onFreeSpace}>Free space</button>}
+          </div>
+          <div className='bar' style={{ marginTop: 8 }}><div style={{ width: Math.min(100, Math.round((storageUsed / Math.max(1, storageLimit)) * 100)) + '%' }} /></div>
+          <p className='tiny' style={{ marginTop: 6, marginBottom: 0 }}>Uploads are blocked once storage passes 900 MB. Large videos are split into 32 MB parts automatically.</p>
+        </div>
+      )}
       <div className={selectedMode === null ? 'mode-grid' : ''}>
       <VideoModeCard mode='captions' toast={toast} voices={voices} voicesLoading={voicesLoading} voicesError={voicesError} onRetryVoices={() => loadVoices(true)} onDone={onCreated} selectedMode={selectedMode} onOpen={() => setSelectedMode('captions')} onBack={closeScreen} />
       <VideoModeCard mode='post' toast={toast} voices={voices} voicesLoading={voicesLoading} voicesError={voicesError} onRetryVoices={() => loadVoices(true)} onDone={onCreated} selectedMode={selectedMode} onOpen={() => setSelectedMode('post')} onBack={closeScreen} />

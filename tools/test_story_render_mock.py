@@ -8,7 +8,7 @@ It verifies:
   - scene durations match measured narration and captions
   - resume after an interrupted render reuses finished scenes
   - long/custom chapter flow completes
-  - clip insert succeeds against the mock REST layer (including blob_url field)
+  - clip insert succeeds against the mock REST layer (Supabase output refs)
 """
 import base64
 import json
@@ -165,6 +165,21 @@ class Handler(BaseHTTPRequestHandler):
             return self._send(201, created if isinstance(payload, list) else created[0])
         if u.path.startswith('/storage/v1/object/clips/'):
             key = u.path[len('/storage/v1/object/clips/'):]
+            STATE['storage'][key] = body
+            return self._send(200, {'Key': key})
+        return self._send(404, {'error': 'not found'})
+
+    def do_PUT(self):
+        u = urlparse(self.path)
+        body = self._read_body()
+        prefix = '/storage/v1/object/'
+        if not u.path.startswith(prefix):
+            return self._send(404, {'error': 'not found'})
+        parts = u.path[len(prefix):].split('/', 1)
+        if len(parts) != 2:
+            return self._send(404, {'error': 'not found'})
+        bucket, key = parts[0], parts[1]
+        if bucket in ('clips', 'sources'):
             STATE['storage'][key] = body
             return self._send(200, {'Key': key})
         return self._send(404, {'error': 'not found'})
@@ -449,7 +464,8 @@ def main():
         assert len(clips) == 1, clips
         clip = clips[0]
         assert clip.get('status') == 'ready'
-        assert 'blob_url' in clip and 'public_url' in clip and 'storage_path' in clip
+        assert 'public_url' in clip and 'storage_path' in clip
+        assert 'blob_url' not in clip
         assert clip.get('duration', 0) > 0
         final_path = workdir / f'final_{pid}.mp4'
         # download final from mock public URL

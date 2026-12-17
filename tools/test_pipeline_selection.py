@@ -75,7 +75,6 @@ def main():
         pipeline.patch = lambda *a, **k: None
         pipeline.rest = lambda *a, **k: []
         pipeline.delete_rows = lambda *a, **k: None
-        pipeline.upload_to_blob = lambda *a, **k: {'url': 'http://example.invalid/blob.mp4'}
         pipeline.cfg.update({
             'projectId': 'test-project',
             'jobId': 'test-job',

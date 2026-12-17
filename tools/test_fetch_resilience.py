@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Tests for faster/resumable fetch: 1080p cap, parallel fragments, multipart upload, saved stages."""
+"""Tests for faster/resumable fetch: 1080p cap, parallel fragments, 32 MB source parts, saved stages."""
 import os
 import sys
 import tempfile
@@ -37,76 +37,55 @@ def main():
     finally:
         os.chdir(old_cwd)
 
-    # 3) upload_to_blob uses multipart (>=5MB parts) and retries once on part failure.
-    fake_calls = {'attempts': 0, 'parts': [], 'progress': []}
-
-    class FakeUpload:
-        def __init__(self, pathname):
-            self.pathname = pathname
-            self.parts = []
-            self.result_obj = None
-        def __enter__(self):
-            fake_calls['attempts'] += 1
-            self.attempt = fake_calls['attempts']
-            return self
-        def upload_part(self, chunk, content_length=None):
-            if self.attempt == 1:
-                raise RuntimeError('simulated transient part failure')
-            assert content_length == len(chunk)
-            self.parts.append(len(chunk))
-            if self.attempt == fake_calls['attempts']:
-                pass
-            fake_calls['parts'].append(len(chunk))
-            # publish result only after exit (mimic SDK)
-        @property
-        def result(self):
-            if self.result_obj is None:
-                raise RuntimeError('result available only after exit')
-            return self.result_obj
-        def __exit__(self, exc_type, exc, tb):
-            if exc_type is None:
-                self.result_obj = types.SimpleNamespace(url='https://blob.test/source.mp4', pathname=self.pathname)
-
-    class FakeBlobSync:
-        @staticmethod
-        def multipart_upload_blob(pathname, **kwargs):
-            return FakeUpload(pathname)
-        @staticmethod
-        def put_blob(pathname, data, **kwargs):
-            return types.SimpleNamespace(url='https://blob.test/' + pathname, pathname=pathname)
-
-    fake_vercel = types.ModuleType('vercel')
-    fake_blob_pkg = types.ModuleType('vercel.blob')
-    fake_blob_pkg.sync = FakeBlobSync
-    fake_vercel.blob = fake_blob_pkg
-    old_modules = {k: sys.modules.get(k) for k in ('vercel', 'vercel.blob')}
-    sys.modules['vercel'] = fake_vercel
-    sys.modules['vercel.blob'] = fake_blob_pkg
-    old_token = pipeline.cfg.get('blobToken')
-    pipeline.cfg['blobToken'] = 'test-token'
+    # 3) source parts are 32 MB, upload to the private 'sources' bucket, and join back byte-for-byte.
+    tmp2 = Path(tempfile.mkdtemp(prefix='clipflix-parts-test-'))
+    old_cwd2 = os.getcwd()
+    os.chdir(tmp2)
     try:
-        big = tmp / 'big.mp4'
-        big.write_bytes(b'x' * (6 * 1024 * 1024))
-        source_before = big.read_bytes()
-        res = pipeline.upload_to_blob(str(big), 'sources/u/p/source.mp4', progress_cb=lambda p, t, n: fake_calls['progress'].append((p, t, n)))
-        assert res['url'].startswith('https://blob.test/'), res
-        assert fake_calls['attempts'] == 2, fake_calls
-        assert len(fake_calls['parts']) == 2, fake_calls['parts']
-        assert sum(fake_calls['parts']) == len(source_before), fake_calls['parts']
-        assert len(fake_calls['progress']) == 2, fake_calls['progress']
-        print('PASS multipart upload with retry + progress')
-    finally:
-        pipeline.cfg['blobToken'] = old_token
-        for k, v in old_modules.items():
-            if v is None:
-                sys.modules.pop(k, None)
-            else:
-                sys.modules[k] = v
+        big = tmp2 / 'big.bin'
+        payload = bytes(range(256)) * (33 * 1024 * 1024 // 256)  # 33 MB -> 2 parts
+        big.write_bytes(payload)
+        parts = pipeline.split_local_file(str(big))
+        assert len(parts) == 2, [p['size'] for p in parts]
+        assert parts[0]['size'] == pipeline.SOURCE_PART_BYTES, parts[0]['size']
+        joined = tmp2 / 'joined.bin'
+        pipeline.join_local_parts(parts, str(joined))
+        assert joined.read_bytes() == payload
+        assert pipeline.SOURCE_PART_BYTES == 32 * 1024 * 1024
+        puts = []
+        old_put = pipeline.storage_put
+        pipeline.cfg.update({'userId': 'u1', 'supabaseUrl': 'http://example.invalid', 'supabaseKey': 'k', 'jwt': 'j'})
+        pipeline.storage_put = lambda local, path, content_type='application/octet-stream', **kw: puts.append((path, kw.get('bucket'), os.path.getsize(local))) or {'path': path}
+        try:
+            up = pipeline.upload_source_parts(parts, 'p1')
+            assert len(up['parts']) == 2 and up['size'] == len(payload), up
+            assert up['parts'][0]['path'] == 'u1/p1/part-0001', up
+            assert up['parts'][0]['size'] == pipeline.SOURCE_PART_BYTES
+            assert all(kw[1] == 'sources' for kw in puts), puts
+        finally:
+            pipeline.storage_put = old_put
+        print('PASS 32 MB source parts upload to private sources bucket + exact join')
 
-    # 4) fetch_main resumes from saved downloaded stage and skips download; marks done and clears snapshot.
+        # Missing part fails early with a clear message.
+        old_dl = pipeline.storage_download
+        pipeline.storage_download = lambda *a, **k: (_ for _ in ()).throw(RuntimeError('HTTP 404'))
+        try:
+            try:
+                pipeline.download_source_to_local(up['parts'], 'joined2.bin')
+                raise AssertionError('missing part must fail')
+            except RuntimeError as e:
+                assert 'stored source part is missing' in str(e).lower(), e
+        finally:
+            pipeline.storage_download = old_dl
+        print('PASS missing source part fails early with clear message')
+    finally:
+        os.chdir(old_cwd2)
+
+    # 4) fetch_main resumes from saved downloaded stage and skips download; stores source_parts.
     patches = []
     old_rest, old_patch = pipeline.rest, pipeline.patch
-    old_download, old_upload, old_probe = pipeline.download_youtube, pipeline.upload_to_blob, pipeline.probe_video
+    old_download, old_upload, old_probe = pipeline.download_youtube, pipeline.upload_source_parts, pipeline.probe_video
+    old_budget = pipeline.ensure_storage_budget
     try:
         os.chdir(tmp)
         (tmp / 'source.mp4').write_bytes(b'complete-video')
@@ -124,7 +103,10 @@ def main():
         pipeline.patch = fake_patch
         pipeline.download_youtube = lambda: (_ for _ in ()).throw(AssertionError('download must not be called on resume'))
         pipeline.probe_video = lambda path: {'duration': 1200.0, 'width': 1920, 'height': 1080}
-        pipeline.upload_to_blob = lambda *a, **k: {'url': 'https://blob.test/source.mp4', 'pathname': 'sources/u/p/source.mp4'}
+        pipeline.ensure_storage_budget = lambda *a, **k: None
+        pipeline.upload_source_parts = lambda parts, project_id, **k: {'parts': [
+            {'path': f'u1/{project_id}/part-{i+1:04d}', 'size': p['size']} for i, p in enumerate(parts)
+        ], 'size': sum(p['size'] for p in parts)}
         pipeline.cfg.update({
             'projectId': 'p1', 'jobId': 'j1', 'userId': 'u1', 'sourceType': 'youtube',
             'sourceUrl': 'https://youtube.com/watch?v=x', 'options': state['options'],
@@ -136,11 +118,13 @@ def main():
         fs = fetched['options']['fetchState']
         assert fs['stage'] == 'done', fs
         assert 'snapshotId' not in fs, fs
-        assert fetched['source_blob_url'] == 'https://blob.test/source.mp4', fetched
-        print('PASS fetch resumes from downloaded stage saved by snapshot')
+        assert fetched.get('source_parts'), fetched
+        assert 'source_blob_url' not in fetched, fetched
+        print('PASS fetch resumes from downloaded stage saved by snapshot (source_parts)')
     finally:
         pipeline.rest, pipeline.patch = old_rest, old_patch
-        pipeline.download_youtube, pipeline.upload_to_blob, pipeline.probe_video = old_download, old_upload, old_probe
+        pipeline.download_youtube, pipeline.upload_source_parts, pipeline.probe_video = old_download, old_upload, old_probe
+        pipeline.ensure_storage_budget = old_budget
         os.chdir(old_cwd)
 
     # 5) Self-stop SIGTERM must not overwrite the real result/error.

@@ -50,8 +50,10 @@ export async function POST(req) {
   let { data: project } = await sb.from('projects').select('*').eq('id', projectId).maybeSingle();
   if (!project) return Response.json({ error: 'Project not found' }, { status: 404 });
 
+  const hasSource = Array.isArray(project.source_parts) && project.source_parts.length > 0;
+  const legacyBlobSource = !hasSource && !!project.source_blob_url && /blob\.vercel-storage\.com/i.test(String(project.source_blob_url));
   const storyStages = new Set(['story_script','story_images','story_voice','story_render','story_full']);
-  const requestedStage = storyStages.has(stage) ? stage : (stage === 'generate' ? 'generate' : (stage === 'fetch' ? 'fetch' : (project.source_blob_url ? 'generate' : 'fetch')));
+  const requestedStage = storyStages.has(stage) ? stage : (stage === 'generate' ? 'generate' : (stage === 'fetch' ? 'fetch' : (hasSource ? 'generate' : 'fetch')));
   const jobType = requestedStage === 'fetch' ? 'fetch' : (storyStages.has(requestedStage) ? 'story' : 'process_video');
 
   // Only one healthy running job per user at a time. Never stop/kill a healthy
@@ -104,6 +106,10 @@ export async function POST(req) {
     return Response.json({ error: message }, { status });
   }
 
+  if (legacyBlobSource) {
+    return fail('This old source was stored in the suspended Blob store, please upload it again.');
+  }
+
   const { data: st } = await sb.from('settings').select('*').eq('user_id', user.id).maybeSingle();
 
   const groqKey = process.env.GROQ_API_KEY || (st && st.groq_key) || '';
@@ -121,13 +127,14 @@ export async function POST(req) {
   // Re-read project to pick up any updates (ai_query/options/formats) saved just before start
   const { data: freshProject } = await sb.from('projects').select('*').eq('id', projectId).maybeSingle();
   if (freshProject) project = freshProject;
+  const sourceReady = Array.isArray(project.source_parts) && project.source_parts.length > 0;
 
   const options = (project && project.options && typeof project.options === 'object') ? project.options : {};
   const maxClips = Number(options.maxClips || (st && st.max_clips) || 5);
   const voiceoverOnly = !!(options && options.voiceoverOnly);
 
   if (requestedStage === 'generate') {
-    if (!voiceoverOnly && !project.source_blob_url && !project.source_url) {
+    if (!sourceReady) {
       return fail('Fetch the video first before generating clips.');
     }
   }
@@ -260,6 +267,9 @@ export async function POST(req) {
       userId: user.id,
       sourceUrl: project.source_url,
       sourceBlobUrl: project.source_blob_url || '',
+      sourceParts: Array.isArray(project.source_parts) ? project.source_parts : [],
+      sourceSize: Number(project.source_size) || 0,
+      keepSource: project.keep_source !== false,
       sourceType: project.source_type,
       projectTitle: project.title || project.source_url || '',
       clipLen: project.clip_length || '30-60',
@@ -282,7 +292,6 @@ export async function POST(req) {
       fetchResume: !!usedResumeSnapshotId,
       ytCookies: process.env.YT_COOKIES || '',
       ytdlpProxy: process.env.YTDLP_PROXY || '',
-      blobToken: process.env.BLOB_READ_WRITE_TOKEN || '',
       cloudflareAccountId: process.env.CLOUDFLARE_ACCOUNT_ID || '',
       cloudflareApiToken: process.env.CLOUDFLARE_API_TOKEN || '',
       fontSha256,
@@ -318,7 +327,7 @@ export async function POST(req) {
       'set -e',
       'export PYTHONUNBUFFERED=1',
       'python3 -c "import sys; assert sys.version_info >= (3, 10), \\"Sandbox Python 3.10+ required\\""',
-      (usedResumeSnapshotId || snapshotId) ? 'echo "using snapshot"; python3 -m pip install -q fonttools Pillow "vercel==0.13.6" >>/tmp/pip.log 2>&1' : 'python3 -m pip install --upgrade pip >/tmp/pip.log 2>&1 && python3 -m pip install -r requirements.txt >>/tmp/pip.log 2>&1',
+      (usedResumeSnapshotId || snapshotId) ? 'echo "using snapshot"; python3 -m pip install -q fonttools Pillow >>/tmp/pip.log 2>&1' : 'python3 -m pip install --upgrade pip >/tmp/pip.log 2>&1 && python3 -m pip install -r requirements.txt >>/tmp/pip.log 2>&1',
       "python3 - <<'PY'",
       "import imageio_ffmpeg, json, os",
       "p=imageio_ffmpeg.get_ffmpeg_exe()",

@@ -6,7 +6,6 @@ import { spawnSync } from 'node:child_process';
 import readline from 'node:readline/promises';
 import { stdin as input, stdout as output } from 'node:process';
 import { createClient } from '@supabase/supabase-js';
-import { upload } from '@vercel/blob/client';
 
 function die(msg) {
   console.error('Error: ' + msg);
@@ -200,55 +199,84 @@ async function main() {
   const stat = fs.statSync(filePath);
   console.log('Downloaded: ' + fmtBytes(stat.size));
 
-  // Upload to Vercel Blob via client upload
-  console.log('Uploading to ClipFlix storage...');
-  const ext = path.extname(filePath).toLowerCase().replace('.', '') || 'mp4';
-  const contentType = ext === 'mp4' ? 'video/mp4' : ext === 'webm' ? 'video/webm' : 'video/mp4';
-  let body;
-  if (typeof fs.openAsBlob === 'function') {
-    body = await fs.openAsBlob(filePath, { type: contentType });
-  } else {
-    body = new Blob([fs.readFileSync(filePath)], { type: contentType });
-  }
-  const safeName = (title || 'video').replace(/[^a-zA-Z0-9._-]+/g, '_').slice(0, 80) || 'video';
-  const pathname = `videos/${safeName}.${ext}`;
-
-  const blob = await upload(pathname, body, {
-    access: 'public',
-    handleUploadUrl: cfg.appUrl.replace(/\/$/, '') + '/api/blob',
-    clientPayload: session.access_token,
-    multipart: true,
-    contentType,
-    onUploadProgress: ({ percentage, loaded, total }) => {
-      progressBar(percentage, loaded, total);
-    },
-  });
-  process.stdout.write('\n');
-  if (!blob?.url) die('Upload did not return a URL.');
-
-  // Refresh session for DB insert
+  // Create the project first so source parts can be stored under the user's project folder.
   const { data: sessionData } = await supabase.auth.getSession();
   const activeSession = sessionData?.session || session;
   const user = activeSession.user;
   if (!user) die('Not signed in.');
+  const userId = user.id;
 
   console.log('Creating project...');
   const { data: project, error: perr } = await supabase.from('projects').insert({
     source_type: 'upload',
-    source_url: blob.url,
-    source_blob_url: blob.url,
+    source_url: null,
     title,
     video_title: title,
     channel,
     thumbnail_url: thumbnail,
     duration_seconds: duration,
     source_size: stat.size,
-    status: 'fetched',
+    keep_source: true,
+    status: 'fetching',
     error: null,
   }).select('id').single();
   if (perr) die('Could not create project: ' + perr.message);
 
-  // cleanup
+  // Upload to Supabase Storage in 32 MB parts using supabase-js.
+  console.log('Uploading to ClipFlix storage...');
+  const PART_BYTES = 32 * 1024 * 1024;
+  const partCount = Math.ceil(stat.size / PART_BYTES);
+  const fd = fs.openSync(filePath, 'r');
+  const manifest = [];
+  let uploaded = 0;
+  try {
+    for (let i = 0; i < partCount; i++) {
+      const index = i + 1;
+      const start = i * PART_BYTES;
+      const len = Math.min(PART_BYTES, stat.size - start);
+      const buf = Buffer.allocUnsafe(len);
+      fs.readSync(fd, buf, 0, len, start);
+      const path = `${userId}/${project.id}/part-${String(index).padStart(4, '0')}`;
+      let lastErr = null;
+      let ok = false;
+      for (let attempt = 1; attempt <= 3; attempt++) {
+        const blob = new Blob([buf], { type: 'video/mp4' });
+        const { error: upErr } = await supabase.storage.from('sources').upload(path, blob, {
+          upsert: true,
+          contentType: 'video/mp4',
+          cacheControl: '3600',
+        });
+        if (!upErr) { ok = true; break; }
+        lastErr = upErr;
+        console.error(`\nPart ${index}/${partCount} attempt ${attempt} failed: ${upErr.message || upErr}`);
+        if (attempt < 3) await new Promise((r) => setTimeout(r, 700 * attempt));
+      }
+      if (!ok) {
+        try { await supabase.from('projects').delete().eq('id', project.id); } catch {}
+        die(`Could not upload part ${index}/${partCount}: ${lastErr?.message || lastErr || 'unknown error'}`);
+      }
+      manifest.push({ path, size: len });
+      uploaded += len;
+      progressBar((uploaded / stat.size) * 100, uploaded, stat.size);
+    }
+  } finally {
+    fs.closeSync(fd);
+  }
+  process.stdout.write('\n');
+
+  console.log('Saving source parts...');
+  const { error: updateErr } = await supabase.from('projects').update({
+    source_parts: manifest,
+    source_size: stat.size,
+    status: 'fetched',
+    error: null,
+  }).eq('id', project.id);
+  if (updateErr) {
+    try { await supabase.from('projects').delete().eq('id', project.id); } catch {}
+    die('Could not save source parts: ' + updateErr.message);
+  }
+
+  // cleanup local temp file
   try { fs.unlinkSync(filePath); } catch {}
 
   const projectUrl = cfg.appUrl.replace(/\/$/, '') + '/project/' + project.id;

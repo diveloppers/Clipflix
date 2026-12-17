@@ -10,6 +10,7 @@ import { CaptionFontPreviewBlock } from '../../components/CaptionPreview';
 import { CAPTION_FONT_OPTIONS, normalizeCaptionFont } from '../../../lib/captionFonts';
 import { mergeVoices, getCachedVoiceList, fetchVoicesWithRetry, normalizeGender } from '../../../lib/voices';
 import { useBackLayer } from '../../../lib/back';
+import { normalizeOutputRef, resolveOutputRefs, isUnavailableOutput } from '../../../lib/storage';
 
 const STORY_CF_MODELS = ['cloudflare-flux-2-klein-4b', 'cloudflare-flux-1-schnell'];
 const STORY_CF_MODEL = 'cloudflare-flux-2-klein-4b';
@@ -173,6 +174,8 @@ export default function ProjectPage() {
   const [dubVoices, setDubVoices] = useState({});
   const [dubOriginalAudio, setDubOriginalAudio] = useState('keep');
   const [dubBurnCaptions, setDubBurnCaptions] = useState(false);
+  const [keepSource, setKeepSource] = useState(true);
+  const [outputMode, setOutputMode] = useState('single');
 
   useBackLayer(!!confirmAction, () => { if (!busy) setConfirmAction(null); });
 
@@ -221,6 +224,7 @@ export default function ProjectPage() {
     if (data && hydratedProjectIdRef.current !== data.id) {
       hydratedProjectIdRef.current = data.id;
       setGenQuality(String(data.quality || '1080'));
+      setKeepSource(data.keep_source !== false);
       setGenLen(data.clip_length || '30-60');
       setGenQuery(data.ai_query || '');
       setGenFormats(Array.isArray(data.output_formats) && data.output_formats.length ? data.output_formats : ['9:16']);
@@ -238,6 +242,7 @@ export default function ProjectPage() {
       if (o.outputType === 'long_cut') setGenFormats(['16:9']);
       if (o.longLength) setGenLongLength(o.longLength);
       if (o.longMode) setGenLongMode(o.longMode);
+      if (o.outputMode === 'parts' || o.outputMode === 'single') setOutputMode(o.outputMode);
       if (o.maxClips) setGenMax(Number(o.maxClips));
       if (o.captionSize) setGenCaptionSize(o.captionSize);
       if (typeof o.captions === 'boolean') setGenCaptions(o.captions);
@@ -353,7 +358,7 @@ export default function ProjectPage() {
           quality: String(genQuality),
           ai_query: genQuery.trim() || null,
           output_formats: formatsToSave,
-          options: { jumpCuts: genJumpCuts, hookOverlay: genHookOverlay, smartReframe: genSmartReframe, captionStyle: genCaptionStyle, captionFont: normalizeCaptionFont(genCaptionFont), language: genLanguage, captionLanguage: genCaptionLang, copyLanguage: genCopyLang, outputType: genOutputType, longLength: genLongLength, longMode: genLongMode, maxClips: Number(genMax) || 5, captionSize: genCaptionSize, captions: genCaptions, voiceover: { ...genVoiceover, selectedVoiceId: undefined, selectedVoiceName: undefined, reason: undefined }, voiceoverOnly, dub: { ...(project?.options?.dub || {}), ...dubCfg } },
+          options: { jumpCuts: genJumpCuts, hookOverlay: genHookOverlay, smartReframe: genSmartReframe, captionStyle: genCaptionStyle, captionFont: normalizeCaptionFont(genCaptionFont), language: genLanguage, captionLanguage: genCaptionLang, copyLanguage: genCopyLang, outputType: genOutputType, longLength: genLongLength, longMode: genLongMode, outputMode, maxClips: Number(genMax) || 5, captionSize: genCaptionSize, captions: genCaptions, voiceover: { ...genVoiceover, selectedVoiceId: undefined, selectedVoiceName: undefined, reason: undefined }, voiceoverOnly, dub: { ...(project?.options?.dub || {}), ...dubCfg } },
           error: null,
         }).eq('id', project.id);
       } else if (stage === 'story_script') {
@@ -382,7 +387,7 @@ export default function ProjectPage() {
           quality: String(genQuality),
           ai_query: genQuery.trim() || null,
           output_formats: [storyFormat || '9:16'],
-          options: { ...(project?.options || {}), outputType: 'story', language: genLanguage, captionSize: genCaptionSize, captionStyle: genCaptionStyle, captionFont: normalizeCaptionFont(genCaptionFont), hookOverlay: genHookOverlay, voiceover: { enabled: !!storyVoiceEnabled, mode: storyVoiceMode || 'auto', voiceId: storyVoiceMode === 'manual' ? (storyVoiceId || '') : '', voiceName: '', mix: 'replace', volume: 1.0, language: 'same', gender: storyVoiceGender || 'all' }, story: storyOpts },
+          options: { ...(project?.options || {}), outputType: 'story', outputMode, language: genLanguage, captionSize: genCaptionSize, captionStyle: genCaptionStyle, captionFont: normalizeCaptionFont(genCaptionFont), hookOverlay: genHookOverlay, voiceover: { enabled: !!storyVoiceEnabled, mode: storyVoiceMode || 'auto', voiceId: storyVoiceMode === 'manual' ? (storyVoiceId || '') : '', voiceName: '', mix: 'replace', volume: 1.0, language: 'same', gender: storyVoiceGender || 'all' }, story: storyOpts },
           error: null,
         }).eq('id', project.id);
       } else if (String(stage).startsWith('story_')) {
@@ -408,7 +413,7 @@ export default function ProjectPage() {
         };
         await supabase.from('projects').update({
           output_formats: [storyFormat || '9:16'],
-          options: { ...(project?.options || {}), outputType: 'story', language: genLanguage, captionSize: genCaptionSize, captionStyle: genCaptionStyle, captionFont: normalizeCaptionFont(genCaptionFont), hookOverlay: genHookOverlay, voiceover: { enabled: !!storyVoiceEnabled, mode: storyVoiceMode || 'auto', voiceId: storyVoiceMode === 'manual' ? (storyVoiceId || '') : '', voiceName: (project?.options?.voiceover?.voiceName || ''), mix: 'replace', volume: 1.0, language: 'same', gender: storyVoiceGender || 'all' }, story: storyOpts },
+          options: { ...(project?.options || {}), outputType: 'story', outputMode, language: genLanguage, captionSize: genCaptionSize, captionStyle: genCaptionStyle, captionFont: normalizeCaptionFont(genCaptionFont), hookOverlay: genHookOverlay, voiceover: { enabled: !!storyVoiceEnabled, mode: storyVoiceMode || 'auto', voiceId: storyVoiceMode === 'manual' ? (storyVoiceId || '') : '', voiceName: (project?.options?.voiceover?.voiceName || ''), mix: 'replace', volume: 1.0, language: 'same', gender: storyVoiceGender || 'all' }, story: storyOpts },
           error: null,
         }).eq('id', project.id);
       } else {
@@ -459,8 +464,9 @@ export default function ProjectPage() {
       }
       return startStage(stage);
     }
-    const stage = (lastJob && lastJob.type === 'fetch') ? 'fetch' : (!project.source_blob_url ? 'fetch' : 'generate');
-    if (stage === 'generate' && !project.source_blob_url && project.source_type !== 'idea') {
+    const hasParts = Array.isArray(project.source_parts) && project.source_parts.length > 0;
+    const stage = (lastJob && lastJob.type === 'fetch') ? 'fetch' : (!hasParts ? 'fetch' : 'generate');
+    if (stage === 'generate' && !hasParts && project.source_type !== 'idea') {
       return startStage('fetch');
     }
     return startStage(stage);
@@ -499,6 +505,18 @@ export default function ProjectPage() {
     setBusy(false);
   }
 
+  async function toggleKeepSource(next) {
+    setKeepSource(next);
+    try {
+      const { error } = await supabase.from('projects').update({ keep_source: !!next }).eq('id', project.id);
+      if (error) throw error;
+      showToast(next ? 'Source will be kept for re-runs.' : 'Source parts will be deleted after the next successful generation.');
+    } catch (e) {
+      setKeepSource(!next);
+      setErr((e && e.message) || String(e));
+    }
+  }
+
   function toggleGenFormat(f) {
     if (genOutputType === 'long_cut') return;
     setGenFormats((cur) => {
@@ -513,6 +531,8 @@ export default function ProjectPage() {
   const readyClips = clips.filter((c) => c.status === 'ready').length;
   const stuck = job && (job.status === 'queued' || (job.status === 'running' && Date.now() - new Date(job.updated_at).getTime() > 20 * 60 * 1000));
   const isFetched = project?.status === 'fetched';
+  const hasSourceParts = Array.isArray(project?.source_parts) && project.source_parts.length > 0;
+  const isLegacySource = !hasSourceParts && !!project?.source_blob_url;
   const resolution = (project?.source_width && project?.source_height) ? `${project.source_width}x${project.source_height}` : '';
   const chips = ['Funny moments', 'Key lessons', 'Emotional stories', 'Controversial takes', 'Best quotes', 'Beginner tips'];
   const formatOptions = [['9:16','9:16 Vertical'],['1:1','1:1 Square'],['4:5','4:5 Portrait'],['16:9','16:9 Landscape']];
@@ -584,11 +604,12 @@ export default function ProjectPage() {
               )}
               {err && <div className='err'><div>{friendlyErr(err)}</div><details style={{ marginTop: 6 }}><summary style={{ cursor: 'pointer', color: '#cfcfd6' }}>Show details</summary><div style={{ whiteSpace: 'pre-wrap', marginTop: 6, fontSize: 12, opacity: 0.9, wordBreak: 'break-word' }}>{String(err)}</div></details></div>}
               <div style={{ marginTop: 12, display: 'flex', gap: 8, flexWrap: 'wrap' }}>
-                {(project.status === 'failed' || stuck) && <button className='btn small' onClick={retry} disabled={busy}>{busy ? 'Working...' : (((job && job.type === 'story') || ['scripting','storyboard_ready','imaging','voicing'].includes(project.status) || project?.options?.outputType === 'story') ? 'Retry' : (((job && job.type === 'fetch') || (!project.source_blob_url && project.source_type !== 'idea')) ? 'Retry fetch' : 'Retry'))}</button>}
-                {project.status === 'failed' && !project.source_blob_url && project.source_type === 'youtube' && (
+                {(project.status === 'failed' || stuck) && !isLegacySource && <button className='btn small' onClick={retry} disabled={busy}>{busy ? 'Working...' : (((job && job.type === 'story') || ['scripting','storyboard_ready','imaging','voicing'].includes(project.status) || project?.options?.outputType === 'story') ? 'Retry' : (((job && job.type === 'fetch') || (!hasSourceParts && project.source_type !== 'idea')) ? 'Retry fetch' : 'Retry'))}</button>}
+                {isLegacySource && <div className='warn' style={{ marginTop: 4 }}>This old source was stored in the suspended Blob store, please upload it again.</div>}
+                {project.status === 'failed' && !isLegacySource && project.source_type === 'youtube' && (
                   <span className='tiny' style={{ alignSelf: 'center' }}>Tip: use “Download on my phone” from the New project screen.</span>
                 )}
-                {project.source_blob_url && <button className='btn ghost small' onClick={() => setConfirmAction('free_space')} disabled={busy}>Free space</button>}
+                {hasSourceParts && <button className='btn ghost small' onClick={() => setConfirmAction('free_space')} disabled={busy}>Free space</button>}
                 <button className='btn ghost small' onClick={() => setConfirmAction('delete')} disabled={busy}>Delete</button>
               </div>
             </div>
@@ -597,10 +618,10 @@ export default function ProjectPage() {
               <StoryboardPanel project={project} storyboard={project.storyboard} busy={busy} onStart={startStage} onReload={load} showToast={showToast} />
             )}
 
-            {(isFetched || (project.status === 'done' && project.source_blob_url)) && (
+            {!isLegacySource && ((isFetched && hasSourceParts) || (project.status === 'done' && hasSourceParts) || (project.source_type === 'idea' && project.status !== 'failed')) && (
               <div className='card'>
                 <div className='stepper' style={{ marginBottom: 12 }}>
-                  <span className={'step-pill ' + (project.source_blob_url ? 'done' : 'active')}>1. Fetch</span>
+                  <span className={'step-pill ' + (hasSourceParts ? 'done' : 'active')}>1. Fetch</span>
                   <span className={'step-pill ' + (isFetched ? 'active' : (project.status === 'done' ? 'done' : ''))}>2. Choose options</span>
                   <span className={'step-pill ' + (project.status === 'done' ? 'active' : '')}>3. Generate</span>
                 </div>
@@ -657,7 +678,22 @@ export default function ProjectPage() {
                       <option value='1440'>1440p</option>
                       <option value='2160'>4K</option>
                     </select>
-                    {genOutputType === 'dub' && <p className='tiny' style={{ marginTop: 6 }}>Dub keeps the original video quality (video stream is copied).</p>}
+                    {genOutputType === 'dub' && <p className='tiny' style={{ marginTop: 6 }}>Dub video is compressed to fit the Supabase file limit when needed.</p>}
+                  </div>
+                  <div>
+                    <label>Output size</label>
+                    <select value={outputMode} onChange={(e) => setOutputMode(e.target.value)}>
+                      <option value='single'>Fit in one file (under 48 MB)</option>
+                      <option value='parts'>Split into parts</option>
+                    </select>
+                    <p className='tiny' style={{ marginTop: 6 }}>{outputMode === 'parts' ? 'Long videos are split into playable parts under 45 MB. The player advances to the next part automatically.' : 'Long videos are compressed to fit Supabase’s free 50 MB file limit, upgrade Supabase to remove the limit.'}</p>
+                  </div>
+                  <div>
+                    <label>Keep source for re-runs</label>
+                    <select value={keepSource ? 'on' : 'off'} onChange={(e) => toggleKeepSource(e.target.value === 'on')}>
+                      <option value='on'>On</option>
+                      <option value='off'>Off (delete source after a successful generation)</option>
+                    </select>
                   </div>
                 </div>
 
@@ -1244,7 +1280,7 @@ export default function ProjectPage() {
             <div style={{ width: 'min(680px, 100%)', background: '#141416', border: '1px solid #2a2a2f', borderRadius: '16px 16px 0 0', padding: 20 }} onClick={(e) => e.stopPropagation()}>
               <button type='button' className='back-btn' style={{ marginTop: 0 }} onClick={() => !busy && setConfirmAction(null)} disabled={busy}>← Back</button>
               <div style={{ fontSize: 18, fontWeight: 800, marginBottom: 8 }}>Free stored source video?</div>
-              <div className='muted' style={{ marginBottom: 16, lineHeight: 1.5 }}>This deletes the stored source video from Blob to save space. Generated clips stay. You will need to fetch/upload again before generating new clips.</div>
+              <div className='muted' style={{ marginBottom: 16, lineHeight: 1.5 }}>This deletes only the stored source video parts from Supabase Storage to free space. Generated clips and the transcript stay. You will need to fetch/upload again before generating new clips.</div>
               <div style={{ display: 'flex', gap: 10, justifyContent: 'flex-end', flexWrap: 'wrap' }}>
                 <button className='btn ghost' onClick={() => setConfirmAction(null)} disabled={busy}>Cancel</button>
                 <button className='btn' onClick={doFreeSpace} disabled={busy}>{busy ? 'Working...' : 'Free space'}</button>
@@ -1459,23 +1495,13 @@ function CopyPost({ clip, onToast }) {
   );
 }
 
-function normalizeOutputRef(ref) {
-  if (!ref) return null;
-  if (typeof ref === 'string') return { storage: 'supabase', path: ref };
-  if (typeof ref === 'object') {
-    if (ref.storage === 'blob' && ref.url) return { storage: 'blob', url: ref.url, pathname: ref.pathname || '', size: ref.size || 0 };
-    if (ref.path) return { storage: 'supabase', path: ref.path, size: ref.size || 0 };
-    if (ref.url) return { storage: 'blob', url: ref.url, pathname: ref.pathname || '', size: ref.size || 0 };
-  }
-  return null;
+async function resolveOutputUrl(ref, downloadName) {
+  const urls = await resolveOutputRefs(ref, supabase, downloadName);
+  return urls[0]?.url || '';
 }
 
-async function resolveOutputUrl(ref, downloadName) {
-  const n = normalizeOutputRef(ref);
-  if (!n) return '';
-  if (n.storage === 'blob') return n.url || '';
-  const a = await supabase.storage.from('clips').createSignedUrl(n.path, 3600, downloadName ? { download: downloadName } : undefined);
-  return a.data?.signedUrl || '';
+async function resolveOutputParts(ref, downloadName) {
+  return resolveOutputRefs(ref, supabase, downloadName);
 }
 
 function ClipItem({ c, onToast }) {
@@ -1485,12 +1511,16 @@ function ClipItem({ c, onToast }) {
   const preferred = outputs['9:16'] ? '9:16' : (formats[0] || '9:16');
   const formatMeta = { '9:16': '1080×1920', '16:9': '1920×1080', '1:1': '1080×1080', '4:5': '1080×1350' };
   const [fmt, setFmt] = useState(preferred);
-  const [urls, setUrls] = useState({}); // fmt -> {view, dl}
+  const [partsByFmt, setPartsByFmt] = useState({}); // fmt -> [{url, dlUrl, label}]
+  const [partIndex, setPartIndex] = useState(0);
   const [poster, setPoster] = useState('');
   const [sharing, setSharing] = useState(false);
   const activeRef = outputs[fmt] || c.output_path || null;
+  const refInfo = normalizeOutputRef(activeRef);
+  const unavailable = isUnavailableOutput(activeRef);
 
   useEffect(() => { setFmt((prev) => (outputs[prev] ? prev : preferred)); }, [c.id, c.outputs, c.output_path]);
+  useEffect(() => { setPartIndex(0); }, [fmt, c.id]);
 
   useEffect(() => {
     if (!c.thumbnail_path) return undefined;
@@ -1503,20 +1533,25 @@ function ClipItem({ c, onToast }) {
   }, [c.thumbnail_path]);
 
   useEffect(() => {
-    if (c.status !== 'ready' || !activeRef) return undefined;
-    if (urls[fmt]) return undefined;
+    if (c.status !== 'ready' || !activeRef || unavailable) return undefined;
+    if (partsByFmt[fmt]) return undefined;
     let off = false;
     (async () => {
       const dlName = (c.title || 'clip') + '_' + fmt.replace(':','x') + '.mp4';
-      const view = await resolveOutputUrl(activeRef);
-      const dl = await resolveOutputUrl(activeRef, dlName);
-      if (!off) setUrls((m) => ({ ...m, [fmt]: { view, dl: dl || view } }));
+      const views = await resolveOutputParts(activeRef);
+      const dls = await resolveOutputParts(activeRef, dlName);
+      const list = views.map((v, i) => ({ ...v, dlUrl: dls[i]?.url || v.url }));
+      if (!off) setPartsByFmt((m) => ({ ...m, [fmt]: list }));
     })();
     return () => { off = true; };
-  }, [c.status, activeRef, c.title, fmt]);
+  }, [c.status, activeRef, c.title, fmt, unavailable]);
+
+  const parts = partsByFmt[fmt] || [];
+  const currentPart = parts[Math.min(partIndex, Math.max(0, parts.length - 1))];
+  const viewUrl = currentPart?.url || '';
 
   async function shareClip() {
-    const viewUrl = urls[fmt]?.view;
+    const viewUrl = currentPart?.url;
     if (!viewUrl) { onToast('Clip link not ready yet'); return; }
     const title = c.title || 'ClipFlix clip';
     const shareText = c.hook ? `${title} - ${c.hook}` : title;
@@ -1559,12 +1594,8 @@ function ClipItem({ c, onToast }) {
   }
 
   const dur = Math.max(0, Math.round((Number(c.end_seconds) || 0) - (Number(c.start_seconds) || 0)));
-  const view = urls[fmt]?.view;
-  const dl = urls[fmt]?.dl;
-  const size = (() => {
-    const r = normalizeOutputRef(outputs[fmt]);
-    return r && r.size ? fmtBytes(r.size) : '';
-  })();
+  const size = refInfo.size ? fmtBytes(refInfo.size) : '';
+  const resolution = refInfo.resolution || '';
   return (
     <div className='clip-card'>
       <div className='clip-top'>
@@ -1573,7 +1604,7 @@ function ClipItem({ c, onToast }) {
         </div>
         <div style={{ flex: 1, minWidth: 0 }}>
           <div className='clip-title'>{c.title || 'Untitled clip'}</div>
-          <div className='muted'>{fmtClock(c.start_seconds)} - {fmtClock(c.end_seconds)} ({dur}s) · {c.status}{size ? ` · ${size}` : ''}</div>
+          <div className='muted'>{fmtClock(c.start_seconds)} - {fmtClock(c.end_seconds)} ({dur}s) · {c.status}{resolution ? ` · ${resolution}` : ''}{size ? ` · ${size}` : ''}</div>
         </div>
       </div>
 
@@ -1587,19 +1618,45 @@ function ClipItem({ c, onToast }) {
         {formats.map((f) => (
           <button key={f} className={'btn ghost small' + (fmt === f ? ' active' : '')} style={fmt === f ? { borderColor: '#fff', background: '#1a1a20' } : undefined} onClick={() => setFmt(f)}>{f}</button>
         ))}
-        <span className='tiny'>{formatMeta[fmt] || ''}</span>
+        <span className='tiny'>{resolution || formatMeta[fmt] || ''}</span>
       </div>
 
-      {view && <video className='clip-video' src={view} controls playsInline preload='metadata' poster={poster || undefined} />}
+      {unavailable && (
+        <div className='warn' style={{ marginTop: 8 }}>
+          This clip file is unavailable because it was stored in the old Blob store. Generate clips again to save it in Supabase Storage.
+        </div>
+      )}
+      {!unavailable && viewUrl && (
+        <video
+          key={viewUrl}
+          className='clip-video'
+          src={viewUrl}
+          controls
+          playsInline
+          preload='metadata'
+          poster={poster || undefined}
+          onEnded={() => { if (partIndex + 1 < parts.length) setPartIndex(partIndex + 1); }}
+        />
+      )}
+      {parts.length > 1 && (
+        <div className='tiny' style={{ marginTop: 6 }}>
+          Playing Part {Math.min(partIndex + 1, parts.length)} of {parts.length} (advances automatically)
+        </div>
+      )}
 
       <div className='clip-actions'>
-        {dl && <a className='btn small' href={dl} style={{ textDecoration: 'none' }} target='_blank' rel='noreferrer'>Download {fmt}</a>}
+        {parts.length > 1 ? parts.map((p, i) => (
+          <a key={p.url} className='btn small' href={p.dlUrl || p.url} style={{ textDecoration: 'none' }} target='_blank' rel='noreferrer'>Download Part {i + 1}</a>
+        )) : (currentPart?.dlUrl && <a className='btn small' href={currentPart.dlUrl} style={{ textDecoration: 'none' }} target='_blank' rel='noreferrer'>Download {fmt}</a>)}
         {formats.filter((f) => f !== fmt).map((f) => (
           <DownloadFormatLink key={f} clip={c} fmt={f} />
         ))}
-        <button className='btn ghost small' onClick={shareClip} disabled={sharing || !view}>{sharing ? 'Sharing...' : 'Share'}</button>
+        <button className='btn ghost small' onClick={shareClip} disabled={sharing || !viewUrl}>{sharing ? 'Sharing...' : 'Share'}</button>
         <CopyPost clip={c} onToast={onToast} />
       </div>
+      {c.status === 'ready' && !unavailable && (
+        <p className='tiny' style={{ marginTop: 8, marginBottom: 0 }}>Long cuts are compressed to fit Supabase’s free 50 MB file limit, upgrade Supabase to remove the limit.</p>
+      )}
     </div>
   );
 }
@@ -1971,23 +2028,33 @@ function DubsTab({ dubEntries, project, onToast, onDeleteLang }) {
 }
 
 function DubCard({ lang, r, onToast, onDeleteLang }) {
-  const [videoUrl, setVideoUrl] = useState('');
+  const [videoParts, setVideoParts] = useState([]);
+  const [partIndex, setPartIndex] = useState(0);
   const [audioUrl, setAudioUrl] = useState('');
   const [srtUrl, setSrtUrl] = useState('');
   const [vttUrl, setVttUrl] = useState('');
+  const videoUnavailable = isUnavailableOutput(r?.video);
+  const videoInfo = normalizeOutputRef(r?.video);
   useEffect(() => {
     let off = false;
     (async () => {
-      if (r?.video) { const u = await resolveOutputUrl(r.video); if (!off) setVideoUrl(u || ''); }
+      setPartIndex(0);
+      if (r?.video && !videoUnavailable) {
+        const views = await resolveOutputParts(r.video);
+        const dls = await resolveOutputParts(r.video, `dub_${lang}.mp4`);
+        if (!off) setVideoParts(views.map((v, i) => ({ ...v, dlUrl: dls[i]?.url || v.url })));
+      } else if (!off) setVideoParts([]);
       if (r?.audio) { const u = await resolveOutputUrl(r.audio, `dub_${lang}.m4a`); if (!off) setAudioUrl(u || ''); }
       if (r?.srt) { const u = await resolveOutputUrl(r.srt, `dub_${lang}.srt`); if (!off) setSrtUrl(u || ''); }
       if (r?.vtt) { const u = await resolveOutputUrl(r.vtt, `dub_${lang}.vtt`); if (!off) setVttUrl(u || ''); }
     })();
     return () => { off = true; };
-  }, [lang, r?.video, r?.audio, r?.srt, r?.vtt]);
+  }, [lang, r?.video, r?.audio, r?.srt, r?.vtt, videoUnavailable]);
 
   const name = r?.languageName || DUB_LANG_OPTIONS.find(([c]) => c === lang)?.[1] || lang;
   const status = r?.status || 'unknown';
+  const currentPart = videoParts[Math.min(partIndex, Math.max(0, videoParts.length - 1))];
+  const videoUrl = currentPart?.url || '';
   return (
     <div className='card' style={{ marginBottom: 0 }}>
       <div style={{ display: 'flex', justifyContent: 'space-between', gap: 12, alignItems: 'flex-start', flexWrap: 'wrap' }}>
@@ -1997,6 +2064,7 @@ function DubCard({ lang, r, onToast, onDeleteLang }) {
             <span className={'badge ' + (status === 'ready' ? 'done' : status)}>{status}</span>
             {r?.testMode && <span className='pill'>Test (60s)</span>}
             {r?.keptOriginalAudio ? <span className='pill'>Original audio kept</span> : <span className='pill'>Audio replaced</span>}
+            {videoInfo?.resolution && <span className='pill'>{videoInfo.resolution}</span>}
           </div>
           <div className='muted' style={{ marginTop: 6, display: 'flex', gap: 10, flexWrap: 'wrap' }}>
             {r?.voiceName && <span>Voice: {r.voiceName}</span>}
@@ -2007,7 +2075,9 @@ function DubCard({ lang, r, onToast, onDeleteLang }) {
           {r?.voiceReason && <div className='tiny' style={{ marginTop: 6 }}>Voice pick: {r.voiceReason}</div>}
         </div>
         <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
-          {status === 'ready' && videoUrl && <a className='btn small' href={videoUrl} target='_blank' rel='noreferrer' style={{ textDecoration: 'none' }}>Download video</a>}
+          {status === 'ready' && !videoUnavailable && (videoParts.length > 1
+            ? videoParts.map((p, i) => <a key={p.url} className='btn small' href={p.dlUrl || p.url} target='_blank' rel='noreferrer' style={{ textDecoration: 'none' }}>Download Part {i + 1}</a>)
+            : (currentPart?.dlUrl && <a className='btn small' href={currentPart.dlUrl} target='_blank' rel='noreferrer' style={{ textDecoration: 'none' }}>Download video</a>))}
           {status === 'ready' && audioUrl && <a className='btn ghost small' href={audioUrl} target='_blank' rel='noreferrer' style={{ textDecoration: 'none' }}>Download audio</a>}
           {status === 'ready' && srtUrl && <a className='btn ghost small' href={srtUrl} target='_blank' rel='noreferrer' style={{ textDecoration: 'none' }}>Download SRT</a>}
           {status === 'ready' && vttUrl && <a className='btn ghost small' href={vttUrl} target='_blank' rel='noreferrer' style={{ textDecoration: 'none' }}>Download VTT</a>}
@@ -2015,8 +2085,24 @@ function DubCard({ lang, r, onToast, onDeleteLang }) {
         </div>
       </div>
       {r?.error && <div className='err' style={{ marginTop: 10 }}>{r.error}</div>}
+      {videoUnavailable && status === 'ready' && <div className='warn' style={{ marginTop: 10 }}>This dubbed video is unavailable because it was stored in the old Blob store. Run the dub again to save it in Supabase Storage.</div>}
       {Array.isArray(r?.warnings) && r.warnings.length > 0 && <div className='warn' style={{ marginTop: 10 }}>{r.warnings.slice(0,3).join(' ')}</div>}
-      {status === 'ready' && videoUrl && <video className='clip-video' style={{ marginTop: 12 }} src={videoUrl} controls playsInline preload='metadata' />}
+      {status === 'ready' && videoUrl && (
+        <video
+          key={videoUrl}
+          className='clip-video'
+          style={{ marginTop: 12 }}
+          src={videoUrl}
+          controls
+          playsInline
+          preload='metadata'
+          onEnded={() => { if (partIndex + 1 < videoParts.length) setPartIndex(partIndex + 1); }}
+        />
+      )}
+      {videoParts.length > 1 && <div className='tiny' style={{ marginTop: 6 }}>Playing Part {Math.min(partIndex + 1, videoParts.length)} of {videoParts.length} (advances automatically)</div>}
+      {status === 'ready' && !videoUnavailable && (
+        <p className='tiny' style={{ marginTop: 8, marginBottom: 0 }}>Long cuts are compressed to fit Supabase’s free 50 MB file limit, upgrade Supabase to remove the limit.</p>
+      )}
     </div>
   );
 }

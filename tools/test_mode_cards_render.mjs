@@ -36,7 +36,6 @@ const stub = (name) => ({
 });
 Module._load = function (request, parent, isMain) {
   if (request === 'next/link') return stub('next/link');
-  if (request === '@vercel/blob/client') return { upload: async () => ({ url: 'blob:mock' }) };
   if (request === '../lib/supabase' || request.endsWith('/lib/supabase')) return { supabase: {} };
   if (request === '../lib/theme' || request.endsWith('/lib/theme')) return {
     THEMES: [], DEFAULT_THEME: 'orange', getStoredTheme: () => 'orange', applyTheme: () => 'orange', THEME_KEY: 'clipflix-theme',

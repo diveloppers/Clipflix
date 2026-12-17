@@ -13,8 +13,23 @@ import base64
 import signal
 import threading
 from pathlib import Path
+from urllib.parse import quote
 
 import requests
+
+# Supabase Storage is the only storage backend. Supabase free plan limits:
+# 50 MB per object and about 1 GB total for the whole bucket.
+BUCKET = 'clips'
+SOURCE_BUCKET = 'sources'
+SOURCE_PART_BYTES = 32 * 1024 * 1024
+OUTPUT_LIMIT_BYTES = 48 * 1024 * 1024
+OUTPUT_TARGET_BYTES = 46 * 1024 * 1024
+SPLIT_PART_TARGET_BYTES = 45 * 1024 * 1024
+FILE_LIMIT_BYTES = 50 * 1024 * 1024
+STORAGE_LIMIT_BYTES = 1024 * 1024 * 1024
+STORAGE_BLOCK_BYTES = 900 * 1024 * 1024
+BLOB_HOST = 'blob.vercel-storage.com'
+LEGACY_SOURCE_MSG = 'This old source was stored in the suspended Blob store, please upload it again.'
 
 def _load_cfg():
     p = Path('job.json')
@@ -218,7 +233,7 @@ def parse_height(q):
         n = int(str(q or '1080'))
     except Exception:
         n = 1080
-    return n if n in (720, 1080, 1440, 2160) else 1080
+    return n if n in (480, 540, 720, 1080, 1440, 2160) else 1080
 
 def clamp_score(v, fallback=50):
     try:
@@ -279,120 +294,546 @@ def head_info(url):
         log('HEAD check failed: ' + safe_msg(e))
         return {'content_type': '', 'size': None, 'status': 0}
 
-def _ensure_blob_token():
-    token = cfg.get('blobToken') or os.environ.get('BLOB_READ_WRITE_TOKEN') or os.environ.get('VERCEL_BLOB_READ_WRITE_TOKEN') or ''
-    if not token:
-        raise RuntimeError('Missing BLOB_READ_WRITE_TOKEN for clip upload')
-    # Official vercel.blob SDK reads token from env by default.
-    os.environ.setdefault('BLOB_READ_WRITE_TOKEN', token)
-    os.environ.setdefault('VERCEL_BLOB_READ_WRITE_TOKEN', token)
-    return token
+def storage_headers(extra=None):
+    h = {
+        'apikey': cfg.get('supabaseKey', ''),
+        'Authorization': 'Bearer ' + cfg.get('jwt', ''),
+    }
+    if extra:
+        h.update(extra)
+    return h
 
 
-def upload_to_blob(file_path, pathname, content_type='video/mp4', progress_cb=None):
-    """Upload a local file to Vercel Blob using the official Python SDK (vercel.blob.sync).
-    Uses multipart upload with smaller parts and whole-upload retries for large files."""
-    if sys.version_info < (3, 10):
-        raise RuntimeError('Python 3.10+ is required for the Vercel Blob SDK (found ' + sys.version.split()[0] + ')')
-    _ensure_blob_token()
-    size = os.path.getsize(file_path)
-    log(f'uploading to blob: {pathname} ({size} bytes)')
+def storage_object_url(path, public=True, bucket=BUCKET):
+    base = cfg.get('supabaseUrl', '').rstrip('/')
+    kind = 'public' if public else 'authenticated'
+    return base + '/storage/v1/object/' + kind + '/' + bucket + '/' + quote(str(path).lstrip('/'), safe='/')
 
-    # Official SDK (sync API for this synchronous pipeline).
-    from vercel.blob import sync as blob
 
-    access = 'public'
-    ct = content_type or 'application/octet-stream'
-    multipart_threshold = 5 * 1024 * 1024  # 5MB: use multipart for all real videos
+def storage_public_url(path, bucket=BUCKET):
+    return storage_object_url(path, public=True, bucket=bucket)
 
-    def _do_put():
-        with open(file_path, 'rb') as f:
-            data = f.read()
-        return blob.put_blob(
-            pathname,
-            data,
-            access=access,
-            content_type=ct,
-            add_random_suffix=True,
-            allow_overwrite=False,
+
+def _storage_list_bytes(bucket, prefix, depth=0):
+    if depth > 8:
+        return 0
+    url = cfg.get('supabaseUrl', '').rstrip('/') + '/storage/v1/object/list/' + bucket
+    r = requests.post(
+        url,
+        headers=storage_headers({'Content-Type': 'application/json'}),
+        json={'prefix': prefix, 'limit': 1000, 'offset': 0},
+        timeout=30,
+    )
+    if not r.ok:
+        raise RuntimeError('storage list failed: HTTP ' + str(r.status_code))
+    rows = r.json() or []
+    total = 0
+    for row in rows:
+        if not isinstance(row, dict):
+            continue
+        name = str(row.get('name') or '')
+        meta = row.get('metadata') if isinstance(row.get('metadata'), dict) else {}
+        if row.get('id') is None and not meta:
+            if name:
+                total += _storage_list_bytes(bucket, prefix + '/' + name, depth + 1)
+        else:
+            total += int(_num(meta.get('size'), 0) or _num(row.get('size'), 0))
+    return total
+
+
+def storage_user_usage(user_id=None):
+    """Sum the user's own objects in 'sources' and 'clips' (free plan is ~1 GB)."""
+    uid = str(user_id or cfg.get('userId') or '')
+    if not uid:
+        return None
+    try:
+        return (
+            _storage_list_bytes(SOURCE_BUCKET, uid)
+            + _storage_list_bytes(BUCKET, uid)
         )
+    except Exception as e:
+        log('storage usage check failed: ' + safe_msg(e))
+        return None
 
-    def _do_multipart(attempt):
-        part_size = 5 * 1024 * 1024  # minimum allowed multipart size; safer under 60s request timeout
-        total_parts = max(1, math.ceil(size / part_size))
-        with blob.multipart_upload_blob(
-            pathname,
-            access=access,
-            content_type=ct,
-            add_random_suffix=True,
-            allow_overwrite=False,
-        ) as upload:
-            with open(file_path, 'rb') as f:
-                part_number = 0
+
+def ensure_storage_budget(extra_bytes):
+    """Block an upload that would pass the 900 MB soft limit (free plan is 1 GB)."""
+    used = storage_user_usage()
+    if used is None:
+        log('storage usage unavailable; continuing without budget precheck')
+        return None
+    if used + max(0, int(extra_bytes or 0)) > STORAGE_BLOCK_BYTES:
+        log(f'storage budget exceeded: used={int(used)} extra={int(extra_bytes or 0)} limit={STORAGE_BLOCK_BYTES}')
+        raise RuntimeError('Not enough storage to save this video. Free space and try again.')
+    return used
+
+
+def storage_download(path, dest, bucket=BUCKET, public=None):
+    base = cfg.get('supabaseUrl', '').rstrip('/')
+    enc = quote(str(path).lstrip('/'), safe='/')
+    candidates = []
+    if bucket == SOURCE_BUCKET:
+        candidates.append((base + '/storage/v1/object/authenticated/' + bucket + '/' + enc, True))
+        candidates.append((base + '/storage/v1/object/' + bucket + '/' + enc, True))
+    else:
+        if public is not False:
+            candidates.append((base + '/storage/v1/object/public/' + bucket + '/' + enc, False))
+        candidates.append((base + '/storage/v1/object/authenticated/' + bucket + '/' + enc, True))
+        candidates.append((base + '/storage/v1/object/' + bucket + '/' + enc, True))
+    last = None
+    for url, use_auth in candidates:
+        try:
+            headers = storage_headers() if use_auth else None
+            r = requests.get(url, headers=headers, stream=True, timeout=300)
+            if not r.ok:
+                last = 'HTTP ' + str(r.status_code)
+                try: r.close()
+                except Exception: pass
+                continue
+            with open(dest, 'wb') as f:
+                for chunk in r.iter_content(chunk_size=1024 * 1024):
+                    if chunk:
+                        f.write(chunk)
+            return dest
+        except Exception as e:
+            last = e
+    raise RuntimeError('Could not download stored file: ' + safe_msg(last))
+
+
+def storage_put(local_path, path, content_type='application/octet-stream', retries=3, progress_cb=None, bucket=BUCKET):
+    """PUT one object to Supabase Storage, retrying transient failures."""
+    size = os.path.getsize(local_path) if os.path.exists(local_path) else 0
+    if size > FILE_LIMIT_BYTES:
+        raise RuntimeError('Supabase Storage allows only 50 MB per file.')
+    url = cfg.get('supabaseUrl', '').rstrip('/') + '/storage/v1/object/' + bucket + '/' + quote(str(path).lstrip('/'), safe='/')
+    last = None
+    for attempt in range(1, max(1, retries) + 1):
+        try:
+            with open(local_path, 'rb') as f:
+                r = requests.put(
+                    url,
+                    headers=storage_headers({'Content-Type': content_type, 'x-upsert': 'true'}),
+                    data=f,
+                    timeout=300,
+                )
+            if r.ok:
+                if progress_cb:
+                    try:
+                        progress_cb(attempt, size)
+                    except Exception:
+                        pass
+                out = {'path': str(path), 'size': size}
+                if bucket == BUCKET:
+                    out['publicUrl'] = storage_public_url(path, bucket=bucket)
+                return out
+            last = RuntimeError('Upload ' + str(r.status_code) + ': ' + (r.text or '')[:200])
+            if r.status_code in (400, 413):
+                raise RuntimeError('Not enough storage to save this video. Free space and try again.')
+        except RuntimeError as e:
+            if 'Not enough storage' in str(e):
+                raise
+            last = e
+        except Exception as e:
+            last = e
+        log(f'storage upload attempt {attempt} failed for {path}: ' + safe_msg(last))
+        if attempt < retries:
+            time.sleep(2 * attempt)
+    raise last or RuntimeError('Supabase Storage upload failed')
+
+
+def storage_remove(paths, bucket=BUCKET):
+    arr = [str(p) for p in (paths or []) if p]
+    if not arr:
+        return
+    url = cfg.get('supabaseUrl', '').rstrip('/') + '/storage/v1/object/' + bucket + '/delete'
+    try:
+        r = requests.post(url, headers=storage_headers({'Content-Type': 'application/json'}), json={'prefixes': arr}, timeout=120)
+        if not r.ok:
+            log('storage delete failed: HTTP ' + str(r.status_code) + ' ' + (r.text or '')[:200])
+    except Exception as e:
+        log('storage delete failed: ' + safe_msg(e))
+
+
+def is_legacy_blob(value):
+    """Old Vercel Blob references are unavailable, never fatal."""
+    if isinstance(value, dict):
+        if value.get('storage') == 'blob' or value.get('blob_url'):
+            return True
+        if value.get('url') and BLOB_HOST in str(value.get('url')):
+            return True
+        return False
+    if isinstance(value, list):
+        return any(is_legacy_blob(x) for x in value)
+    return bool(value and BLOB_HOST in str(value))
+
+
+def source_parts():
+    parts = cfg.get('sourceParts') or []
+    if not isinstance(parts, list):
+        return []
+    out = []
+    for p in parts:
+        if isinstance(p, dict) and p.get('path'):
+            out.append({'path': str(p.get('path')), 'size': int(_num(p.get('size'), 0))})
+        elif isinstance(p, str) and p:
+            out.append({'path': p, 'size': 0})
+    return out
+
+
+def source_ref():
+    """Source manifest for the sandbox: ordered source parts only (Blob is gone)."""
+    parts = source_parts()
+    if parts:
+        return parts
+    if is_legacy_blob(cfg.get('sourceBlobUrl')) or is_legacy_blob(cfg.get('sourceUrl')):
+        raise RuntimeError(LEGACY_SOURCE_MSG)
+    raise RuntimeError('No stored source parts found. Fetch or upload the video again.')
+
+
+def split_local_file(file_path, part_bytes=SOURCE_PART_BYTES):
+    """Split a local file into ordered 32 MB byte parts."""
+    total = os.path.getsize(file_path)
+    parts = []
+    index = 1
+    with open(file_path, 'rb') as f:
+        while True:
+            chunk = f.read(part_bytes)
+            if not chunk:
+                break
+            local = f'source-part-{index:04d}.bin'
+            with open(local, 'wb') as pf:
+                pf.write(chunk)
+            parts.append({'index': index, 'path': local, 'size': len(chunk)})
+            index += 1
+    if not parts:
+        raise RuntimeError('The source video is empty.')
+    return parts
+
+
+def join_local_parts(parts, dest):
+    """Rebuild the original file from ordered parts (plain byte concatenation)."""
+    items = list(parts or [])
+    if items and all(isinstance(p, dict) and 'index' in p for p in items):
+        items.sort(key=lambda p: int(_num(p.get('index'), 0)))
+    total = 0
+    with open(dest, 'wb') as out:
+        for part in items:
+            path = part.get('local') or part.get('path')
+            if not path or not os.path.exists(path):
+                raise RuntimeError('A stored source part is missing. Fetch or upload the video again.')
+            with open(path, 'rb') as pf:
                 while True:
-                    chunk = f.read(part_size)
+                    chunk = pf.read(1024 * 1024)
                     if not chunk:
                         break
-                    part_number += 1
-                    upload.upload_part(chunk, content_length=len(chunk))
-                    log(f'uploaded blob part {part_number}/{total_parts} attempt={attempt} ({len(chunk)} bytes)')
-                    if progress_cb:
-                        try:
-                            progress_cb(part_number, total_parts, len(chunk))
-                        except Exception:
-                            pass
-        result = upload.result
-        return result
-
-    result = None
-    if size > multipart_threshold:
-        last_err = None
-        for attempt in range(1, 4):
-            try:
-                result = _do_multipart(attempt)
-                break
-            except Exception as e:
-                last_err = e
-                log(f'blob multipart upload attempt {attempt} failed: ' + safe_msg(e))
-                if attempt < 3:
-                    time.sleep(2 * attempt)
-        if result is None:
-            raise last_err or RuntimeError('Blob multipart upload failed')
-    else:
-        result = _do_put()
-
-    url = getattr(result, 'url', None) or (result.get('url') if isinstance(result, dict) else None)
-    stored_pathname = getattr(result, 'pathname', None) or (result.get('pathname') if isinstance(result, dict) else None) or pathname
-    if not url:
-        raise RuntimeError('Blob upload returned no URL')
-    log('blob upload complete: ' + str(url)[:120])
-    return {'url': url, 'pathname': stored_pathname}
+                    out.write(chunk)
+                    total += len(chunk)
+    if total <= 0:
+        raise RuntimeError('The stored source is empty. Fetch or upload the video again.')
+    return dest
 
 
-def download_source_to_local(url, out='source.mp4'):
-    # if it's a blob url or http url
+def download_source_to_local(ref, out='source.mp4'):
+    """Download stored source parts with the user's JWT and join them into one file."""
     log('downloading source from storage')
+    if is_legacy_blob(ref):
+        raise RuntimeError(LEGACY_SOURCE_MSG)
+    expected = int(_num(cfg.get('sourceSize'), 0))
+    if isinstance(ref, list) and ref:
+        local_parts = []
+        manifest_total = 0
+        try:
+            for i, part in enumerate(ref):
+                path = part.get('path') if isinstance(part, dict) else str(part)
+                if not path:
+                    raise RuntimeError('A stored source part is missing. Fetch or upload the video again.')
+                local = f'source-part-dl-{i + 1:04d}.bin'
+                try:
+                    storage_download(path, local, bucket=SOURCE_BUCKET)
+                except Exception:
+                    raise RuntimeError('A stored source part is missing. Fetch or upload the video again.')
+                got = os.path.getsize(local)
+                want = int(_num(part.get('size'), 0)) if isinstance(part, dict) else 0
+                if want and got != want:
+                    raise RuntimeError('A stored source part is incomplete. Fetch or upload the video again.')
+                manifest_total += got
+                local_parts.append({'index': i + 1, 'local': local})
+            if not local_parts:
+                raise RuntimeError('A stored source part is missing. Fetch or upload the video again.')
+            if expected and manifest_total != expected:
+                raise RuntimeError('The stored source parts do not match the expected size. Fetch or upload the video again.')
+            try:
+                join_local_parts(local_parts, out)
+            finally:
+                for p in local_parts:
+                    try:
+                        os.remove(p['local'])
+                    except Exception:
+                        pass
+            joined = os.path.getsize(out)
+            if expected and joined != expected:
+                raise RuntimeError('The stored source parts do not match the expected size. Fetch or upload the video again.')
+            return out
+        except Exception:
+            for p in local_parts:
+                try:
+                    os.remove(p['local'])
+                except Exception:
+                    pass
+            raise
+    if isinstance(ref, dict):
+        path = ref.get('path') or ref.get('storage_path') or ref.get('pathname')
+        if not path:
+            raise RuntimeError('A stored source part is missing. Fetch or upload the video again.')
+        storage_download(path, out, bucket=SOURCE_BUCKET)
+        return out
+
+    url = str(ref or '')
+    if not url:
+        raise RuntimeError('No source video found. Fetch or upload the video first.')
+    if is_legacy_blob(url):
+        raise RuntimeError(LEGACY_SOURCE_MSG)
     r = requests.get(url, stream=True, timeout=120)
     if not r.ok:
-        raise RuntimeError('Could not download stored source: HTTP ' + str(r.status_code))
+        raise RuntimeError('Could not download the video link: HTTP ' + str(r.status_code))
     ct = (r.headers.get('content-type') or '').lower()
     ext = 'mp4'
     if 'webm' in ct: ext = 'webm'
     elif 'matroska' in ct or 'mkv' in ct: ext = 'mkv'
     elif 'quicktime' in ct or 'mov' in ct: ext = 'mov'
-    elif 'mp4' in ct or 'mpeg' in ct: ext = 'mp4'
-    # prefer url extension
     m = re.search(r'\.([a-zA-Z0-9]{2,5})(?:\?|$)', url)
     if m:
         e = m.group(1).lower()
-        if e in ('mp4','webm','mkv','mov','m4v'):
+        if e in ('mp4', 'webm', 'mkv', 'mov', 'm4v'):
             ext = e
-    out = 'source.' + ext
-    with open(out, 'wb') as f:
+    dest = 'source.' + ext
+    with open(dest, 'wb') as f:
         for chunk in r.iter_content(chunk_size=1024 * 1024):
             if chunk:
                 f.write(chunk)
-    return out
+    return dest
+
+
+def upload_source_parts(local_parts, project_id, progress_cb=None):
+    """Upload ordered 32 MB source parts to the private 'sources' bucket."""
+    user_id = str(cfg.get('userId') or '')
+    manifest = []
+    total = sum(int(_num(p.get('size'), 0)) for p in local_parts) or os.path.getsize(local_parts[0]['path']) if local_parts else 0
+    for i, part in enumerate(local_parts):
+        index = i + 1
+        path = f"{user_id}/{project_id}/part-{index:04d}"
+        size = os.path.getsize(part['path'])
+        storage_put(part['path'], path, 'video/mp4', bucket=SOURCE_BUCKET)
+        manifest.append({'path': path, 'size': size})
+        log(f'uploaded source part {index}/{len(local_parts)} ({size} bytes)')
+        if progress_cb:
+            try:
+                progress_cb(index, len(local_parts), size)
+            except Exception:
+                pass
+    return {'parts': manifest, 'size': sum(p['size'] for p in manifest)}
+
+
+def cleanup_source_parts():
+    """Delete source parts (only when keep_source is off or Free space is used)."""
+    parts = source_parts()
+    if not parts:
+        return
+    storage_remove([p.get('path') for p in parts], bucket=SOURCE_BUCKET)
+    try:
+        patch('projects', 'id=eq.' + cfg['projectId'], {'source_parts': None, 'source_size': None})
+    except Exception as e:
+        log('source cleanup db update failed: ' + safe_msg(e))
+    log(f'deleted {len(parts)} stored source part(s)')
+
+
+def encoding_plan(duration, requested_height=1080, target_bytes=None):
+    """Size-aware encode plan: target video bitrate from 46 MB minus audio bitrate."""
+    dur = max(1.0, _num(duration, 1.0))
+    target = int(target_bytes or OUTPUT_TARGET_BYTES)
+    audio_kbps = 128
+    raw_kbps = (target * 8 / dur) / 1000.0
+    video_kbps = max(120, int(raw_kbps - audio_kbps))
+    if video_kbps >= 2500:
+        height = 1080
+    elif video_kbps >= 1200:
+        height = 720
+    elif video_kbps >= 700:
+        height = 540
+    else:
+        height = 480
+    req = parse_height(requested_height)
+    if req in (480, 540, 720, 1080) and req < height:
+        height = req
+    return {
+        'duration': dur,
+        'height': height,
+        'video_kbps': video_kbps,
+        'audio_kbps': audio_kbps,
+        'maxrate': f'{video_kbps}k',
+        'bufsize': f'{max(1, video_kbps * 2)}k',
+        'target_bytes': target,
+        'output_parts': False,
+    }
+
+
+def scaled_dimensions(spec, height):
+    """Scale a format spec to the chosen render height, keeping even dimensions."""
+    w = int(spec.get('w') or 1080)
+    h = int(spec.get('h') or 1920)
+    want = int(height or 1080)
+    if want >= 1080 or want >= min(w, h):
+        return w, h
+    if w >= h:
+        nh = max(2, int(want // 2) * 2)
+        nw = max(2, int(round(w * want / h) // 2) * 2)
+    else:
+        nw = max(2, int(want // 2) * 2)
+        nh = max(2, int(round(h * want / w) // 2) * 2)
+    if nw > w or nh > h:
+        return w, h
+    return nw, nh
+
+
+def _video_scale_filter(src_path, height):
+    info = probe_video(src_path)
+    w = int(info.get('width') or 0)
+    h = int(info.get('height') or 0)
+    if not w or not h:
+        return ''
+    want = int(height or 1080)
+    if want >= min(w, h):
+        return ''
+    if w >= h:
+        nh = max(2, int(want // 2) * 2)
+        nw = max(2, int(round(w * nh / h) // 2) * 2)
+    else:
+        nw = max(2, int(want // 2) * 2)
+        nh = max(2, int(round(h * nw / w) // 2) * 2)
+    return f'scale={nw}:{nh}:force_original_aspect_ratio=decrease,pad={nw}:{nh}:(ow-iw)/2:(oh-ih)/2'
+
+
+def size_aware_encode(src_path, input_args, out_path, duration, requested_height=1080,
+                      extra_vf=None, video_map='0:v:0', audio_map='0:a:0',
+                      max_bytes=None, target_bytes=None):
+    """Encode with maxrate/bufsize from the duration budget and verify the file size."""
+    limit = int(max_bytes or OUTPUT_LIMIT_BYTES)
+    target = int(target_bytes or OUTPUT_TARGET_BYTES)
+    for attempt in range(4):
+        plan = encoding_plan(duration, requested_height, target_bytes=target)
+        vf_parts = []
+        scale = _video_scale_filter(src_path, plan['height'])
+        if scale:
+            vf_parts.append(scale)
+        if extra_vf:
+            vf_parts.append(extra_vf)
+        cmd = [ffmpeg_bin(), '-y'] + list(input_args) + ['-map', video_map, '-map', audio_map]
+        if vf_parts:
+            cmd += ['-vf', ','.join(vf_parts)]
+        cmd += [
+            '-c:v', 'libx264', '-preset', 'superfast',
+            '-b:v', str(plan['video_kbps']) + 'k',
+            '-maxrate', plan['maxrate'], '-bufsize', plan['bufsize'],
+            '-pix_fmt', 'yuv420p',
+            '-c:a', 'aac', '-b:a', str(plan['audio_kbps']) + 'k',
+            '-movflags', '+faststart', out_path,
+        ]
+        code, out, err = run_cmd(cmd, capture=True)
+        if code != 0 or not os.path.exists(out_path) or os.path.getsize(out_path) <= 0:
+            raise RuntimeError('ffmpeg encode failed: ' + safe_msg((err or out)[-600:]))
+        size = os.path.getsize(out_path)
+        log(f'size-aware encode attempt {attempt + 1}: {plan["height"]}p {plan["video_kbps"]}k -> {size} bytes')
+        if size <= limit:
+            return out_path
+        target = int(target * 0.72)
+    return out_path
+
+
+def shrink_video_to_fit(local_path, duration, requested_height=1080):
+    """Re-encode a local video if it is over 48 MB (lower bitrate/resolution)."""
+    if not os.path.exists(local_path) or os.path.getsize(local_path) <= OUTPUT_LIMIT_BYTES:
+        return local_path
+    base = Path(local_path)
+    tmp = str(base.with_name(base.stem + '_fit' + base.suffix))
+    size_aware_encode(local_path, ['-i', local_path], tmp, duration, requested_height=requested_height)
+    if os.path.exists(tmp) and os.path.getsize(tmp) > 0:
+        os.replace(tmp, local_path)
+    return local_path
+
+
+def segment_video_parts(local_path, duration, prefix='outpart'):
+    """Cut a video into playable time parts, each under 45 MB."""
+    size = os.path.getsize(local_path)
+    dur = max(1.0, _num(duration, get_duration(local_path)))
+    target = max(4 * 1024 * 1024, int(SPLIT_PART_TARGET_BYTES * 0.94))
+    n_parts = max(2, int(math.ceil(size / float(target))))
+    seg_time = max(3.0, dur / n_parts)
+    pattern = prefix + '_%03d.mp4'
+    for attempt in range(5):
+        for old in Path('.').glob(prefix + '_*.mp4'):
+            try: old.unlink()
+            except Exception: pass
+        cmd = [ffmpeg_bin(), '-y', '-i', local_path, '-c', 'copy', '-map', '0',
+               '-f', 'segment', '-segment_time', f'{seg_time:.3f}',
+               '-reset_timestamps', '1', '-movflags', '+faststart', pattern]
+        code, out, err = run_cmd(cmd, capture=True)
+        if code != 0:
+            raise RuntimeError('ffmpeg split failed: ' + safe_msg((err or out)[-400:]))
+        files = sorted(Path('.').glob(prefix + '_*.mp4'))
+        if files and all(f.stat().st_size <= SPLIT_PART_TARGET_BYTES for f in files):
+            return [str(f) for f in files]
+        log(f'split attempt {attempt + 1}: parts over 45 MB, retrying with shorter segments')
+        seg_time = max(1.0, seg_time * 0.8)
+    return [str(f) for f in sorted(Path('.').glob(prefix + '_*.mp4'))]
+
+
+def upload_output_ref(local_path, base_path, duration=None, content_type='video/mp4', resolution=None):
+    """Upload one output to the 'clips' bucket. Never stores a file over 48 MB."""
+    size = os.path.getsize(local_path) if os.path.exists(local_path) else 0
+    if not size:
+        raise RuntimeError('The rendered output is empty.')
+    if size > OUTPUT_LIMIT_BYTES:
+        raise RuntimeError('Output is larger than the 48 MB Supabase Storage limit.')
+    ensure_storage_budget(size)
+    up = storage_put(local_path, base_path, content_type=content_type, bucket=BUCKET)
+    ref = {'storage': 'supabase', 'path': str(base_path), 'size': size,
+           'contentType': content_type, 'publicUrl': up.get('publicUrl')}
+    if resolution:
+        ref['resolution'] = resolution
+    return ref
+
+
+def prepare_output_for_storage(local_path, base_path, duration, options=None, fmt=''):
+    """Store an output in 'clips': size-aware single file or split into playable parts."""
+    options = options if isinstance(options, dict) else {}
+    mode = str(options.get('outputMode') or 'single').strip().lower()
+    dur = _num(duration, 0) or get_duration(local_path)
+    requested = options.get('quality') or cfg.get('quality') or 1080
+    enc = encoding_plan(dur, requested)
+    resolution = f"{enc['height']}p"
+    size = os.path.getsize(local_path)
+    if mode == 'parts' and size > SPLIT_PART_TARGET_BYTES:
+        stem, ext = os.path.splitext(str(base_path))
+        ext = ext or '.mp4'
+        part_files = segment_video_parts(local_path, dur, prefix='clipseg_' + str(int(time.time() * 1000)))
+        manifest = []
+        try:
+            ensure_storage_budget(sum(os.path.getsize(f) for f in part_files))
+            for i, part_file in enumerate(part_files):
+                pth = f"{stem}/part-{i + 1:03d}{ext}"
+                storage_put(part_file, pth, content_type='video/mp4', bucket=BUCKET)
+                manifest.append({'path': pth, 'size': os.path.getsize(part_file)})
+        finally:
+            for f in part_files:
+                try: os.remove(f)
+                except Exception: pass
+        log(f'output saved as {len(manifest)} playable parts ({size} bytes total)')
+        return {'parts': manifest, 'size': sum(p['size'] for p in manifest),
+                'contentType': 'video/mp4', 'resolution': resolution, 'split': True}
+    if size > OUTPUT_LIMIT_BYTES:
+        shrink_video_to_fit(local_path, dur, requested_height=requested)
+    return upload_output_ref(local_path, base_path, duration=dur, resolution=resolution)
+
 
 def find_deno():
     p = shutil.which('deno')
@@ -2939,7 +3380,11 @@ def escape_filter_path(p):
 def render_stitch_clip(source, segments, words, hook_text, options, out_name, idx, subs_ok, fmt='9:16', caption_state=None, caption_words=None, _retry_no_subs=False):
     # segments: [{s,e}, ...] in source timeline
     spec = FORMAT_SPECS.get(fmt, FORMAT_SPECS['9:16'])
-    out_w, out_h = spec['w'], spec['h']
+    segs_clean = [{'s': float(sg.get('s', 0)), 'e': float(sg.get('e', 0))} for sg in (segments or [])]
+    segs_clean = [sg for sg in segs_clean if sg['e'] - sg['s'] >= 0.5]
+    enc = encoding_plan(max(0.0, max((sg['e'] - sg['s']) for sg in segs_clean)) if segs_clean else 0,
+                        (options or {}).get('quality') or (options or {}).get('requestedHeight') or 1080)
+    out_w, out_h = scaled_dimensions(spec, enc['height'])
     hook_on = not ((options or {}).get('hookOverlay') is False)
     smart_reframe = (options or {}).get('smartReframe', True)
     if fmt == '16:9':
@@ -2948,11 +3393,6 @@ def render_stitch_clip(source, segments, words, hook_text, options, out_name, id
     caption_words = caption_words if caption_words is not None else words
     if _retry_no_subs:
         subs_ok = False
-    segs_clean = []
-    for sg in segments:
-        ss = float(sg.get('s', 0)); ee = float(sg.get('e', 0))
-        if ee - ss >= 0.5:
-            segs_clean.append({'s': ss, 'e': ee})
     if not segs_clean:
         raise RuntimeError('No valid segments for highlights reel')
 
@@ -3046,8 +3486,8 @@ def render_stitch_clip(source, segments, words, hook_text, options, out_name, id
 
     cmd = [ffmpeg_bin(), '-y', '-i', source, '-filter_complex', fc,
            '-map', '[vout]', '-map', cur_a,
-           '-c:v', 'libx264', '-preset', 'superfast', '-crf', '23', '-maxrate', '3500k', '-bufsize', '7000k', '-pix_fmt', 'yuv420p',
-           '-c:a', 'aac', '-b:a', '128k', '-movflags', '+faststart', out_name]
+           '-c:v', 'libx264', '-preset', 'superfast', '-crf', '23', '-maxrate', enc['maxrate'], '-bufsize', enc['bufsize'], '-pix_fmt', 'yuv420p',
+           '-c:a', 'aac', '-b:a', str(enc['audio_kbps']) + 'k', '-movflags', '+faststart', out_name]
     code, out, err = run_cmd(cmd, capture=True)
     if code != 0:
         # fallback: no crossfade concat
@@ -3074,14 +3514,15 @@ def render_stitch_clip(source, segments, words, hook_text, options, out_name, id
         cmd2 = [ffmpeg_bin(), '-y', '-i', source, '-filter_complex', fc2,
                '-map', '[vout]', '-map', '[ca]',
                '-c:v', 'libx264', '-preset', 'superfast', '-crf', '23', '-maxrate', '3500k', '-bufsize', '7000k', '-pix_fmt', 'yuv420p',
-               '-c:a', 'aac', '-b:a', '128k', '-movflags', '+faststart', out_name]
+               '-c:a', 'aac', '-b:a', str(enc['audio_kbps']) + 'k', '-movflags', '+faststart', out_name]
         code2, out2, err2 = run_cmd(cmd2, capture=True)
         if code2 != 0:
             raise RuntimeError((err2 or out2)[-800:])
 
 def render_clip(source, cs, ce, words, hook_text, options, out_name, idx, subs_ok, fmt='9:16', caption_state=None, caption_words=None):
     spec = FORMAT_SPECS.get(fmt, FORMAT_SPECS['9:16'])
-    out_w, out_h = spec['w'], spec['h']
+    enc = encoding_plan(max(0.0, ce - cs), (options or {}).get('quality') or (options or {}).get('requestedHeight') or 1080)
+    out_w, out_h = scaled_dimensions(spec, enc['height'])
     hook_on = not ((options or {}).get('hookOverlay') is False)
     do_jump_cuts = bool((options or {}).get('jumpCuts'))
     smart_reframe = (options or {}).get('smartReframe', True)
@@ -3160,8 +3601,8 @@ def render_clip(source, cs, ce, words, hook_text, options, out_name, idx, subs_o
                 fg = base + (sub_filter + '[v]' if sub_filter else '[v]')
                 cmd = [ffmpeg_bin(), '-y', '-ss', str(cs), '-t', str(ce - cs), '-i', source,
                        '-filter_complex', fg, '-map', '[v]', '-map', '0:a?',
-                       '-c:v', 'libx264', '-preset', 'superfast', '-crf', '23', '-maxrate', '4500k', '-bufsize', '9000k', '-pix_fmt', 'yuv420p',
-                       '-c:a', 'aac', '-b:a', '128k', '-movflags', '+faststart', out_name]
+                       '-c:v', 'libx264', '-preset', 'superfast', '-crf', '23', '-maxrate', enc['maxrate'], '-bufsize', enc['bufsize'], '-pix_fmt', 'yuv420p',
+                       '-c:a', 'aac', '-b:a', str(enc['audio_kbps']) + 'k', '-movflags', '+faststart', out_name]
                 return run_cmd(cmd, capture=True)
 
             parts_v = []
@@ -3194,8 +3635,8 @@ def render_clip(source, cs, ce, words, hook_text, options, out_name, idx, subs_o
                 fc += "[cv]null[v]"
             cmd = [ffmpeg_bin(), '-y', '-i', source, '-filter_complex', fc,
                    '-map', '[v]', '-map', '[ca]',
-                   '-c:v', 'libx264', '-preset', 'superfast', '-crf', '23', '-maxrate', '4500k', '-bufsize', '9000k', '-pix_fmt', 'yuv420p',
-                   '-c:a', 'aac', '-b:a', '128k', '-movflags', '+faststart', out_name]
+                   '-c:v', 'libx264', '-preset', 'superfast', '-crf', '23', '-maxrate', enc['maxrate'], '-bufsize', enc['bufsize'], '-pix_fmt', 'yuv420p',
+                   '-c:a', 'aac', '-b:a', str(enc['audio_kbps']) + 'k', '-movflags', '+faststart', out_name]
             return run_cmd(cmd, capture=True)
 
         code, out, err = _build_and_run(True)
@@ -3715,27 +4156,71 @@ def fetch_main():
         patch('projects', 'id=eq.' + project_id, body)
         patch('jobs', 'id=eq.' + cfg['jobId'], {'status': 'done', 'progress': 100, 'stage': 'Ready'})
 
+    def store_source(source_file, meta, size):
+        """Split a downloaded source into 40 MB parts and store them in Supabase."""
+        ensure_storage_budget(size)
+        def _prog(part, total, _n):
+            set_fetching(65 + int(25 * part / max(1, total)), f'Storing source video ({part}/{total} parts)')
+        set_fetching(65, 'Storing source video')
+        local_parts = split_local_file(source_file)
+        try:
+            up = upload_source_parts(local_parts, project_id, progress_cb=_prog)
+        finally:
+            for p in local_parts:
+                try:
+                    os.remove(p['path'])
+                except Exception:
+                    pass
+        save_fetch_state({
+            'stage': 'uploaded', 'parts': up['parts'], 'size': size,
+            'duration': meta.get('duration'), 'width': meta.get('width'), 'height': meta.get('height'),
+        })
+        patch_body = {
+            'source_parts': up['parts'],
+            'source_size': size,
+            'duration_seconds': meta.get('duration') or None,
+            'source_width': meta.get('width'),
+            'source_height': meta.get('height'),
+        }
+        set_fetching(95, 'Ready')
+        mark_fetched(patch_body)
+        return patch_body
+
+    def resumed_patch(fs):
+        return {
+            'source_parts': fs.get('parts'),
+            'source_size': fs.get('size'),
+            'duration_seconds': fs.get('duration'),
+            'source_width': fs.get('width'),
+            'source_height': fs.get('height'),
+        }
+
     if source_type == 'upload':
+        # The browser already split and uploaded the source into Supabase Storage.
+        parts = source_parts()
+        if not parts:
+            if is_legacy_blob(cfg.get('sourceBlobUrl')) or is_legacy_blob(cfg.get('sourceUrl')):
+                raise RuntimeError(LEGACY_SOURCE_MSG)
+            raise RuntimeError('No uploaded source found. Please upload the video again.')
         set_fetching(10, 'Checking uploaded file')
-        info = head_info(source_url)
-        size = info.get('size')
+        size = int(_num(cfg.get('sourceSize'), 0)) or sum(int(_num(p.get('size'), 0)) for p in parts)
         meta = {'duration': None, 'width': None, 'height': None}
+        local = 'source.mp4'
         try:
             set_fetching(40, 'Reading video info')
-            code, out, err = run_cmd([ffprobe_bin(), '-v', 'error', '-show_entries', 'format=duration:stream=width,height', '-of', 'json', source_url], timeout=60)
-            if code == 0 and out:
-                j = json.loads(out)
-                fmt = j.get('format') or {}
-                if fmt.get('duration'):
-                    meta['duration'] = float(fmt['duration'])
-                for st in (j.get('streams') or []):
-                    if st.get('width') and st.get('height'):
-                        meta['width'] = int(st['width'])
-                        meta['height'] = int(st['height'])
-                        break
+            download_source_to_local(parts, local)
+            probed = probe_video(local)
+            for k in ('duration', 'width', 'height'):
+                if probed.get(k):
+                    meta[k] = probed[k]
         except Exception as e:
-            log('remote probe failed: ' + safe_msg(e))
-        patch_body = {'source_blob_url': source_url, 'source_size': size}
+            log('uploaded source probe failed: ' + safe_msg(e))
+        finally:
+            try:
+                os.remove(local)
+            except Exception:
+                pass
+        patch_body = {'source_parts': parts, 'source_size': size}
         if meta.get('duration'): patch_body['duration_seconds'] = meta['duration']
         if meta.get('width'): patch_body['source_width'] = meta['width']
         if meta.get('height'): patch_body['source_height'] = meta['height']
@@ -3745,12 +4230,9 @@ def fetch_main():
 
     if source_type == 'url':
         fs = get_fetch_state()
-        if fs.get('stage') == 'uploaded' and fs.get('blobUrl'):
+        if fs.get('stage') == 'uploaded' and fs.get('parts'):
             set_fetching(95, 'Ready (resumed)')
-            mark_fetched({
-                'source_blob_url': fs.get('blobUrl'), 'source_size': fs.get('size'),
-                'duration_seconds': fs.get('duration'), 'source_width': fs.get('width'), 'source_height': fs.get('height'),
-            })
+            mark_fetched(resumed_patch(fs))
             return
         source_file = None
         if fs.get('stage') in ('downloaded', 'probed'):
@@ -3769,24 +4251,8 @@ def fetch_main():
         set_fetching(35, 'Reading video info')
         meta = probe_video(source_file)
         size = os.path.getsize(source_file)
-        ext = Path(source_file).suffix.lstrip('.') or 'mp4'
-        ct = 'video/mp4' if ext == 'mp4' else ('video/webm' if ext == 'webm' else 'video/quicktime' if ext in ('mov', 'm4v') else 'video/mp4')
         save_fetch_state({'stage': 'probed', 'size': size, 'duration': meta.get('duration'), 'width': meta.get('width'), 'height': meta.get('height')})
-        def _prog(part, total, _n):
-            set_fetching(65 + int(25 * part / max(1, total)), f'Storing source video ({part}/{total} parts)')
-        set_fetching(65, 'Storing source video')
-        up = upload_to_blob(source_file, f"sources/{cfg['userId']}/{cfg['projectId']}/source.{ext}", ct, progress_cb=_prog)
-        save_fetch_state({'stage': 'uploaded', 'blobUrl': up['url'], 'pathname': up.get('pathname'), 'size': size,
-                          'duration': meta.get('duration'), 'width': meta.get('width'), 'height': meta.get('height')})
-        patch_body = {
-            'source_blob_url': up['url'],
-            'source_size': size,
-            'duration_seconds': meta.get('duration') or None,
-            'source_width': meta.get('width'),
-            'source_height': meta.get('height'),
-        }
-        set_fetching(95, 'Ready')
-        mark_fetched(patch_body)
+        store_source(source_file, meta, size)
         try: os.remove(source_file)
         except Exception: pass
         return
@@ -3794,13 +4260,10 @@ def fetch_main():
     if source_type == 'youtube':
         set_fetching(2, 'Preparing YouTube download')
         fs = get_fetch_state()
-        if fs.get('stage') == 'uploaded' and fs.get('blobUrl'):
+        if fs.get('stage') == 'uploaded' and fs.get('parts'):
             log('resuming fetch: source already uploaded, finishing fetch stage')
             set_fetching(95, 'Ready (resumed)')
-            mark_fetched({
-                'source_blob_url': fs.get('blobUrl'), 'source_size': fs.get('size'),
-                'duration_seconds': fs.get('duration'), 'source_width': fs.get('width'), 'source_height': fs.get('height'),
-            })
+            mark_fetched(resumed_patch(fs))
             return
         source_file = None
         if fs.get('stage') in ('downloaded', 'probed'):
@@ -3833,27 +4296,11 @@ def fetch_main():
         set_fetching(55, 'Reading video info')
         meta = probe_video(source_file)
         size = os.path.getsize(source_file)
-        ext = Path(source_file).suffix.lstrip('.') or 'mp4'
-        ct = 'video/mp4' if ext == 'mp4' else ('video/webm' if ext == 'webm' else 'video/mp4')
         save_fetch_state({'stage': 'probed', 'size': size, 'duration': meta.get('duration'), 'width': meta.get('width'), 'height': meta.get('height')})
-        def _prog(part, total, _n):
-            set_fetching(65 + int(25 * part / max(1, total)), f'Storing source video ({part}/{total} parts)')
-        set_fetching(65, 'Storing source video')
         t_fetch_up = time.time()
-        up = upload_to_blob(source_file, f"sources/{cfg['userId']}/{cfg['projectId']}/source.{ext}", ct, progress_cb=_prog)
+        store_source(source_file, meta, size)
         TIMINGS['fetch_upload_ms'] = int((time.time() - t_fetch_up) * 1000)
         push_timings()
-        save_fetch_state({'stage': 'uploaded', 'blobUrl': up['url'], 'pathname': up.get('pathname'), 'size': size,
-                          'duration': meta.get('duration'), 'width': meta.get('width'), 'height': meta.get('height')})
-        patch_body = {
-            'source_blob_url': up['url'],
-            'source_size': size,
-            'duration_seconds': meta.get('duration') or None,
-            'source_width': meta.get('width'),
-            'source_height': meta.get('height'),
-        }
-        set_fetching(95, 'Ready')
-        mark_fetched(patch_body)
         try: os.remove(source_file)
         except Exception: pass
         return
@@ -3864,56 +4311,36 @@ def fetch_main():
 def _download_clip_output(ref, dest):
     if not ref:
         return None
+    if is_legacy_blob(ref):
+        log('skipping old Blob clip output (unavailable)')
+        return None
     if isinstance(ref, str):
-        # could be a supabase storage path
         if ref.startswith('http://') or ref.startswith('https://'):
             return download_source_to_local(ref, dest)
-        # treat as supabase storage path
-        url = cfg['supabaseUrl'].rstrip('/') + '/storage/v1/object/authenticated/clips/' + ref.lstrip('/')
-        # download via authenticated request
-        r = requests.get(url, headers={'apikey': cfg['supabaseKey'], 'Authorization': 'Bearer ' + cfg['jwt']}, stream=True, timeout=300)
-        if not r.ok:
-            # try public
-            pub = cfg['supabaseUrl'].rstrip('/') + '/storage/v1/object/public/clips/' + ref.lstrip('/')
-            r = requests.get(pub, stream=True, timeout=300)
-        if not r.ok:
-            raise RuntimeError('Could not download clip output: HTTP ' + str(r.status_code))
-        with open(dest, 'wb') as f:
-            for chunk in r.iter_content(chunk_size=1024*1024):
-                if chunk: f.write(chunk)
-        return dest
+        return storage_download(ref, dest, bucket=BUCKET, public=True)
     if isinstance(ref, dict):
-        if ref.get('url'):
-            return download_source_to_local(ref['url'], dest)
-        p = ref.get('path') or ref.get('pathname')
+        if isinstance(ref.get('parts'), list) and ref.get('parts'):
+            part = ref['parts'][0]
+            p = part.get('path') if isinstance(part, dict) else str(part)
+            if p:
+                return storage_download(p, dest, bucket=BUCKET, public=True)
+        if ref.get('url') or ref.get('public_url'):
+            url = ref.get('url') or ref.get('public_url')
+            if BLOB_HOST in str(url):
+                log('skipping old Blob clip output (unavailable)')
+                return None
+            m = re.search(r'/object/(?:public/|authenticated/)?([^/]+)/(.+?)(?:\?|$)', str(url))
+            if m:
+                return storage_download(m.group(2), dest, bucket=m.group(1), public=True)
+            return download_source_to_local(url, dest)
+        p = ref.get('path') or ref.get('storage_path') or ref.get('pathname')
         if p:
-            return _download_clip_output(p, dest)
+            return storage_download(p, dest, bucket=BUCKET, public=True)
     return None
 
 
 def _upload_rendered_clip(local_path, pth):
-    file_size = os.path.getsize(local_path) if os.path.exists(local_path) else 0
-    if file_size > 45 * 1024 * 1024:
-        blob = upload_to_blob(local_path, pth, content_type='video/mp4')
-        return {'storage': 'blob', 'url': blob.get('url'), 'pathname': blob.get('pathname') or pth, 'size': file_size, 'contentType': 'video/mp4'}
-    with open(local_path, 'rb') as f:
-        up = requests.post(
-            cfg['supabaseUrl'] + '/storage/v1/object/clips/' + pth,
-            headers={
-                'apikey': cfg['supabaseKey'],
-                'Authorization': 'Bearer ' + cfg['jwt'],
-                'Content-Type': 'video/mp4',
-                'x-upsert': 'true',
-            },
-            data=f,
-            timeout=300,
-        )
-    if not up.ok:
-        if up.status_code in (400, 413) or 'too large' in (up.text or '').lower() or 'payload' in (up.text or '').lower():
-            blob = upload_to_blob(local_path, pth, content_type='video/mp4')
-            return {'storage': 'blob', 'url': blob.get('url'), 'pathname': blob.get('pathname') or pth, 'size': file_size, 'contentType': 'video/mp4'}
-        raise RuntimeError('Upload ' + str(up.status_code) + ': ' + up.text[:200])
-    return {'storage': 'supabase', 'path': pth, 'size': file_size}
+    return upload_output_ref(local_path, pth, content_type='video/mp4')
 
 
 def resolve_voiceover_config(options, *, language, caption_language, segs, picked):
@@ -4666,27 +5093,7 @@ def _make_dub_output_ref(local_path, storage_path):
         content_type = 'text/vtt'
     else:
         content_type = 'application/octet-stream'
-    if size > 45 * 1024 * 1024:
-        blob = upload_to_blob(local_path, storage_path, content_type=content_type)
-        return {'storage': 'blob', 'url': blob.get('url'), 'pathname': blob.get('pathname') or storage_path, 'size': size, 'contentType': content_type}
-    with open(local_path, 'rb') as f:
-        up = requests.post(
-            cfg['supabaseUrl'] + '/storage/v1/object/clips/' + storage_path,
-            headers={
-                'apikey': cfg['supabaseKey'],
-                'Authorization': 'Bearer ' + cfg['jwt'],
-                'Content-Type': content_type,
-                'x-upsert': 'true',
-            },
-            data=f,
-            timeout=300,
-        )
-    if not up.ok:
-        if up.status_code in (400, 413) or 'too large' in (up.text or '').lower() or 'payload' in (up.text or '').lower():
-            blob = upload_to_blob(local_path, storage_path, content_type=content_type)
-            return {'storage': 'blob', 'url': blob.get('url'), 'pathname': blob.get('pathname') or storage_path, 'size': size, 'contentType': content_type}
-        raise RuntimeError('Upload ' + str(up.status_code) + ': ' + (up.text or '')[:200])
-    return {'storage': 'supabase', 'path': storage_path, 'size': size, 'contentType': content_type}
+    return upload_output_ref(local_path, storage_path, content_type=content_type)
 
 
 def _persist_dub_results(dub_results, dub_cfg=None):
@@ -4716,14 +5123,10 @@ def _dub_collect_source_segments():
     except Exception as e:
         log('dub transcript lookup failed: ' + safe_msg(e))
 
-    source_blob_url = cfg.get('sourceBlobUrl') or cfg.get('sourceUrl') or ''
     step(2, 'Downloading stored source', 'downloading')
-    source_file = download_source_to_local(source_blob_url, 'source.mp4') if source_blob_url else None
+    source_file = download_source_to_local(source_ref(), 'source.mp4')
     if not source_file or not os.path.exists(source_file):
-        picked = pick_source_file()
-        if not picked:
-            raise RuntimeError('Downloaded file missing')
-        source_file = picked
+        raise RuntimeError('Could not download the stored source parts. Fetch or upload the video again.')
     dur = get_duration(source_file)
     if not dur:
         raise RuntimeError('Could not read this video file')
@@ -5040,7 +5443,8 @@ def run_dub_main():
         step(base_prog + 40, f'Building {lang_name} audio track', 'rendering')
         track_wav = build_dub_track(pieces_for_track, render_dur, sr=44100)
         track_m4a = f'dub_{lang}.m4a'
-        ff(['-y', '-i', track_wav, '-c:a', 'aac', '-b:a', '128k', track_m4a], check=True)
+        dub_audio_kbps = min(128, max(32, int((SPLIT_PART_TARGET_BYTES * 0.9 * 8 / max(1.0, render_dur)) / 1000)))
+        ff(['-y', '-i', track_wav, '-c:a', 'aac', '-b:a', f'{dub_audio_kbps}k', track_m4a], check=True)
 
         # mix with original audio if requested
         final_audio = track_m4a
@@ -5050,7 +5454,7 @@ def run_dub_main():
             # need original audio from source
             cmd = [ffmpeg_bin(), '-y', '-i', render_source, '-i', track_m4a,
                    '-filter_complex', '[0:a]volume=0.12[a0];[1:a]volume=1.0[a1];[a0][a1]amix=inputs=2:duration=first:normalize=0[aout]',
-                   '-map', '[aout]', '-c:a', 'aac', '-b:a', '128k', mixed_m4a]
+                   '-map', '[aout]', '-c:a', 'aac', '-b:a', f'{dub_audio_kbps}k', mixed_m4a]
             code, _, err = run_cmd(cmd, capture=True)
             if code == 0 and os.path.exists(mixed_m4a) and os.path.getsize(mixed_m4a) > 0:
                 final_audio = mixed_m4a
@@ -5069,43 +5473,34 @@ def run_dub_main():
         Path(srt_path).write_text(build_srt(final_subs), encoding='utf-8')
         Path(vtt_path).write_text(build_vtt(final_subs), encoding='utf-8')
 
+        extra_vf = None
         if burn_captions:
-            # burn subs (requires re-encode video) - warn in UI but support
-            # use subtitles filter with the selected caption font (Noto fallback for non-Latin)
             sub_arg = srt_path.replace('\\', '\\\\').replace(':', '\\:').replace("'", "\\'")
             dub_sample = ' '.join(str(x.get('t') or '') for x in final_subs)
             dub_font = caption_font_for_text(dub_sample, options).get('family') or 'Noto Sans'
             dub_font = dub_font.replace("'", '').replace(':', '')
-            vf = f"subtitles='{sub_arg}':fontsdir={fonts_dir_arg()}:force_style='FontName={dub_font}'"
-            cmd = [ffmpeg_bin(), '-y', '-i', render_source, '-i', final_audio, '-vf', vf,
-                   '-map', '0:v:0', '-map', '1:a:0', '-c:v', 'libx264', '-preset', 'superfast', '-crf', '23',
-                   '-c:a', 'aac', '-b:a', '128k', '-shortest', '-movflags', '+faststart', out_mp4]
-        else:
-            cmd = [ffmpeg_bin(), '-y', '-i', render_source, '-i', final_audio,
-                   '-map', '0:v:0', '-map', '1:a:0', '-c:v', 'copy',
-                   '-c:a', 'aac', '-b:a', '128k', '-shortest', '-movflags', '+faststart', out_mp4]
-        code, _, err = run_cmd(cmd, capture=True)
-        if code != 0 or not os.path.exists(out_mp4) or os.path.getsize(out_mp4) == 0:
-            # fallback: re-encode video if copy failed
-            if not burn_captions:
-                cmd2 = [ffmpeg_bin(), '-y', '-i', render_source, '-i', final_audio,
-                        '-map', '0:v:0', '-map', '1:a:0', '-c:v', 'libx264', '-preset', 'superfast', '-crf', '23',
-                        '-c:a', 'aac', '-b:a', '128k', '-shortest', '-movflags', '+faststart', out_mp4]
-                code2, _, err2 = run_cmd(cmd2, capture=True)
-                if code2 != 0 or not os.path.exists(out_mp4):
-                    dub_results[lang] = {'status': 'failed', 'error': 'Render failed: ' + safe_msg(err2 or err)[-300], 'testMode': test_mode, 'voiceId': voice_id, 'voiceName': voice_name}
-                    _persist_dub_results(dub_results, dub_cfg)
-                    continue
-            else:
-                dub_results[lang] = {'status': 'failed', 'error': 'Render failed: ' + safe_msg(err)[-300], 'testMode': test_mode, 'voiceId': voice_id, 'voiceName': voice_name}
-                _persist_dub_results(dub_results, dub_cfg)
-                continue
+            extra_vf = f"subtitles='{sub_arg}':fontsdir={fonts_dir_arg()}:force_style='FontName={dub_font}'"
+        try:
+            size_aware_encode(
+                render_source,
+                ['-i', render_source, '-i', final_audio, '-shortest'],
+                out_mp4,
+                render_dur,
+                requested_height=options.get('quality') or cfg.get('quality') or 1080,
+                extra_vf=extra_vf,
+                video_map='0:v:0',
+                audio_map='1:a:0',
+            )
+        except Exception as e:
+            dub_results[lang] = {'status': 'failed', 'error': 'Render failed: ' + safe_msg(e)[-300], 'testMode': test_mode, 'voiceId': voice_id, 'voiceName': voice_name}
+            _persist_dub_results(dub_results, dub_cfg)
+            continue
 
         # upload outputs
         step(base_prog + 50, f'Uploading {lang_name} dub', 'rendering')
         base = f"{cfg['userId']}/{cfg['projectId']}/dub_{lang}{'_test' if test_mode else ''}"
         try:
-            video_ref = _make_dub_output_ref(out_mp4, base + '.mp4')
+            video_ref = prepare_output_for_storage(out_mp4, base + '.mp4', render_dur, options)
             audio_ref = _make_dub_output_ref(track_m4a, base + '.m4a')
             srt_ref = _make_dub_output_ref(srt_path, base + '.srt')
             vtt_ref = _make_dub_output_ref(vtt_path, base + '.vtt')
@@ -5172,6 +5567,8 @@ def run_dub_main():
         raise RuntimeError(err)
     patch('jobs', 'id=eq.' + cfg['jobId'], {'status': 'done', 'progress': 100, 'stage': 'Done'})
     patch('projects', 'id=eq.' + cfg['projectId'], {'status': 'done', 'error': warn})
+    if cfg.get('keepSource') is False:
+        cleanup_source_parts()
 
 
 def generate_main():
@@ -5203,33 +5600,13 @@ def generate_main():
     except Exception as e:
         log('transcript lookup failed: ' + safe_msg(e))
 
-    # Always need source video for rendering
+    # Generation always reads the stored source parts.
     step(2, 'Downloading stored source', 'downloading')
     t_download = time.time()
     source_file = 'source.mp4'
-    source_blob_url = cfg.get('sourceBlobUrl') or cfg.get('sourceUrl') or ''
-    if source_blob_url:
-        source_file = download_source_to_local(source_blob_url, 'source.mp4')
-    else:
-        if cfg.get('sourceType') == 'youtube':
-            source_file = download_youtube()
-        else:
-            r = requests.get(cfg['sourceUrl'], stream=True, timeout=120)
-            if not r.ok:
-                raise RuntimeError('Could not download video: HTTP ' + str(r.status_code))
-            ct = (r.headers.get('content-type') or '').lower()
-            ext = 'webm' if 'webm' in ct else ('mkv' if 'matroska' in ct or 'mkv' in ct else ('mov' if 'quicktime' in ct else 'mp4'))
-            source_file = 'source.' + ext
-            with open(source_file, 'wb') as f:
-                for chunk in r.iter_content(chunk_size=1024 * 1024):
-                    if chunk:
-                        f.write(chunk)
-
+    source_file = download_source_to_local(source_ref(), 'source.mp4')
     if not source_file or not os.path.exists(source_file):
-        picked = pick_source_file()
-        if not picked:
-            raise RuntimeError('Downloaded file missing')
-        source_file = picked
+        raise RuntimeError('Could not download the stored source parts. Fetch or upload the video again.')
 
     dur = get_duration(source_file)
     if not dur:
@@ -6203,54 +6580,36 @@ def generate_main():
                         log('voiceover failed for clip ' + str(i+1) + ': ' + safe_msg(voe))
 
                 pth = cfg['userId'] + '/' + c['id'] + '_' + safe_fmt + '.mp4'
-                file_size = os.path.getsize(out) if os.path.exists(out) else 0
                 output_ref = None
                 t_u = time.time()
-                if file_size > 45 * 1024 * 1024:
-                    blob = upload_to_blob(out, pth, content_type='video/mp4')
-                    output_ref = {'storage': 'blob', 'url': blob.get('url'), 'pathname': blob.get('pathname') or pth, 'size': file_size, 'contentType': 'video/mp4'}
-                    log(f'uploaded large clip to blob ({file_size} bytes): {fmt}')
-                else:
-                    with open(out, 'rb') as f:
-                        up = requests.post(
-                            cfg['supabaseUrl'] + '/storage/v1/object/clips/' + pth,
-                            headers={
-                                'apikey': cfg['supabaseKey'],
-                                'Authorization': 'Bearer ' + cfg['jwt'],
-                                'Content-Type': 'video/mp4',
-                                'x-upsert': 'true',
-                            },
-                            data=f,
-                            timeout=300,
-                        )
-                    if not up.ok:
-                        if up.status_code in (400, 413) or 'too large' in (up.text or '').lower() or 'payload' in (up.text or '').lower():
-                            log('supabase upload rejected, falling back to blob: ' + safe_msg(up.text[:200]))
-                            blob = upload_to_blob(out, pth, content_type='video/mp4')
-                            output_ref = {'storage': 'blob', 'url': blob.get('url'), 'pathname': blob.get('pathname') or pth, 'size': file_size, 'contentType': 'video/mp4'}
-                        else:
-                            raise RuntimeError('Upload ' + str(up.status_code) + ': ' + up.text[:200])
-                    else:
-                        output_ref = {'storage': 'supabase', 'path': pth, 'size': file_size}
+                clip_dur = max(0.0, ce - cs)
+                try:
+                    clip_dur = get_duration(out) or clip_dur
+                except Exception:
+                    pass
+                output_ref = prepare_output_for_storage(out, pth, clip_dur, options, fmt=fmt)
                 upload_ms_total += int((time.time() - t_u) * 1000)
                 outputs[fmt] = output_ref
+                def _first_path(_ref):
+                    if not isinstance(_ref, dict):
+                        return None
+                    if _ref.get('path'):
+                        return _ref.get('path')
+                    if isinstance(_ref.get('parts'), list) and _ref['parts']:
+                        p0 = _ref['parts'][0]
+                        return p0.get('path') if isinstance(p0, dict) else str(p0)
+                    return None
                 if primary_path is None or fmt == '9:16':
-                    primary_path = pth if (output_ref and output_ref.get('storage') == 'supabase') else primary_path
+                    primary_path = _first_path(output_ref) or primary_path
                 try:
                     os.remove(out)
                 except Exception:
                     pass
             if not primary_path and outputs:
                 for _fmt, _ref in outputs.items():
-                    if isinstance(_ref, dict) and _ref.get('storage') == 'supabase' and _ref.get('path'):
-                        primary_path = _ref['path']
+                    primary_path = _first_path(_ref) or None
+                    if primary_path:
                         break
-                if not primary_path:
-                    first = list(outputs.values())[0]
-                    if isinstance(first, dict) and first.get('storage') == 'supabase':
-                        primary_path = first.get('path')
-                    elif isinstance(first, str):
-                        primary_path = first
 
             # Thumbnail (frame ~1s in)
             thumb_path = None
@@ -6408,6 +6767,8 @@ def finalize_run(ready_count, failed_count, final_warning=None, failed_errors=No
         final_warning = final_warning[:2000]
     patch('jobs', 'id=eq.' + cfg['jobId'], {'status': 'done', 'progress': 100, 'stage': 'Done'})
     patch('projects', 'id=eq.' + cfg['projectId'], {'status': 'done', 'error': final_warning})
+    if cfg.get('keepSource') is False:
+        cleanup_source_parts()
 
 def stop_sandbox(reason='finished'):
     # We are voluntarily stopping our own sandbox. Stop the SIGTERM handler
@@ -6721,10 +7082,23 @@ def story_script_main():
             # transcribe now
             story_step(10, 'No transcript found - transcribing video', 'transcribing')
             # reuse generate_main-like transcription by running a minimal transcription flow
-            source_blob_url = cfg.get('sourceBlobUrl') or project.get('source_blob_url') or cfg.get('sourceUrl') or ''
-            if not source_blob_url:
+            # Generation reads the stored source parts; old Blob sources are unavailable.
+            project_parts = project.get('source_parts') if isinstance(project.get('source_parts'), list) else []
+            parts = project_parts or cfg.get('sourceParts') or []
+            if not parts:
+                if is_legacy_blob(project.get('source_blob_url')) or is_legacy_blob(cfg.get('sourceBlobUrl')):
+                    raise RuntimeError(LEGACY_SOURCE_MSG)
                 raise RuntimeError('No source video found. Fetch the video first.')
-            source_file = download_source_to_local(source_blob_url, 'source.mp4')
+            prev_parts = cfg.get('sourceParts')
+            prev_size = cfg.get('sourceSize')
+            cfg['sourceParts'] = parts
+            if project.get('source_size') and not prev_size:
+                cfg['sourceSize'] = project.get('source_size')
+            try:
+                source_file = download_source_to_local(parts, 'source.mp4')
+            finally:
+                cfg['sourceParts'] = prev_parts
+                cfg['sourceSize'] = prev_size
             if not source_file or not os.path.exists(source_file):
                 raise RuntimeError('Could not download source for transcription')
             # extract audio and transcribe
@@ -7623,13 +7997,10 @@ def _story_download_clip(storage_path, local_path):
 
 
 def _story_upload_video_file(local_path, storage_path):
-    with open(local_path, 'rb') as f:
-        data = f.read()
-    url = cfg['supabaseUrl'] + '/storage/v1/object/clips/' + storage_path
-    r = requests.post(url, headers={'apikey': cfg['supabaseKey'], 'Authorization': 'Bearer ' + cfg['jwt'], 'Content-Type': 'video/mp4', 'x-upsert': 'true'}, data=data, timeout=300)
-    if not r.ok:
-        raise RuntimeError('Video upload failed: ' + r.text[:200])
-    return cfg['supabaseUrl'] + '/storage/v1/object/public/clips/' + storage_path
+    if os.path.getsize(local_path) > OUTPUT_LIMIT_BYTES:
+        raise RuntimeError('Story scene/chapter is larger than the 48 MB Supabase Storage limit.')
+    up = storage_put(local_path, storage_path, 'video/mp4', bucket=BUCKET)
+    return up.get('publicUrl') or storage_public_url(storage_path, bucket=BUCKET)
 
 
 def _story_ensure_image(scene, global_index):
@@ -8050,37 +8421,21 @@ def story_render_main():
         final_video = _story_join_chapters(chapter_files, 'story_joined.mp4')
 
     story_step(94, 'Saving result', 'rendering')
-    size = os.path.getsize(final_video)
+    duration_sum = sum(float(sc.get('duration_actual') or sc.get('duration_est') or 0) for sc in scenes if isinstance(sc, dict))
+    final_dur = get_duration(final_video)
+    duration_total = final_dur if final_dur > 0.1 else duration_sum
     try:
         import uuid as _uuid
         clip_id = str(_uuid.uuid4())
     except Exception:
         clip_id = story_hash(cfg.get('projectId'), time.time())[:24]
     storage_path = f"{cfg['userId']}/{cfg['projectId']}/{clip_id}_{fmt.replace(':', 'x')}.mp4"
-    public_url = None
-    blob_url = None
-
-    if size > 45 * 1024 * 1024:
-        try:
-            up = upload_to_blob(final_video, storage_path, 'video/mp4')
-            blob_url = up.get('url')
-        except Exception as e:
-            log('blob upload failed, trying supabase: ' + safe_msg(e))
-    if not blob_url:
-        with open(final_video, 'rb') as f:
-            data = f.read()
-        up_url = cfg['supabaseUrl'] + '/storage/v1/object/clips/' + storage_path
-        r = requests.post(up_url, headers={'apikey': cfg['supabaseKey'], 'Authorization': 'Bearer ' + cfg['jwt'], 'Content-Type': 'video/mp4', 'x-upsert': 'true'}, data=data, timeout=300)
-        if not r.ok:
-            try:
-                up = upload_to_blob(final_video, storage_path, 'video/mp4')
-                blob_url = up.get('url')
-            except Exception as e2:
-                raise RuntimeError('Could not upload story video: ' + r.text[:200] + ' / ' + safe_msg(e2)[:200])
-        else:
-            public_url = cfg['supabaseUrl'] + '/storage/v1/object/public/clips/' + storage_path
-
-    out_url = blob_url or public_url
+    output_ref = prepare_output_for_storage(final_video, storage_path, duration_total, options, fmt=fmt)
+    out_url = output_ref.get('publicUrl') or ''
+    if isinstance(output_ref.get('parts'), list) and output_ref['parts']:
+        storage_path = output_ref['parts'][0].get('path') or storage_path
+    elif output_ref.get('path'):
+        storage_path = output_ref.get('path')
     thumb_path = None
     thumb_url = None
     try:
@@ -8096,9 +8451,6 @@ def story_render_main():
     except Exception:
         pass
 
-    duration_sum = sum(float(sc.get('duration_actual') or sc.get('duration_est') or 0) for sc in scenes if isinstance(sc, dict))
-    final_dur = get_duration(final_video)
-    duration_total = final_dur if final_dur > 0.1 else duration_sum
     if final_dur > 0.1 and abs(final_dur - duration_sum) > 0.35:
         log(f'warning: final duration {final_dur:.2f}s differs from scene total {duration_sum:.2f}s')
     clip_row = {
@@ -8111,13 +8463,12 @@ def story_render_main():
         'virality_score': 100,
         'hook_text': (scenes[0].get('narration') or '')[:200],
         'status': 'ready',
-        'storage_path': storage_path if not blob_url else None,
-        'blob_url': blob_url,
+        'storage_path': storage_path,
         'public_url': out_url,
         'thumbnail_path': thumb_path,
         'thumbnail_url': thumb_url,
         'kind': 'story',
-        'outputs': {fmt.replace(':', 'x'): {'url': out_url, 'storage_path': storage_path if not blob_url else None, 'blob_url': blob_url}},
+        'outputs': {fmt.replace(':', 'x'): output_ref},
         'post_copy': {'hook': (scenes[0].get('narration') or '')[:200], 'script': ' '.join([str(sc.get('narration') or '') for sc in scenes])[:2000]},
     }
     try:
@@ -8130,6 +8481,8 @@ def story_render_main():
     story_step(100, 'Done', 'done')
     story_save_project({'status': 'done', 'error': None})
     patch('jobs', 'id=eq.' + cfg['jobId'], {'status': 'done', 'progress': 100, 'stage': 'Done'})
+    if cfg.get('keepSource') is False:
+        cleanup_source_parts()
     return True
 
 
