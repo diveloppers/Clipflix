@@ -571,6 +571,398 @@ def normalize_lang_code(value):
         return s
     return None
 
+
+
+def elevenlabs_key():
+    return (cfg.get('elevenlabsKey') or os.environ.get('ELEVENLABS_API_KEY') or '').strip()
+
+def elevenlabs_fetch_voices():
+    key = elevenlabs_key()
+    if not key:
+        raise RuntimeError('Missing ELEVENLABS_API_KEY')
+    out = []
+    next_token = None
+    for _ in range(5):
+        params = {'page_size': '100', 'include_total_count': 'false'}
+        if next_token:
+            params['next_page_token'] = next_token
+        r = requests.get('https://api.elevenlabs.io/v2/voices', headers={'xi-api-key': key}, params=params, timeout=60)
+        if not r.ok:
+            raise RuntimeError(f'ElevenLabs voices error ({r.status_code}): {r.text[:300]}')
+        j = r.json() or {}
+        out.extend(j.get('voices') or [])
+        if not j.get('has_more') or not j.get('next_page_token'):
+            break
+        next_token = j.get('next_page_token')
+    seen = set(); deduped = []
+    for v in out:
+        vid = str((v or {}).get('voice_id') or '').strip()
+        if not vid or vid in seen: continue
+        seen.add(vid); deduped.append(v)
+    return deduped
+
+def _voice_allowed_for_app(v):
+    cat = str((v or {}).get('category') or '').strip().lower()
+    if v.get('is_owner'):
+        return True
+    if cat == 'premade':
+        return True
+    return False
+
+def _map_voice_for_pick(v):
+    labels = (v or {}).get('labels') or {}
+    if not isinstance(labels, dict): labels = {}
+    def g(k): return str(labels.get(k) or labels.get(k.lower()) or '').strip()
+    return {
+        'id': str(v.get('voice_id') or '').strip(),
+        'name': str(v.get('name') or '').strip(),
+        'gender': g('gender'),
+        'age': g('age'),
+        'accent': g('accent'),
+        'description': str(v.get('description') or '').strip()[:180],
+        'use_case': g('use_case') or g('use case'),
+        'category': str(v.get('category') or '').strip(),
+        'is_owner': bool(v.get('is_owner')),
+    }
+
+def elevenlabs_pick_premade_fallback(voices):
+    mapped = [_map_voice_for_pick(v) for v in voices if _voice_allowed_for_app(v)]
+    premade = [v for v in mapped if v.get('category') == 'premade']
+    pool = premade or mapped
+    if not pool:
+        return None
+    preferred_names = ['Rachel', 'Adam', 'Sarah', 'Charlie', 'Matilda', 'Brian', 'Daniel']
+    by_name = {v['name'].lower(): v for v in pool}
+    for name in preferred_names:
+        if name.lower() in by_name:
+            return by_name[name.lower()]
+    return pool[0]
+
+def elevenlabs_tts_bytes(text, voice_id, model_id='eleven_multilingual_v2', output_format='mp3_44100_128'):
+    key = elevenlabs_key()
+    if not key:
+        raise RuntimeError('Missing ELEVENLABS_API_KEY')
+    url = f'https://api.elevenlabs.io/v1/text-to-speech/{voice_id}'
+    headers = {'xi-api-key': key, 'Content-Type': 'application/json', 'Accept': 'audio/mpeg'}
+    payload = {'text': text, 'model_id': model_id}
+    r = requests.post(url, headers=headers, params={'output_format': output_format}, json=payload, timeout=120)
+    if not r.ok:
+        err = RuntimeError(f'ElevenLabs TTS error ({r.status_code}): {r.text[:400]}')
+        err.status_code = r.status_code
+        err.detail = r.text[:400]
+        raise err
+    return r.content
+
+def elevenlabs_tts_with_fallback(text, voice_id, voices_cache, model_id='eleven_multilingual_v2'):
+    warning = None
+    chosen = voice_id
+    try:
+        audio = elevenlabs_tts_bytes(text, chosen, model_id=model_id)
+        name = ''
+        for v in voices_cache:
+            if str(v.get('voice_id') or '') == chosen:
+                name = str(v.get('name') or '')
+                break
+        return audio, chosen, name, warning
+    except Exception as e:
+        detail = safe_msg(getattr(e, 'detail', '') or str(e))
+        status = getattr(e, 'status_code', None)
+        if status in (400, 401, 402, 403, 404, 422):
+            fb = elevenlabs_pick_premade_fallback(voices_cache)
+            if fb and fb.get('id') and fb.get('id') != chosen:
+                try:
+                    audio = elevenlabs_tts_bytes(text, fb['id'], model_id=model_id)
+                    warning = f"Selected voice was not available on your ElevenLabs plan; used premade voice '{fb.get('name')}' instead."
+                    log(warning)
+                    return audio, fb['id'], fb.get('name') or '', warning
+                except Exception as e2:
+                    raise RuntimeError(f'ElevenLabs TTS failed and fallback also failed: {safe_msg(e2)[:300]} | original: {detail[:200]}')
+        raise
+
+def _voice_cache_key(voice_id, text, model_id, settings):
+    raw = json.dumps({'v': voice_id, 't': text, 'm': model_id, 's': settings or {}}, ensure_ascii=False, sort_keys=True)
+    return hashlib.sha256(raw.encode('utf-8')).hexdigest()
+
+def _voice_cache_paths(key):
+    d = Path('.voice_cache')
+    d.mkdir(parents=True, exist_ok=True)
+    return d / f'{key}.mp3'
+
+def maybe_get_cached_voice_bytes(key):
+    p = _voice_cache_paths(key)
+    if p.exists() and p.stat().st_size > 0:
+        return p.read_bytes()
+    try:
+        url = cfg['supabaseUrl'] + '/storage/v1/object/clips/_vo_cache/' + key + '.mp3'
+        r = requests.get(url, headers={'apikey': cfg['supabaseKey'], 'Authorization': 'Bearer ' + cfg['jwt']}, timeout=30)
+        if r.ok and r.content:
+            p.write_bytes(r.content)
+            return r.content
+    except Exception:
+        pass
+    return None
+
+def maybe_store_cached_voice_bytes(key, data):
+    p = _voice_cache_paths(key)
+    try:
+        p.write_bytes(data)
+    except Exception:
+        pass
+    try:
+        url = cfg['supabaseUrl'] + '/storage/v1/object/clips/_vo_cache/' + key + '.mp3'
+        requests.post(url, headers={'apikey': cfg['supabaseKey'], 'Authorization': 'Bearer ' + cfg['jwt'], 'Content-Type': 'audio/mpeg', 'x-upsert': 'true'}, data=data, timeout=60)
+    except Exception:
+        pass
+
+def ffprobe_duration(path):
+    try:
+        code, out, err = run_cmd([ffprobe_bin(), '-v', 'error', '-show_entries', 'format=duration', '-of', 'default=noprint_wrappers=1:nokey=1', path])
+        if code == 0:
+            val = (out or '').strip().splitlines()[-1].strip()
+            if val:
+                return float(val)
+    except Exception:
+        pass
+    return 0.0
+
+def build_atempo_chain(tempo):
+    t = float(tempo)
+    if t <= 0: t = 1.0
+    parts = []
+    while t < 0.5:
+        parts.append(0.5); t /= 0.5
+    while t > 2.0:
+        parts.append(2.0); t /= 2.0
+    parts.append(t)
+    return ','.join(f'atempo={x:.5f}' for x in parts)
+
+def fit_audio_to_duration(in_path, out_path, target_sec):
+    dur = ffprobe_duration(in_path)
+    target = max(0.2, float(target_sec))
+    if dur <= 0.01:
+        run_cmd([ffmpeg_bin(), '-y', '-f', 'lavfi', '-i', 'anullsrc=r=44100:cl=stereo', '-t', f'{target:.3f}', '-ar', '44100', '-ac', '2', out_path], capture=True, check=True)
+        return
+    tempo = dur / target
+    tempo_clamped = min(1.2, max(0.85, tempo))
+    tmp = out_path + '.tmp.mp3'
+    code, out, err = run_cmd([ffmpeg_bin(), '-y', '-i', in_path, '-filter:a', build_atempo_chain(tempo_clamped), '-ar', '44100', '-ac', '2', tmp], capture=True)
+    if code != 0 or not os.path.exists(tmp):
+        shutil.copyfile(in_path, tmp)
+    new_dur = ffprobe_duration(tmp)
+    if new_dur <= 0.01:
+        shutil.copyfile(in_path, tmp)
+        new_dur = ffprobe_duration(tmp) or dur
+    if new_dur > target + 0.05:
+        code2, _, _ = run_cmd([ffmpeg_bin(), '-y', '-i', tmp, '-af', 'silenceremove=start_periods=1:start_duration=0.05:start_threshold=-40dB:stop_periods=1:stop_duration=0.05:stop_threshold=-40dB,apad', '-t', f'{target:.3f}', '-ar', '44100', '-ac', '2', out_path], capture=True)
+        if code2 != 0 or not os.path.exists(out_path):
+            run_cmd([ffmpeg_bin(), '-y', '-i', tmp, '-t', f'{target:.3f}', '-ar', '44100', '-ac', '2', out_path], capture=True)
+    elif new_dur < target - 0.05:
+        pad = target - new_dur
+        code2, _, _ = run_cmd([ffmpeg_bin(), '-y', '-i', tmp, '-af', f'apad=pad_dur={pad:.3f}', '-t', f'{target:.3f}', '-ar', '44100', '-ac', '2', out_path], capture=True)
+        if code2 != 0 or not os.path.exists(out_path):
+            shutil.copyfile(tmp, out_path)
+    else:
+        code2, _, _ = run_cmd([ffmpeg_bin(), '-y', '-i', tmp, '-t', f'{target:.3f}', '-ar', '44100', '-ac', '2', out_path], capture=True)
+        if code2 != 0 or not os.path.exists(out_path):
+            shutil.copyfile(tmp, out_path)
+    try: os.remove(tmp)
+    except Exception: pass
+
+def pick_voice_with_llm(voices, *, video_summary, topics, language, clip_tone, caption_language):
+    """Pick best ElevenLabs voice via one LLM call. Uses llm() which tries DeepSeek first, then OpenRouter chain."""
+    allowed = []
+    for v in (voices or []):
+        if not isinstance(v, dict) or not v.get('voice_id'):
+            continue
+        labels = v.get('labels') or {}
+        allowed.append({
+            'id': v.get('voice_id'),
+            'name': v.get('name') or '',
+            'category': v.get('category') or '',
+            'gender': (labels.get('gender') or ''),
+            'age': (labels.get('age') or ''),
+            'accent': (labels.get('accent') or ''),
+            'use_case': (labels.get('use_case') or labels.get('use case') or ''),
+            'description': (v.get('description') or '')[:180],
+        })
+    # keep prompt small
+    allowed = allowed[:80]
+    if not allowed:
+        return None, '', 'No voices available for auto selection.', None
+
+    prompt = (
+        'Choose the best ElevenLabs voice for this video voiceover. '
+        'Return ONLY valid JSON: {"voice_id":"...","reason":"short reason"}. '
+        'Pick from the provided voices only. Prefer a natural voice that matches language, tone, and audience. '
+        'Never pick or suggest a real-person imitation.\n'
+        + 'Video summary: ' + str(video_summary or '')[:800] + '\n'
+        + 'Topics: ' + ', '.join([str(t) for t in (topics or [])][:12]) + '\n'
+        + 'Language: ' + str(language or 'unknown') + '\n'
+        + 'Caption/voice language: ' + str(caption_language or 'original') + '\n'
+        + 'Clip tone: ' + str(clip_tone or '')[:300] + '\n'
+        + 'Available voices JSON:\n' + json.dumps(allowed, ensure_ascii=False)[:12000]
+    )
+    try:
+        obj = llm(
+            prompt,
+            system='You select a text-to-speech voice. Reply with ONLY valid JSON.',
+            temperature=0.2,
+            json_mode=True,
+            tag='voice-pick',
+        )
+        if isinstance(obj, dict):
+            vid = str(obj.get('voice_id') or obj.get('id') or '').strip()
+            reason = str(obj.get('reason') or '').strip()[:300]
+            ids = {str(v.get('id') or '') for v in allowed}
+            if vid and vid in ids:
+                name = ''
+                for v in allowed:
+                    if str(v.get('id')) == vid:
+                        name = str(v.get('name') or '')
+                        break
+                return vid, reason or 'Selected by AI for this clip tone/language.', name, None
+        return None, '', 'AI voice selection returned no valid voice; using default premade voice.', 'invalid_selection'
+    except Exception as e:
+        log('voice auto-pick failed: ' + safe_msg(e))
+        return None, '', 'AI voice selection unavailable; using default premade voice.', safe_msg(e)[:200]
+
+
+def synthesize_voiceover_track(segments, clip_start, clip_end, voice_id, voice_name, options, clip_idx):
+    # Build one voice track for a clip. segments are [{s,e,t}] in original/source timeline.
+    vo_opts = (options or {}).get('voiceover') or {}
+    model_id = 'eleven_multilingual_v2'
+    warnings = []
+    used_voice_id = voice_id
+    used_voice_name = voice_name or ''
+    total_chars = 0
+    cache_hits = 0
+    segments_made = 0
+
+    clip_segs = []
+    for seg in (segments or []):
+        s = float(seg.get('s', 0) or 0)
+        e = float(seg.get('e', 0) or 0)
+        txt = str(seg.get('t') or '').strip()
+        if not txt:
+            continue
+        if e <= clip_start + 0.01 or s >= clip_end - 0.01:
+            continue
+        ss = max(s, clip_start)
+        ee = min(e, clip_end)
+        if ee - ss < 0.15:
+            continue
+        clip_segs.append({'s': ss, 'e': ee, 't': txt})
+    if not clip_segs:
+        return None, {'chars': 0, 'cache_hits': 0, 'segments': 0, 'warnings': ['No caption segments found for voiceover.'], 'voice_id': used_voice_id, 'voice_name': used_voice_name}
+
+    voices_cache = []
+    try:
+        voices_cache = elevenlabs_fetch_voices()
+    except Exception as e:
+        log('voiceover: could not fetch voices list for fallback: ' + safe_msg(e))
+
+    tmp_dir = Path(f'vo_clip_{clip_idx}')
+    if tmp_dir.exists():
+        shutil.rmtree(tmp_dir, ignore_errors=True)
+    tmp_dir.mkdir(parents=True, exist_ok=True)
+
+    pieces = []
+    for si, seg in enumerate(clip_segs):
+        text = seg['t']
+        total_chars += len(text)
+        key = _voice_cache_key(used_voice_id, text, model_id, {'lang': (options or {}).get('captionLanguage') or 'original'})
+        cached = maybe_get_cached_voice_bytes(key)
+        audio_bytes = None
+        if cached:
+            audio_bytes = cached
+            cache_hits += 1
+        else:
+            try:
+                audio_bytes, new_voice_id, new_voice_name, warn = elevenlabs_tts_with_fallback(text, used_voice_id, voices_cache, model_id=model_id)
+                if warn:
+                    warnings.append(warn)
+                if new_voice_id and new_voice_id != used_voice_id:
+                    used_voice_id = new_voice_id
+                    used_voice_name = new_voice_name or used_voice_name
+                    key = _voice_cache_key(used_voice_id, text, model_id, {'lang': (options or {}).get('captionLanguage') or 'original'})
+                maybe_store_cached_voice_bytes(key, audio_bytes)
+            except Exception as e:
+                warnings.append(f'TTS failed for a segment: {safe_msg(e)[:220]}')
+                continue
+        if not audio_bytes:
+            continue
+        src_mp3 = tmp_dir / f'seg_{si:03d}_src.mp3'
+        fit_mp3 = tmp_dir / f'seg_{si:03d}_fit.mp3'
+        src_mp3.write_bytes(audio_bytes)
+        target_dur = max(0.2, float(seg['e']) - float(seg['s']))
+        try:
+            fit_audio_to_duration(str(src_mp3), str(fit_mp3), target_dur)
+        except Exception as e:
+            warnings.append(f'Audio fit failed for a segment: {safe_msg(e)[:160]}')
+            run_cmd([ffmpeg_bin(), '-y', '-i', str(src_mp3), '-t', f'{target_dur:.3f}', '-ar', '44100', '-ac', '2', str(fit_mp3)], capture=True)
+        if fit_mp3.exists() and fit_mp3.stat().st_size > 0:
+            pieces.append({'path': str(fit_mp3), 's': float(seg['s']) - clip_start, 'e': float(seg['e']) - clip_start})
+            segments_made += 1
+
+    if not pieces:
+        return None, {'chars': total_chars, 'cache_hits': cache_hits, 'segments': 0, 'warnings': warnings or ['No voiceover segments were generated.'], 'voice_id': used_voice_id, 'voice_name': used_voice_name}
+
+    duration = max(0.5, float(clip_end) - float(clip_start))
+    base = str(tmp_dir / 'base.mp3')
+    run_cmd([ffmpeg_bin(), '-y', '-f', 'lavfi', '-i', 'anullsrc=r=44100:cl=stereo', '-t', f'{duration:.3f}', '-ar', '44100', '-ac', '2', base], capture=True, check=True)
+
+    cmd = [ffmpeg_bin(), '-y', '-i', base]
+    for p in pieces:
+        cmd += ['-i', p['path']]
+    filter_parts = []
+    mix_inputs = ['[0:a]']
+    for i, p in enumerate(pieces, start=1):
+        delay_ms = max(0, int(round(p['s'] * 1000)))
+        filter_parts.append(f"[{i}:a]adelay={delay_ms}|{delay_ms},apad[a{i}]")
+        mix_inputs.append(f'[a{i}]')
+    filter_parts.append(''.join(mix_inputs) + f"amix=inputs={len(mix_inputs)}:normalize=0:duration=first[outa]")
+    out_path = str(tmp_dir / 'voice_track.mp3')
+    cmd += ['-filter_complex', ';'.join(filter_parts), '-map', '[outa]', '-t', f'{duration:.3f}', '-ar', '44100', '-ac', '2', out_path]
+    code, out, err = run_cmd(cmd, capture=True)
+    if code != 0 or not os.path.exists(out_path):
+        raise RuntimeError('Failed to build voice track: ' + (err or out)[-500])
+
+    return out_path, {'chars': total_chars, 'cache_hits': cache_hits, 'segments': segments_made, 'warnings': warnings, 'voice_id': used_voice_id, 'voice_name': used_voice_name}
+
+
+def apply_voiceover_audio(video_path, voice_track, mix_mode='duck', voice_volume=0.9, duck_volume=0.15):
+    if not voice_track or not os.path.exists(voice_track):
+        return False
+    if not os.path.exists(video_path):
+        return False
+    tmp = video_path + '.vo.mp4'
+    vol = max(0.1, min(2.0, float(voice_volume or 0.9)))
+    duck = max(0.0, min(1.0, float(duck_volume if duck_volume is not None else 0.15)))
+    if mix_mode == 'replace':
+        cmd = [ffmpeg_bin(), '-y', '-i', video_path, '-i', voice_track,
+               '-map', '0:v:0', '-map', '1:a:0',
+               '-c:v', 'copy', '-af', f"volume={vol:.3f}",
+               '-c:a', 'aac', '-b:a', '128k', '-shortest', '-movflags', '+faststart', tmp]
+    else:
+        # duck original audio under voiceover
+        filter_complex = (
+            f"[0:a]volume={duck:.3f}[a0];"
+            f"[1:a]volume={vol:.3f}[a1];"
+            f"[a0][a1]amix=inputs=2:duration=first:normalize=0[aout]"
+        )
+        cmd = [ffmpeg_bin(), '-y', '-i', video_path, '-i', voice_track,
+               '-filter_complex', filter_complex,
+               '-map', '0:v:0', '-map', '[aout]',
+               '-c:v', 'copy', '-c:a', 'aac', '-b:a', '128k', '-shortest', '-movflags', '+faststart', tmp]
+    code, out, err = run_cmd(cmd, capture=True)
+    if code != 0 or not os.path.exists(tmp) or os.path.getsize(tmp) == 0:
+        log('voiceover mux failed: ' + safe_msg((err or out)[-400:]))
+        try: os.remove(tmp)
+        except Exception: pass
+        return False
+    os.replace(tmp, video_path)
+    return True
+
 def groq_transcribe(file, offset, language=None):
     lang_code = normalize_lang_code(language)
     for attempt in range(5):
@@ -2603,9 +2995,360 @@ def fetch_main():
     raise RuntimeError('Unknown source type')
 
 
+def _download_clip_output(ref, dest):
+    if not ref:
+        return None
+    if isinstance(ref, str):
+        # could be a supabase storage path
+        if ref.startswith('http://') or ref.startswith('https://'):
+            return download_source_to_local(ref, dest)
+        # treat as supabase storage path
+        url = cfg['supabaseUrl'].rstrip('/') + '/storage/v1/object/authenticated/clips/' + ref.lstrip('/')
+        # download via authenticated request
+        r = requests.get(url, headers={'apikey': cfg['supabaseKey'], 'Authorization': 'Bearer ' + cfg['jwt']}, stream=True, timeout=300)
+        if not r.ok:
+            # try public
+            pub = cfg['supabaseUrl'].rstrip('/') + '/storage/v1/object/public/clips/' + ref.lstrip('/')
+            r = requests.get(pub, stream=True, timeout=300)
+        if not r.ok:
+            raise RuntimeError('Could not download clip output: HTTP ' + str(r.status_code))
+        with open(dest, 'wb') as f:
+            for chunk in r.iter_content(chunk_size=1024*1024):
+                if chunk: f.write(chunk)
+        return dest
+    if isinstance(ref, dict):
+        if ref.get('url'):
+            return download_source_to_local(ref['url'], dest)
+        p = ref.get('path') or ref.get('pathname')
+        if p:
+            return _download_clip_output(p, dest)
+    return None
+
+
+def _upload_rendered_clip(local_path, pth):
+    file_size = os.path.getsize(local_path) if os.path.exists(local_path) else 0
+    if file_size > 45 * 1024 * 1024:
+        blob = upload_to_blob(local_path, pth, content_type='video/mp4')
+        return {'storage': 'blob', 'url': blob.get('url'), 'pathname': blob.get('pathname') or pth, 'size': file_size, 'contentType': 'video/mp4'}
+    with open(local_path, 'rb') as f:
+        up = requests.post(
+            cfg['supabaseUrl'] + '/storage/v1/object/clips/' + pth,
+            headers={
+                'apikey': cfg['supabaseKey'],
+                'Authorization': 'Bearer ' + cfg['jwt'],
+                'Content-Type': 'video/mp4',
+                'x-upsert': 'true',
+            },
+            data=f,
+            timeout=300,
+        )
+    if not up.ok:
+        if up.status_code in (400, 413) or 'too large' in (up.text or '').lower() or 'payload' in (up.text or '').lower():
+            blob = upload_to_blob(local_path, pth, content_type='video/mp4')
+            return {'storage': 'blob', 'url': blob.get('url'), 'pathname': blob.get('pathname') or pth, 'size': file_size, 'contentType': 'video/mp4'}
+        raise RuntimeError('Upload ' + str(up.status_code) + ': ' + up.text[:200])
+    return {'storage': 'supabase', 'path': pth, 'size': file_size}
+
+
+def resolve_voiceover_config(options, *, language, caption_language, segs, picked):
+    """Return (enabled, voice_id, voice_name, reason, warnings)."""
+    vo = (options or {}).get('voiceover') or {}
+    if not isinstance(vo, dict) or not vo.get('enabled'):
+        return False, None, None, None, []
+    warnings = []
+    if not elevenlabs_key():
+        return False, None, None, None, ['Voiceover skipped: missing ELEVENLABS_API_KEY.']
+
+    voices_raw = []
+    try:
+        voices_raw = elevenlabs_fetch_voices()
+    except Exception as e:
+        warnings.append('Could not load ElevenLabs voices: ' + safe_msg(e)[:180])
+
+    mode = str(vo.get('mode') or 'auto').strip().lower()
+    voice_id = str(vo.get('voiceId') or vo.get('voice_id') or '').strip() or None
+    voice_name = str(vo.get('voiceName') or vo.get('voice_name') or '').strip() or None
+    reason = str(vo.get('reason') or '').strip() or None
+
+    # Manual selection
+    if mode == 'manual' and voice_id:
+        # If selected voice is not in allowed/available list, fall back to premade.
+        if voices_raw:
+            ids = {str(v.get('voice_id') or '') for v in voices_raw}
+            if voice_id not in ids:
+                fb = elevenlabs_pick_premade_fallback(voices_raw)
+                if fb:
+                    warnings.append(f'Selected voice is not available on this plan/account; fell back to premade voice "{fb.get("name") or fb.get("voice_id")}".')
+                    voice_id = fb.get('voice_id')
+                    voice_name = fb.get('name') or voice_id
+                    reason = 'Fallback to premade voice (selected voice unavailable on plan/account).'
+                else:
+                    warnings.append('Selected voice is not available and no premade fallback was found.')
+        return True, voice_id, voice_name, (reason or 'Manual voice selection.'), warnings
+
+    # Auto selection
+    topics = []
+    try:
+        proj_rows = rest('projects?id=eq.' + cfg['projectId'] + '&select=topics,summary,video_title,title&limit=1', 'GET')
+        if isinstance(proj_rows, list) and proj_rows:
+            p0 = proj_rows[0] or {}
+            topics = p0.get('topics') or []
+            video_summary = p0.get('summary') or p0.get('video_title') or p0.get('title') or ''
+        else:
+            video_summary = ''
+    except Exception:
+        video_summary = ''
+    # Build a small summary from transcript + picks
+    if not video_summary:
+        video_summary = ' '.join((s.get('t') or '') for s in (segs or [])[:40])[:700]
+    clip_tone = '; '.join([str((p or {}).get('title') or (p or {}).get('hook') or '')[:80] for p in (picked or [])[:5]])
+
+    picked_id, picked_reason, picked_name, pick_err = pick_voice_with_llm(
+        voices_raw,
+        video_summary=video_summary,
+        topics=topics if isinstance(topics, list) else [],
+        language=language,
+        clip_tone=clip_tone,
+        caption_language=caption_language,
+    )
+    if picked_id:
+        return True, picked_id, picked_name or picked_id, picked_reason or 'Selected by AI.', warnings
+    # fallback
+    fb = elevenlabs_pick_premade_fallback(voices_raw)
+    if fb:
+        if picked_reason:
+            warnings.append(picked_reason)
+        return True, fb.get('voice_id'), fb.get('name') or fb.get('voice_id'), 'Default premade voice used (auto-pick unavailable).', warnings
+    warnings.append(picked_reason or 'No ElevenLabs voice available.')
+    return False, None, None, None, warnings
+
+
+def run_voiceover_only_main():
+    options = cfg.get('options') if isinstance(cfg.get('options'), dict) else {}
+    vo = options.get('voiceover') if isinstance(options.get('voiceover'), dict) else {}
+    if not vo.get('enabled'):
+        raise RuntimeError('Voiceover is turned off. Enable voiceover and choose a voice first.')
+
+    # Load transcript
+    trows = rest('transcripts?project_id=eq.' + cfg['projectId'] + '&select=language,segments,full_text&limit=1', 'GET')
+    if not trows:
+        raise RuntimeError('No transcript found for this project. Generate clips first.')
+    trow = trows[0]
+    segs = []
+    for s in (trow.get('segments') or []):
+        segs.append({'s': float(s.get('s', s.get('start', 0)) or 0), 'e': float(s.get('e', s.get('end', 0)) or 0), 't': str(s.get('t', s.get('text', '')) or '').strip()})
+    language = trow.get('language')
+    full_text = trow.get('full_text') or ' '.join(s['t'] for s in segs)
+    if not segs:
+        raise RuntimeError('Transcript is empty. Generate clips first.')
+
+    # For voiceover-only we need caption-language text. Reuse maybe_translate_for_captions? It may need audio parts when using groq audio translation.
+    # Simpler/safer: use original segments unless project options indicate English captions and we can find translated segments by running text-only fallback.
+    caption_lang = str(options.get('captionLanguage') or 'original').strip().lower() or 'original'
+    caption_segs = segs
+    caption_language = language
+    if caption_lang == 'en' and (language or '').lower() not in ('en', 'english'):
+        # Try a text-only LLM translation of segments (no audio download needed).
+        try:
+            translated = []
+            batch = []
+            batch_idx = []
+            def flush_batch():
+                nonlocal translated
+                if not batch: return
+                prompt = 'Translate these subtitle lines to natural English. Return JSON {"lines":[{"i":0,"t":"..."}]} keeping the same order and meaning. Lines:\n' + '\n'.join([f"[{i}] {t}" for i,t in batch])
+                res = llm(prompt, system='You translate subtitles. Reply with ONLY valid JSON.', tag='caption-translate-voiceonly', temperature=0.1)
+                items = ((res or {}).get('lines') or []) if isinstance(res, dict) else []
+                got = {}
+                for it in items:
+                    if isinstance(it, dict):
+                        try: got[int(it.get('i'))] = str(it.get('t') or '').strip()
+                        except Exception: pass
+                for i,t in batch:
+                    translated.append(got.get(i) or t)
+                batch.clear()
+            for idx_s, s in enumerate(segs):
+                batch.append((idx_s, s.get('t') or ''))
+                if len(batch) >= 40:
+                    flush_batch()
+            flush_batch()
+            if len(translated) == len(segs):
+                caption_segs = [{'s': segs[i]['s'], 'e': segs[i]['e'], 't': translated[i]} for i in range(len(segs))]
+                caption_language = 'en'
+                log('voiceover-only: translated caption segments via LLM')
+        except Exception as e:
+            log('voiceover-only caption translation failed, using original: ' + safe_msg(e))
+            caption_segs = segs
+
+    clips = rest('clips?project_id=eq.' + cfg['projectId'] + '&select=id,start_seconds,end_seconds,title,hook,status,output_path,outputs&order=start_seconds.asc', 'GET') or []
+    ready = [c for c in clips if (c.get('status') == 'ready' and (c.get('outputs') or c.get('output_path')))]
+    if not ready:
+        raise RuntimeError('No ready clips found to update. Generate clips first.')
+
+    picked = [{'start': float(c.get('start_seconds') or 0), 'end': float(c.get('end_seconds') or 0), 'title': c.get('title') or '', 'hook': c.get('hook') or ''} for c in ready]
+    enabled, voice_id, voice_name, reason, vo_warnings = resolve_voiceover_config(options, language=language, caption_language=caption_language, segs=caption_segs, picked=picked)
+    if not enabled or not voice_id:
+        raise RuntimeError((vo_warnings and vo_warnings[0]) or 'Voiceover could not be configured.')
+
+    # Persist chosen voice on project options for UI
+    try:
+        proj_rows = rest('projects?id=eq.' + cfg['projectId'] + '&select=options&limit=1', 'GET')
+        cur_opts = {}
+        if isinstance(proj_rows, list) and proj_rows and isinstance(proj_rows[0].get('options'), dict):
+            cur_opts = dict(proj_rows[0].get('options') or {})
+        cur_vo = dict(cur_opts.get('voiceover') or {})
+        cur_vo.update({'enabled': True, 'selectedVoiceId': voice_id, 'selectedVoiceName': voice_name or '', 'reason': reason or '', 'lastMode': 'voiceover_only'})
+        cur_opts['voiceover'] = cur_vo
+        patch('projects', 'id=eq.' + cfg['projectId'], {'options': cur_opts})
+    except Exception as e:
+        log('failed to persist voiceover selection: ' + safe_msg(e))
+
+    warnings = list(vo_warnings)
+    total_chars = 0
+    total_hits = 0
+    total_segments = 0
+    for i, c in enumerate(ready):
+        pct = 10 + int(85 * i / max(1, len(ready)))
+        step(pct, f"Adding voiceover {i+1}/{len(ready)}", 'rendering')
+        outputs = c.get('outputs') if isinstance(c.get('outputs'), dict) else {}
+        # prefer 9:16/primary then any
+        ref = None
+        ref_fmt = None
+        for fmt_try in ['9:16', '1:1', '4:5', '16:9']:
+            if fmt_try in outputs:
+                ref = outputs[fmt_try]; ref_fmt = fmt_try; break
+        if ref is None and outputs:
+            ref_fmt = list(outputs.keys())[0]
+            ref = outputs[ref_fmt]
+        if ref is None:
+            ref = c.get('output_path')
+            ref_fmt = 'primary'
+        local = f'vo_in_{i}.mp4'
+        try:
+            _download_clip_output(ref, local)
+        except Exception as e:
+            warnings.append(f'Clip {i+1}: could not download for voiceover ({safe_msg(e)[:160]}).')
+            continue
+        try:
+            track, stats = synthesize_voiceover_track(caption_segs, float(c.get('start_seconds') or 0), float(c.get('end_seconds') or 0), voice_id, voice_name, options, i)
+            total_chars += int(stats.get('chars') or 0)
+            total_hits += int(stats.get('cache_hits') or 0)
+            total_segments += int(stats.get('segments') or 0)
+            for w in (stats.get('warnings') or []):
+                warnings.append(f'Clip {i+1}: {w}')
+            used_voice_id = stats.get('voice_id') or voice_id
+            used_voice_name = stats.get('voice_name') or voice_name
+            if used_voice_id != voice_id:
+                # plan fallback happened; persist it
+                voice_id, voice_name = used_voice_id, used_voice_name
+                try:
+                    proj_rows = rest('projects?id=eq.' + cfg['projectId'] + '&select=options&limit=1', 'GET')
+                    cur_opts = {}
+                    if isinstance(proj_rows, list) and proj_rows and isinstance(proj_rows[0].get('options'), dict):
+                        cur_opts = dict(proj_rows[0].get('options') or {})
+                    cur_vo = dict(cur_opts.get('voiceover') or {})
+                    cur_vo.update({'selectedVoiceId': voice_id, 'selectedVoiceName': voice_name or '', 'reason': (reason or '') + ' (fallback applied)'})
+                    cur_opts['voiceover'] = cur_vo
+                    patch('projects', 'id=eq.' + cfg['projectId'], {'options': cur_opts})
+                except Exception:
+                    pass
+            if track:
+                ok = apply_voiceover_audio(local, track, mix_mode=str(vo.get('mix') or 'duck'), voice_volume=float(vo.get('volume') or 0.9), duck_volume=0.15)
+                if not ok:
+                    warnings.append(f'Clip {i+1}: voiceover mux failed; kept original audio.')
+                # re-upload (replace same ref)
+                try:
+                    if isinstance(ref, dict) and ref.get('storage') == 'blob' and (ref.get('pathname') or ref.get('path')):
+                        pth = ref.get('pathname') or ref.get('path')
+                        new_ref = _upload_rendered_clip(local, pth)
+                        outputs[ref_fmt] = new_ref
+                    elif isinstance(ref, dict) and ref.get('storage') == 'supabase' and ref.get('path'):
+                        pth = ref['path']
+                        new_ref = _upload_rendered_clip(local, pth)
+                        outputs[ref_fmt] = new_ref
+                    elif isinstance(ref, str) and not ref.startswith('http'):
+                        new_ref = _upload_rendered_clip(local, ref)
+                        # update primary path case
+                        outputs[ref_fmt] = new_ref
+                    else:
+                        # can't safely replace URL ref; upload as new supabase path
+                        pth = cfg['userId'] + '/' + str(c['id']) + '_vo.mp4'
+                        new_ref = _upload_rendered_clip(local, pth)
+                        outputs[ref_fmt] = new_ref
+                    patch('clips', 'id=eq.' + c['id'], {'outputs': outputs, 'output_path': (c.get('output_path') or (new_ref.get('path') if isinstance(new_ref, dict) else None))})
+                except Exception as e:
+                    warnings.append(f'Clip {i+1}: failed to upload voiced clip ({safe_msg(e)[:180]}).')
+            else:
+                warnings.append(f'Clip {i+1}: no voiceover audio generated; kept original audio.')
+        except Exception as e:
+            warnings.append(f'Clip {i+1}: voiceover failed ({safe_msg(e)[:200]}).')
+        finally:
+            try: os.remove(local)
+            except Exception: pass
+
+    # Log usage
+    try:
+        insert('ai_logs', {
+            'project_id': cfg['projectId'],
+            'model': 'elevenlabs/voiceover',
+            'prompt_tokens': total_chars,
+            'completion_tokens': total_segments,
+            'success': True,
+            'error': None,
+            'stage': 'voiceover_only',
+            'meta': {'chars': total_chars, 'cache_hits': total_hits, 'segments': total_segments, 'voice_id': voice_id, 'voice_name': voice_name, 'mode': 'voiceover_only'}
+        })
+    except Exception:
+        # schema may not have stage/meta; try minimal
+        try:
+            insert('ai_logs', {
+                'project_id': cfg['projectId'],
+                'model': 'elevenlabs/voiceover',
+                'prompt_tokens': total_chars,
+                'completion_tokens': total_segments,
+                'success': True,
+                'error': ('chars=' + str(total_chars) + ' cache_hits=' + str(total_hits) + ' segments=' + str(total_segments) + ' voice=' + str(voice_name or voice_id))[:280],
+            })
+        except Exception:
+            pass
+
+    # Persist usage summary on project options
+    try:
+        proj_rows = rest('projects?id=eq.' + cfg['projectId'] + '&select=options&limit=1', 'GET')
+        cur_opts = {}
+        if isinstance(proj_rows, list) and proj_rows and isinstance(proj_rows[0].get('options'), dict):
+            cur_opts = dict(proj_rows[0].get('options') or {})
+        cur_vo = dict(cur_opts.get('voiceover') or {})
+        cur_vo.update({'selectedVoiceId': voice_id, 'selectedVoiceName': voice_name or '', 'reason': reason or '', 'lastCharsUsed': total_chars, 'lastCacheHits': total_hits, 'lastSegments': total_segments, 'lastRunAt': int(time.time())})
+        cur_opts['voiceover'] = cur_vo
+        patch('projects', 'id=eq.' + cfg['projectId'], {'options': cur_opts})
+    except Exception:
+        pass
+
+    warn = None
+    clean = []
+    seen = set()
+    for w in warnings:
+        ww = str(w or '').strip()
+        if ww and ww not in seen:
+            seen.add(ww); clean.append(ww)
+    if clean:
+        warn = ('Voiceover updated with warnings: ' + ' | '.join(clean))[:1000]
+    else:
+        warn = f'Voiceover applied ({voice_name or voice_id}). Characters used: {total_chars} (cache hits: {total_hits}).'
+    patch('jobs', 'id=eq.' + cfg['jobId'], {'status': 'done', 'progress': 100, 'stage': 'Done'})
+    patch('projects', 'id=eq.' + cfg['projectId'], {'status': 'done', 'error': warn})
+
+
 def generate_main():
     trimmed_note = None
     options = cfg.get('options') if isinstance(cfg.get('options'), dict) else {}
+
+    # Voiceover-only rerun: reuse existing clips/transcript, only regenerate/apply voice audio.
+    if options.get('voiceoverOnly'):
+        step(2, 'Preparing voiceover rerun', 'rendering')
+        run_voiceover_only_main()
+        return
 
     delete_rows('clips', 'project_id=eq.' + cfg['projectId'])
     # Keep transcript if it exists and we are reusing it
@@ -3448,6 +4191,46 @@ def generate_main():
     except Exception:
         pass
 
+    # Voiceover (optional, ElevenLabs)
+    vo_enabled = False
+    vo_voice_id = None
+    vo_voice_name = None
+    vo_reason = None
+    vo_warnings = []
+    vo_total_chars = 0
+    vo_total_cache_hits = 0
+    vo_total_segments = 0
+    voiceover_cfg = (options.get('voiceover') if isinstance(options.get('voiceover'), dict) else {})
+    if isinstance(voiceover_cfg, dict) and voiceover_cfg.get('enabled'):
+        step(62, 'Preparing voiceover', 'rendering')
+        vo_enabled, vo_voice_id, vo_voice_name, vo_reason, vo_warnings = resolve_voiceover_config(
+            options,
+            language=language,
+            caption_language=caption_language,
+            segs=caption_segs,
+            picked=picked,
+        )
+        for w in vo_warnings:
+            caption_warnings.append('[Voiceover] ' + str(w))
+        if vo_enabled and vo_voice_id:
+            log(f'voiceover enabled: voice={vo_voice_name or vo_voice_id} reason={vo_reason or ""}')
+            # Persist chosen voice so project UI can show it and allow re-run only voice step.
+            try:
+                proj_rows2 = rest('projects?id=eq.' + cfg['projectId'] + '&select=options&limit=1', 'GET')
+                cur_opts2 = {}
+                if isinstance(proj_rows2, list) and proj_rows2 and isinstance(proj_rows2[0].get('options'), dict):
+                    cur_opts2 = dict(proj_rows2[0].get('options') or {})
+                cur_vo2 = dict(cur_opts2.get('voiceover') or {})
+                cur_vo2.update({'enabled': True, 'selectedVoiceId': vo_voice_id, 'selectedVoiceName': vo_voice_name or '', 'reason': vo_reason or ''})
+                cur_opts2['voiceover'] = cur_vo2
+                patch('projects', 'id=eq.' + cfg['projectId'], {'options': cur_opts2})
+            except Exception as e:
+                log('failed to persist selected voice: ' + safe_msg(e))
+        else:
+            if not vo_warnings:
+                caption_warnings.append('[Voiceover] Voiceover was requested but no voice could be selected.')
+            vo_enabled = False
+
     # Project thumbnail (generate if missing) - best-effort, must never fail the run
     try:
         if not thumb_public_set.get('done'):
@@ -3522,6 +4305,59 @@ def generate_main():
                     else:
                         render_clip(work_source, cs, ce, cw, c.get('hook') or '', options, out, i, False, fmt=fmt, caption_state=caption_state, caption_words=render_words)
                 render_ms_total += int((time.time() - t_r) * 1000)
+
+                # Optional ElevenLabs voiceover (applied after captions are burned in).
+                if vo_enabled and vo_voice_id and os.path.exists(out):
+                    try:
+                        step(pct, f"Adding voiceover {i+1}/{len(clips)} ({fmt})", 'rendering')
+                        vo_track, vo_stats = synthesize_voiceover_track(
+                            caption_segs,
+                            cs,
+                            ce,
+                            vo_voice_id,
+                            vo_voice_name,
+                            options,
+                            f'{i}_{safe_fmt}',
+                        )
+                        vo_total_chars += int((vo_stats or {}).get('chars') or 0)
+                        vo_total_cache_hits += int((vo_stats or {}).get('cache_hits') or 0)
+                        vo_total_segments += int((vo_stats or {}).get('segments') or 0)
+                        for vw in ((vo_stats or {}).get('warnings') or []):
+                            caption_warnings.append(f'[Voiceover clip {i+1} {fmt}] {vw}')
+                        new_vid = (vo_stats or {}).get('voice_id') or vo_voice_id
+                        new_vname = (vo_stats or {}).get('voice_name') or vo_voice_name
+                        if new_vid and new_vid != vo_voice_id:
+                            vo_voice_id = new_vid
+                            vo_voice_name = new_vname
+                            caption_warnings.append(f'[Voiceover] Fell back to premade voice "{vo_voice_name or vo_voice_id}".')
+                            try:
+                                proj_rows3 = rest('projects?id=eq.' + cfg['projectId'] + '&select=options&limit=1', 'GET')
+                                cur_opts3 = {}
+                                if isinstance(proj_rows3, list) and proj_rows3 and isinstance(proj_rows3[0].get('options'), dict):
+                                    cur_opts3 = dict(proj_rows3[0].get('options') or {})
+                                cur_vo3 = dict(cur_opts3.get('voiceover') or {})
+                                cur_vo3.update({'selectedVoiceId': vo_voice_id, 'selectedVoiceName': vo_voice_name or '', 'reason': (vo_reason or '') + ' (fallback applied)'})
+                                cur_opts3['voiceover'] = cur_vo3
+                                patch('projects', 'id=eq.' + cfg['projectId'], {'options': cur_opts3})
+                            except Exception:
+                                pass
+                        if vo_track:
+                            mixed_ok = apply_voiceover_audio(
+                                out,
+                                vo_track,
+                                mix_mode=str(voiceover_cfg.get('mix') or 'duck'),
+                                voice_volume=float(voiceover_cfg.get('volume') or 0.9),
+                                duck_volume=0.15,
+                            )
+                            if not mixed_ok:
+                                caption_warnings.append(f'[Voiceover clip {i+1} {fmt}] mux failed; original audio kept.')
+                        else:
+                            caption_warnings.append(f'[Voiceover clip {i+1} {fmt}] no voiceover audio generated; original audio kept.')
+                    except Exception as voe:
+                        # Quota/plan/API failures must not fail the clip.
+                        caption_warnings.append(f'[Voiceover clip {i+1} {fmt}] failed ({safe_msg(voe)[:220]}); original audio kept.')
+                        log('voiceover failed for clip ' + str(i+1) + ': ' + safe_msg(voe))
+
                 pth = cfg['userId'] + '/' + c['id'] + '_' + safe_fmt + '.mp4'
                 file_size = os.path.getsize(out) if os.path.exists(out) else 0
                 output_ref = None
@@ -3632,6 +4468,45 @@ def generate_main():
                     patch('clips', 'id=eq.' + c['id'], {'status': 'failed'})
                 except Exception:
                     pass
+
+    # Voiceover usage logging / summary
+    if voiceover_cfg.get('enabled'):
+        if vo_enabled and vo_voice_id:
+            try:
+                insert('ai_logs', {
+                    'project_id': cfg['projectId'],
+                    'model': 'elevenlabs/text-to-speech',
+                    'prompt_tokens': int(vo_total_chars),
+                    'completion_tokens': int(vo_total_segments),
+                    'success': True,
+                    'error': ('chars=' + str(int(vo_total_chars)) + ' cache_hits=' + str(int(vo_total_cache_hits)) + ' segments=' + str(int(vo_total_segments)) + ' voice=' + str(vo_voice_name or vo_voice_id))[:280],
+                })
+            except Exception:
+                pass
+            try:
+                proj_rows4 = rest('projects?id=eq.' + cfg['projectId'] + '&select=options&limit=1', 'GET')
+                cur_opts4 = {}
+                if isinstance(proj_rows4, list) and proj_rows4 and isinstance(proj_rows4[0].get('options'), dict):
+                    cur_opts4 = dict(proj_rows4[0].get('options') or {})
+                cur_vo4 = dict(cur_opts4.get('voiceover') or {})
+                cur_vo4.update({
+                    'enabled': True,
+                    'selectedVoiceId': vo_voice_id,
+                    'selectedVoiceName': vo_voice_name or '',
+                    'reason': vo_reason or '',
+                    'lastCharsUsed': int(vo_total_chars),
+                    'lastCacheHits': int(vo_total_cache_hits),
+                    'lastSegments': int(vo_total_segments),
+                    'lastRunAt': int(time.time()),
+                })
+                cur_opts4['voiceover'] = cur_vo4
+                patch('projects', 'id=eq.' + cfg['projectId'], {'options': cur_opts4})
+            except Exception:
+                pass
+            caption_warnings.append(f'[Voiceover] Voice: {vo_voice_name or vo_voice_id}. Characters used: {int(vo_total_chars)} (cache hits: {int(vo_total_cache_hits)}).')
+        elif not vo_enabled:
+            # warning already added
+            pass
 
     warn_msgs = []
     if trimmed_note:

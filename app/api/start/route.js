@@ -59,23 +59,12 @@ export async function POST(req) {
     return Response.json({ error: message }, { status });
   }
 
-  if (requestedStage === 'generate') {
-    if (!project.source_blob_url && !project.source_url) {
-      return fail('Fetch the video first before generating clips.');
-    }
-  }
-
   const { data: st } = await sb.from('settings').select('*').eq('user_id', user.id).maybeSingle();
 
   const groqKey = process.env.GROQ_API_KEY || (st && st.groq_key) || '';
   const openrouterKey = process.env.OPENROUTER_API_KEY || (st && st.openrouter_key) || '';
   const deepseekKey = process.env.DEEPSEEK_API_KEY || '';
-  // For fetch of uploads/urls we may not need AI keys, but keep simple: require for generate only.
-  if (requestedStage === 'generate') {
-    if (!groqKey) return fail('Missing GROQ_API_KEY in Vercel environment variables.');
-    if (!openrouterKey && !deepseekKey) return fail('Missing OPENROUTER_API_KEY or DEEPSEEK_API_KEY in Vercel environment variables.');
-  }
-  // For YouTube fetch we don't need AI keys either.
+  const elevenlabsKey = process.env.ELEVENLABS_API_KEY || '';
 
   let models;
   if (process.env.OPENROUTER_MODELS && process.env.OPENROUTER_MODELS.trim()) {
@@ -90,6 +79,21 @@ export async function POST(req) {
 
   const options = (project && project.options && typeof project.options === 'object') ? project.options : {};
   const maxClips = Number(options.maxClips || (st && st.max_clips) || 5);
+  const voiceoverOnly = !!(options && options.voiceoverOnly);
+
+  if (requestedStage === 'generate') {
+    if (!voiceoverOnly && !project.source_blob_url && !project.source_url) {
+      return fail('Fetch the video first before generating clips.');
+    }
+  }
+
+  // For fetch of uploads/urls we may not need AI keys, but keep simple: require for generate only.
+  // Voiceover-only may need AI for auto-pick/translation, so keep same requirement.
+  if (requestedStage === 'generate') {
+    if (!groqKey) return fail('Missing GROQ_API_KEY in Vercel environment variables.');
+    if (!openrouterKey && !deepseekKey) return fail('Missing OPENROUTER_API_KEY or DEEPSEEK_API_KEY in Vercel environment variables.');
+  }
+  // For YouTube fetch we don't need AI keys either.
 
   // Ensure job exists / is marked running
   const jobRowId = jobId || null;
@@ -155,6 +159,7 @@ export async function POST(req) {
       openrouterKey,
       deepseekKey,
       deepseekModel: process.env.DEEPSEEK_MODEL || 'deepseek-chat',
+      elevenlabsKey,
       models,
       appUrl: new URL(req.url).origin,
       sandboxId: sandbox.sandboxId,

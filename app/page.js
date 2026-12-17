@@ -528,9 +528,11 @@ function LibraryTab({ projects, loading, onNew, onDelete, onDeleteFailed, onFree
 function AccountTab({ projects, storageBytes, onSignOut }) {
   const [email, setEmail] = useState('');
   const [theme, setTheme] = useState(DEFAULT_THEME);
+  const [health, setHealth] = useState(null);
   useEffect(() => {
     supabase.auth.getUser().then(({ data }) => setEmail(data?.user?.email || ''));
     setTheme(getStoredTheme());
+    fetch('/api/health').then((r) => r.json()).then(setHealth).catch(() => setHealth(null));
   }, []);
 
   function pickTheme(id) {
@@ -588,6 +590,20 @@ function AccountTab({ projects, storageBytes, onSignOut }) {
           </div>
         </div>
         {failed > 0 && <p className='warn' style={{ marginTop: 12, marginBottom: 0 }}>{failed} failed project{failed === 1 ? '' : 's'} — you can retry them from the Library.</p>}
+      </div>
+
+      <div className='card'>
+        <h3 className='section-title' style={{ marginBottom: 8 }}>Environment</h3>
+        <p className='muted' style={{ marginTop: 0 }}>Server-side API keys (values are never shown).</p>
+        <div style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
+          {[['GROQ_API_KEY', health?.groq], ['OPENROUTER_API_KEY', health?.openrouter], ['ELEVENLABS_API_KEY', health?.elevenlabs]].map(([name, ok]) => (
+            <div key={name} style={{ display: 'flex', justifyContent: 'space-between', gap: 10, padding: '10px 12px', background: '#101014', border: '1px solid #2a2a2f', borderRadius: 10 }}>
+              <span style={{ fontSize: 13, fontWeight: 700, wordBreak: 'break-word' }}>{name}</span>
+              <span className='tiny' style={{ color: ok ? '#7ee2a0' : '#f6c36a', fontWeight: 700, flexShrink: 0 }}>{ok ? 'Configured' : 'Missing'}</span>
+            </div>
+          ))}
+        </div>
+        <p className='tiny' style={{ marginTop: 10, marginBottom: 0 }}>ELEVENLABS_API_KEY is only needed for optional voiceover.</p>
       </div>
 
       <div className='card'>
