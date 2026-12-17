@@ -149,7 +149,9 @@ export default function ProjectPage() {
   const [genLongLength, setGenLongLength] = useState('10-15');
   const [genLongMode, setGenLongMode] = useState('best_segment');
   const [genCaptionSize, setGenCaptionSize] = useState('large');
+  const [genCaptions, setGenCaptions] = useState(true);
   const [genVoiceover, setGenVoiceover] = useState({ enabled: false, mode: 'auto', voiceId: '', voiceName: '', mix: 'duck', volume: 0.9, language: 'same' });
+  const [usage, setUsage] = useState({ cfToday: 0, voiceMonth: 0 });
   const [storyAngle, setStoryAngle] = useState('60s_story');
   const [storyAngleText, setStoryAngleText] = useState('');
   const [storyLength, setStoryLength] = useState('60');
@@ -159,6 +161,7 @@ export default function ProjectPage() {
   const [storyCaptions, setStoryCaptions] = useState(true);
   const [storyVoiceId, setStoryVoiceId] = useState('');
   const [storyVoiceMode, setStoryVoiceMode] = useState('auto');
+  const [storyVoiceEnabled, setStoryVoiceEnabled] = useState(true);
   const [storyRightsOk, setStoryRightsOk] = useState(false);
   const [storyIdeaText, setStoryIdeaText] = useState('');
   const [voices, setVoices] = useState([]);
@@ -168,6 +171,7 @@ export default function ProjectPage() {
   const [voicePreviewing, setVoicePreviewing] = useState('');
   const voiceAudioRef = useRef(null);
   const hydratedProjectIdRef = useRef(null);
+  const autoStartedRef = useRef('');
   const [dubTestMode, setDubTestMode] = useState(true);
   const [dubLangs, setDubLangs] = useState(['es']);
   const [dubVoices, setDubVoices] = useState({});
@@ -200,6 +204,20 @@ export default function ProjectPage() {
     } catch {
       transcript = null;
     }
+    try {
+      const now = new Date();
+      const monthStart = new Date(Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), 1)).toISOString();
+      const dayStart = new Date(); dayStart.setUTCHours(0, 0, 0, 0);
+      const { data: logs } = await supabase.from('ai_logs').select('model,prompt_tokens,input_tokens,created_at').gte('created_at', monthStart);
+      let cfToday = 0; let voiceMonth = 0;
+      for (const row of (logs || [])) {
+        const model = String(row.model || '');
+        const val = Number(row.input_tokens != null ? row.input_tokens : row.prompt_tokens) || 0;
+        if (model === 'cloudflare-flux-1-schnell' && new Date(row.created_at) >= dayStart) cfToday += val;
+        if (model.startsWith('elevenlabs')) voiceMonth += val;
+      }
+      setUsage({ cfToday, voiceMonth });
+    } catch {}
     const merged = data ? { ...data, transcript } : data;
     setProject(merged);
     if (data && hydratedProjectIdRef.current !== data.id) {
@@ -222,6 +240,7 @@ export default function ProjectPage() {
       if (o.longMode) setGenLongMode(o.longMode);
       if (o.maxClips) setGenMax(Number(o.maxClips));
       if (o.captionSize) setGenCaptionSize(o.captionSize);
+      if (typeof o.captions === 'boolean') setGenCaptions(o.captions);
       if (o.voiceover && typeof o.voiceover === 'object') setGenVoiceover((prev) => ({ ...prev, ...o.voiceover }));
       if (o.dub && typeof o.dub === 'object') {
         if (Array.isArray(o.dub.targetLangs) && o.dub.targetLangs.length) setDubLangs(o.dub.targetLangs.slice(0, 3));
@@ -242,6 +261,9 @@ export default function ProjectPage() {
         if (o.story.voiceMode) setStoryVoiceMode(o.story.voiceMode);
         if (o.story.voiceId) setStoryVoiceId(o.story.voiceId);
         if (o.story.ideaText) setStoryIdeaText(o.story.ideaText);
+        if (typeof o.story.voiceEnabled === 'boolean') setStoryVoiceEnabled(o.story.voiceEnabled);
+        else if (o.voiceover && typeof o.voiceover.enabled === 'boolean') setStoryVoiceEnabled(o.voiceover.enabled);
+        if (o.story.rightsOk) setStoryRightsOk(true);
       }
       if (data.source_type === 'idea' && !o.outputType) setGenOutputType('story');
     }
@@ -251,7 +273,25 @@ export default function ProjectPage() {
   useEffect(() => { load(); }, [load]);
 
   useEffect(() => {
-    const needVoices = genVoiceover.enabled || genOutputType === 'dub';
+    if (!project?.id || project.status !== 'fetched') return;
+    const auto = project?.options?.autoStartStage;
+    if (!auto) return;
+    const key = project.id + ':' + auto;
+    if (autoStartedRef.current === key) return;
+    autoStartedRef.current = key;
+    (async () => {
+      try {
+        const nextOpts = { ...(project.options || {}) };
+        delete nextOpts.autoStartStage;
+        await supabase.from('projects').update({ options: nextOpts }).eq('id', project.id);
+        if (auto === 'story_script') await startStage('story_script');
+        else await startStage('generate');
+      } catch (e) { setErr((e && e.message) || String(e)); }
+    })();
+  }, [project?.id, project?.status, project?.options?.autoStartStage]);
+
+  useEffect(() => {
+    const needVoices = genVoiceover.enabled || genOutputType === 'dub' || (genOutputType === 'story' && storyVoiceEnabled && storyVoiceMode === 'manual');
     if (!needVoices) return;
     if (voices.length > 0 || voicesLoading) return;
     let cancelled = false;
@@ -273,7 +313,7 @@ export default function ProjectPage() {
       if (!cancelled) setVoicesLoading(false);
     })();
     return () => { cancelled = true; };
-  }, [genVoiceover.enabled, genOutputType, voices.length, voicesLoading]);
+  }, [genVoiceover.enabled, genOutputType, storyVoiceEnabled, storyVoiceMode, voices.length, voicesLoading]);
 
   useEffect(() => {
     const ch = supabase
@@ -312,7 +352,7 @@ export default function ProjectPage() {
           quality: String(genQuality),
           ai_query: genQuery.trim() || null,
           output_formats: formatsToSave,
-          options: { jumpCuts: genJumpCuts, hookOverlay: genHookOverlay, smartReframe: genSmartReframe, captionStyle: genCaptionStyle, language: genLanguage, captionLanguage: genCaptionLang, copyLanguage: genCopyLang, outputType: genOutputType, longLength: genLongLength, longMode: genLongMode, maxClips: Number(genMax) || 5, captionSize: genCaptionSize, voiceover: { ...genVoiceover, selectedVoiceId: undefined, selectedVoiceName: undefined, reason: undefined }, voiceoverOnly, dub: { ...(project?.options?.dub || {}), ...dubCfg } },
+          options: { jumpCuts: genJumpCuts, hookOverlay: genHookOverlay, smartReframe: genSmartReframe, captionStyle: genCaptionStyle, language: genLanguage, captionLanguage: genCaptionLang, copyLanguage: genCopyLang, outputType: genOutputType, longLength: genLongLength, longMode: genLongMode, maxClips: Number(genMax) || 5, captionSize: genCaptionSize, captions: genCaptions, voiceover: { ...genVoiceover, selectedVoiceId: undefined, selectedVoiceName: undefined, reason: undefined }, voiceoverOnly, dub: { ...(project?.options?.dub || {}), ...dubCfg } },
           error: null,
         }).eq('id', project.id);
       } else if (stage === 'story_script') {
@@ -331,12 +371,14 @@ export default function ProjectPage() {
           ideaText: storyIdeaText || '',
           captionSize: genCaptionSize || 'large',
           language: genLanguage || 'auto',
+          voiceEnabled: !!storyVoiceEnabled,
+          rightsOk: !!storyRightsOk,
         };
         await supabase.from('projects').update({
           quality: String(genQuality),
           ai_query: genQuery.trim() || null,
           output_formats: [storyFormat || '9:16'],
-          options: { ...(project?.options || {}), outputType: 'story', language: genLanguage, captionSize: genCaptionSize, captionStyle: genCaptionStyle, hookOverlay: genHookOverlay, voiceover: { enabled: true, mode: storyVoiceMode || 'auto', voiceId: storyVoiceMode === 'manual' ? (storyVoiceId || '') : '', voiceName: '', mix: 'replace', volume: 1.0, language: 'same' }, story: storyOpts },
+          options: { ...(project?.options || {}), outputType: 'story', language: genLanguage, captionSize: genCaptionSize, captionStyle: genCaptionStyle, hookOverlay: genHookOverlay, voiceover: { enabled: !!storyVoiceEnabled, mode: storyVoiceMode || 'auto', voiceId: storyVoiceMode === 'manual' ? (storyVoiceId || '') : '', voiceName: '', mix: 'replace', volume: 1.0, language: 'same' }, story: storyOpts },
           error: null,
         }).eq('id', project.id);
       } else if (String(stage).startsWith('story_')) {
@@ -354,10 +396,12 @@ export default function ProjectPage() {
           ideaText: storyIdeaText || (project?.options?.story?.ideaText || ''),
           captionSize: genCaptionSize || 'large',
           language: genLanguage || 'auto',
+          voiceEnabled: !!storyVoiceEnabled,
+          rightsOk: !!storyRightsOk,
         };
         await supabase.from('projects').update({
           output_formats: [storyFormat || '9:16'],
-          options: { ...(project?.options || {}), outputType: 'story', language: genLanguage, captionSize: genCaptionSize, captionStyle: genCaptionStyle, hookOverlay: genHookOverlay, voiceover: { enabled: true, mode: storyVoiceMode || 'auto', voiceId: storyVoiceMode === 'manual' ? (storyVoiceId || '') : '', voiceName: (project?.options?.voiceover?.voiceName || ''), mix: 'replace', volume: 1.0, language: 'same' }, story: storyOpts },
+          options: { ...(project?.options || {}), outputType: 'story', language: genLanguage, captionSize: genCaptionSize, captionStyle: genCaptionStyle, hookOverlay: genHookOverlay, voiceover: { enabled: !!storyVoiceEnabled, mode: storyVoiceMode || 'auto', voiceId: storyVoiceMode === 'manual' ? (storyVoiceId || '') : '', voiceName: (project?.options?.voiceover?.voiceName || ''), mix: 'replace', volume: 1.0, language: 'same' }, story: storyOpts },
           error: null,
         }).eq('id', project.id);
       } else {
@@ -637,10 +681,19 @@ export default function ProjectPage() {
                       <div>
                         <label>Target length</label>
                         <select value={storyLength} onChange={(e) => setStoryLength(e.target.value)}>
-                          <option value='30'>30 seconds</option>
-                          <option value='60'>60 seconds</option>
-                          <option value='90'>90 seconds</option>
-                          <option value='180'>180 seconds</option>
+                          {project?.source_type === 'idea' ? (<>
+                            <option value='30'>30 seconds</option>
+                            <option value='60'>60 seconds</option>
+                            <option value='90'>90 seconds</option>
+                            <option value='180'>3 minutes</option>
+                            <option value='300'>5 minutes</option>
+                            <option value='600'>10 minutes</option>
+                          </>) : (<>
+                            <option value='30'>30 seconds</option>
+                            <option value='60'>60 seconds</option>
+                            <option value='90'>90 seconds</option>
+                            <option value='180'>180 seconds</option>
+                          </>)}
                         </select>
                       </div>
                     </div>
@@ -711,6 +764,18 @@ export default function ProjectPage() {
                     </div>
 
                     <div className='card soft' style={{ marginTop: 14, padding: 14, marginBottom: 0 }}>
+                      <div className='toggle-row' style={{ paddingTop: 0, borderTop: 0, marginBottom: 8 }}>
+                        <div>
+                          <div className='tlabel'>AI voiceover</div>
+                          <div className='tdesc'>Off = captions only, using estimated scene timing.</div>
+                        </div>
+                        <label className='switch'>
+                          <input type='checkbox' checked={storyVoiceEnabled} onChange={(e) => setStoryVoiceEnabled(e.target.checked)} />
+                          <span className='slider' />
+                        </label>
+                      </div>
+                      {!storyVoiceEnabled && <p className='tiny' style={{ margin: 0 }}>Captions only: no ElevenLabs characters are used.</p>}
+                      {storyVoiceEnabled && <>
                       <div className='tlabel' style={{ marginBottom: 6 }}>Voice</div>
                       <div className='choice-grid' style={{ marginBottom: 10 }}>
                         <label className={'choice-card' + (storyVoiceMode !== 'manual' ? ' active' : '')}>
@@ -739,11 +804,36 @@ export default function ProjectPage() {
                         </div>
                       )}
                       <p className='tiny' style={{ marginTop: 6, marginBottom: 0 }}>Voice is generated with ElevenLabs. If voiceover is unavailable, captions-only timing is used.</p>
+                      </>}
                     </div>
 
                     <div style={{ marginTop: 12, padding: 10, background: '#101014', border: '1px solid #2a2a2f', borderRadius: 10 }}>
                       <div className='tiny'>Image generation uses Cloudflare Workers AI (FLUX.1 Schnell). Free tier is about 10,000 neurons/day (~150-200 preview images). The storyboard screen shows your remaining budget for today.</div>
                     </div>
+                    {project?.source_type === 'idea' && Number(storyLength) >= 180 && (() => {
+                      const sec = Number(storyLength) || 180;
+                      const chapters = Math.max(2, Math.ceil(sec / 100));
+                      const images = chapters * 9;
+                      const neurons = Math.round(images * 57.6);
+                      const voiceChars = Math.round(sec * 14);
+                      const cfRemainingImgs = Math.max(0, Math.floor((10000 - Number(usage.cfToday || 0)) / 57.6));
+                      const voiceRemaining = Math.max(0, 10000 - Number(usage.voiceMonth || 0));
+                      const overImages = images > cfRemainingImgs;
+                      const overVoice = storyVoiceEnabled && voiceChars > voiceRemaining;
+                      return (
+                        <div style={{ marginTop: 10, padding: 10, background: '#101014', border: '1px solid #2a2a2f', borderRadius: 10 }}>
+                          <div className='tlabel' style={{ marginBottom: 4 }}>Estimated usage for long video ({Math.round(sec / 60)} min, {chapters} chapters)</div>
+                          <div className='tiny'>Images: <b style={{ color: overImages ? '#f6c36a' : '#ddd' }}>{images}</b> (~{neurons.toLocaleString()} Cloudflare neurons) · about <b>{cfRemainingImgs}</b> images left today (10,000 neurons/day free).</div>
+                          {storyVoiceEnabled ? (
+                            <div className='tiny' style={{ marginTop: 4 }}>Voice: about <b style={{ color: overVoice ? '#f6c36a' : '#ddd' }}>{voiceChars.toLocaleString()}</b> ElevenLabs characters · <b>{voiceRemaining.toLocaleString()}</b> left this month (10,000/month free).</div>
+                          ) : (
+                            <div className='tiny' style={{ marginTop: 4 }}>Voice is off: captions only, 0 ElevenLabs characters.</div>
+                          )}
+                          {(overImages || overVoice) && <div className='warn' style={{ marginTop: 6, marginBottom: 0 }}>{overImages ? "Plan exceeds today's free image budget; progress is saved so you can resume tomorrow. " : ''}{overVoice ? 'Plan exceeds remaining monthly free voice characters; turn voice off (captions only) or shorten the video.' : ''}</div>}
+                          <div className='tiny' style={{ marginTop: 6 }}>Long generated videos are built and rendered in chapters and save progress so they can resume.</div>
+                        </div>
+                      );
+                    })()}
 
                     <div style={{ marginTop: 12, padding: 12, background: '#101014', border: '1px solid #2a2a2f', borderRadius: 12 }}>
                       <div className='tlabel' style={{ marginBottom: 6 }}>Before you generate</div>
@@ -1022,6 +1112,7 @@ export default function ProjectPage() {
                     <div className='toggle-row'><div><div className='tlabel'>Remove dead air</div><div className='tdesc'>Cut silences longer than 0.8s.</div></div><label className='switch'><input type='checkbox' checked={genJumpCuts} onChange={(e)=>setGenJumpCuts(e.target.checked)} /><span className='slider' /></label></div>
                     <div className='toggle-row'><div><div className='tlabel'>Hook overlay</div><div className='tdesc'>Show hook text at top for 3 seconds.</div></div><label className='switch'><input type='checkbox' checked={genHookOverlay} onChange={(e)=>setGenHookOverlay(e.target.checked)} /><span className='slider' /></label></div>
                     <div className='toggle-row'><div><div className='tlabel'>Smart reframe (face tracking)</div><div className='tdesc'>Follow the speaker; falls back to blurred background.</div></div><label className='switch'><input type='checkbox' checked={genSmartReframe} onChange={(e)=>setGenSmartReframe(e.target.checked)} /><span className='slider' /></label></div>
+                    <div className='toggle-row'><div><div className='tlabel'>Burn-in captions</div><div className='tdesc'>Off = clips have no burned captions or post-text overlay text.</div></div><label className='switch'><input type='checkbox' checked={genCaptions} onChange={(e)=>setGenCaptions(e.target.checked)} /><span className='slider' /></label></div>
                     <div style={{ paddingTop: 10, borderTop: '1px solid #1f1f25' }}>
                       <label style={{ marginTop: 0 }}>Caption style</label>
                       <select value={genCaptionStyle} onChange={(e)=>setGenCaptionStyle(e.target.value)}>

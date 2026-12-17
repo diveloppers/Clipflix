@@ -265,3 +265,12 @@ video.clip-video{width:100%;max-width:320px;border-radius:12px;background:#000;m
 .preview-phone .preview-safe{position:absolute;left:0;right:0;bottom:0;height:16%;background:linear-gradient(180deg,transparent,rgba(255,80,80,.10));pointer-events:none}
 .preview-caption{position:absolute;left:8%;right:8%;text-align:center;font-weight:900;line-height:1.15;text-shadow:0 2px 0 rgba(0,0,0,.8),0 0 10px rgba(0,0,0,.75)}
 .preview-caption .hl{color:#ffd400}
+
+/* dashboard mode cards */
+.mode-grid{display:grid;grid-template-columns:1fr;gap:12px}
+@media(min-width:760px){.mode-grid{grid-template-columns:repeat(2,minmax(0,1fr))}}
+.mode-card{background:linear-gradient(180deg,var(--card),#121216);border:1px solid var(--line);border-radius:14px;padding:14px;min-width:0}
+.mode-title{font-size:16px;font-weight:800;line-height:1.25}
+.mode-desc{color:var(--muted);font-size:12px;margin-top:4px;line-height:1.4}
+.mode-card .field-grid{grid-template-columns:repeat(2,minmax(0,1fr))}
+.mode-card .seg{margin-bottom:8px}

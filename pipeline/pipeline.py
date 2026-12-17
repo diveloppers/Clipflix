@@ -5123,7 +5123,11 @@ def generate_main():
     push_timings()
 
     # Verify subtitles / caption rendering before real renders
-    subs_ok, caption_reason = verify_subtitles()
+    captions_disabled = options.get('captions') is False
+    if captions_disabled:
+        subs_ok, caption_reason = False, 'disabled by user'
+    else:
+        subs_ok, caption_reason = verify_subtitles()
     caption_warnings = []
     if selection_note:
         caption_warnings.append(str(selection_note))
@@ -5132,7 +5136,7 @@ def generate_main():
             patch('projects', 'id=eq.' + cfg['projectId'], {'error': str(selection_note)})
         except Exception:
             pass
-    if not subs_ok:
+    if not subs_ok and not captions_disabled:
         msg = 'Captions unavailable: ' + (caption_reason or 'unknown reason') + '. Clips will be rendered without burned-in captions.'
         log(msg)
         caption_warnings.append(msg)

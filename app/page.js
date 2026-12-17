@@ -615,272 +615,598 @@ function AccountTab({ projects, storageBytes, onSignOut }) {
   );
 }
 
-function NewProjectTab({ toast, onCreated, onGoLibrary }) {
-  const [sourceTab, setSourceTab] = useState('youtube');
-  const [ytMode, setYtMode] = useState('cloud'); // cloud | phone
-  const [file, setFile] = useState(null);
-  const [yt, setYt] = useState('');
-  const [link, setLink] = useState('');
-  const [ideaText, setIdeaText] = useState('');
-  const [ideaTitle, setIdeaTitle] = useState('');
-  const [quality, setQuality] = useState('1080');
-  const [busy, setBusy] = useState(false);
-  const [pct, setPct] = useState(0);
-  const [uploadInfo, setUploadInfo] = useState('');
-  const [err, setErr] = useState('');
-  const [copied, setCopied] = useState(false);
+function SourceFields({ source, setSource }) {
+  const s = source || {};
+  const upd = (patch) => setSource({ ...s, ...patch });
+  const tab = s.tab || 'youtube';
+  return (
+    <div>
+      <div className='seg' style={{ marginBottom: 8 }}>
+        <button type='button' className={tab === 'youtube' ? 'active' : ''} onClick={() => upd({ tab: 'youtube' })}>YouTube</button>
+        <button type='button' className={tab === 'upload' ? 'active' : ''} onClick={() => upd({ tab: 'upload' })}>Upload</button>
+        <button type='button' className={tab === 'link' ? 'active' : ''} onClick={() => upd({ tab: 'link' })}>Link</button>
+      </div>
+      {tab === 'youtube' && (
+        <div>
+          <label style={{ marginTop: 0 }}>YouTube link</label>
+          <input placeholder='https://www.youtube.com/watch?v=...' value={s.yt || ''} onChange={(e) => upd({ yt: e.target.value })} inputMode='url' />
+        </div>
+      )}
+      {tab === 'upload' && (
+        <div>
+          <label style={{ marginTop: 0 }}>Video file</label>
+          <input type='file' accept='video/*,audio/*' onChange={(e) => upd({ file: e.target.files && e.target.files[0] ? e.target.files[0] : null })} />
+          {s.file && <p className='tiny' style={{ marginTop: 6, marginBottom: 0 }}>{s.file.name} · {fmtBytes(s.file.size)}</p>}
+        </div>
+      )}
+      {tab === 'link' && (
+        <div>
+          <label style={{ marginTop: 0 }}>Direct video link</label>
+          <input placeholder='https://... direct video URL' value={s.link || ''} onChange={(e) => upd({ link: e.target.value })} inputMode='url' />
+        </div>
+      )}
+      <div style={{ display: 'flex', gap: 8, alignItems: 'center', marginTop: 8 }}>
+        <span className='tiny'>Quality</span>
+        <select value={s.quality || '1080'} onChange={(e) => upd({ quality: e.target.value })} style={{ width: 'auto', minHeight: 40, padding: '8px 30px 8px 10px' }}>
+          <option value='720'>720p</option>
+          <option value='1080'>1080p</option>
+          <option value='1440'>1440p</option>
+          <option value='2160'>4K</option>
+        </select>
+      </div>
+    </div>
+  );
+}
 
-  const ytUrlTrimmed = yt.trim();
-  const phoneCmd = `node ~/clipflix-app/tools/clipflix-dl.mjs "${ytUrlTrimmed || 'https://www.youtube.com/watch?v=...'}"${quality && quality !== '1080' ? ` --quality ${quality}` : ''}`;
+function ModeCard({ title, desc, children, onStart, busy, disabled, error }) {
+  return (
+    <div className='mode-card'>
+      <div className='mode-title'>{title}</div>
+      <div className='mode-desc'>{desc}</div>
+      <div style={{ marginTop: 10 }}>{children}</div>
+      {error && <p className='err' style={{ marginTop: 8, marginBottom: 0 }}>{error}</p>}
+      <button className='btn block' style={{ marginTop: 12 }} onClick={onStart} disabled={busy || disabled}>{busy ? 'Starting...' : 'Start'}</button>
+    </div>
+  );
+}
 
-  async function copyCmd() {
-    try {
-      await navigator.clipboard.writeText(phoneCmd);
-      setCopied(true);
-      setTimeout(() => setCopied(false), 1500);
-      toast('Command copied', 'success');
-    } catch {
-      const ta = document.createElement('textarea');
-      ta.value = phoneCmd; document.body.appendChild(ta); ta.select(); document.execCommand('copy'); document.body.removeChild(ta);
-      setCopied(true); setTimeout(() => setCopied(false), 1500);
-    }
+const LANG_OPTIONS = [['auto', 'Auto'], ['en', 'English'], ['ar', 'Arabic'], ['sw', 'Swahili'], ['fr', 'French'], ['es', 'Spanish'], ['pt', 'Portuguese'], ['hi', 'Hindi'], ['tr', 'Turkish'], ['ru', 'Russian'], ['de', 'German'], ['id', 'Indonesian'], ['ja', 'Japanese'], ['ko', 'Korean'], ['zh', 'Chinese']];
+const STYLE_OPTIONS = [['bold_cartoon', 'Bold cartoon'], ['anime', 'Anime'], ['comic', 'Comic book'], ['watercolor', 'Watercolor'], ['flat_vector', 'Flat vector'], ['custom', 'Custom']];
+const CLIP_LEN_OPTIONS = [['15-30', '15-30 sec'], ['30-60', '30-60 sec'], ['60-90', '60-90 sec'], ['90-180', '90 sec–3 min']];
+const FORMAT_OPTIONS = [['9:16', '9:16 Vertical'], ['16:9', '16:9 Landscape'], ['1:1', '1:1 Square'], ['4:5', '4:5 Portrait']];
+
+function emptySource() {
+  return { tab: 'youtube', yt: '', link: '', file: null, quality: '1080' };
+}
+
+async function resolveSourceInput(source) {
+  const s = source || {};
+  const tab = s.tab || 'youtube';
+  const ytRe = /^https?:\/\/(www\.)?(youtube\.com\/(watch\?v=|shorts\/|embed\/)|youtu\.be\/)/i;
+  if (tab === 'upload') {
+    if (!s.file) throw new Error('Pick a video file first.');
+    const { data: { session } } = await supabase.auth.getSession();
+    if (!session) throw new Error('You are not signed in.');
+    const safe = s.file.name.replace(/[^a-zA-Z0-9._-]/g, '_');
+    const blob = await upload('videos/' + safe, s.file, {
+      access: 'public',
+      handleUploadUrl: '/api/blob',
+      clientPayload: session.access_token,
+      multipart: true,
+    });
+    return { type: 'upload', url: blob.url, blobUrl: blob.url, title: s.file.name, quality: s.quality || '1080' };
   }
+  if (tab === 'link') {
+    const v = (s.link || '').trim();
+    if (!/^https?:\/\//i.test(v)) throw new Error('Paste a valid video link.');
+    return { type: ytRe.test(v) ? 'youtube' : 'url', url: v, blobUrl: '', title: v, quality: s.quality || '1080' };
+  }
+  const v = (s.yt || '').trim();
+  if (!ytRe.test(v)) throw new Error('Paste a valid YouTube link (youtube.com or youtu.be).');
+  return { type: 'youtube', url: v, blobUrl: '', title: v, quality: s.quality || '1080' };
+}
 
-  async function create() {
-    setBusy(true);
-    setErr('');
-    setPct(0);
+async function createVideoProject({ source, clipLength, options, outputFormats }) {
+  const r = await resolveSourceInput(source);
+  const { data: p, error } = await supabase.from('projects').insert({
+    source_type: r.type,
+    source_url: r.url,
+    title: r.title,
+    clip_length: clipLength || '30-60',
+    quality: String(r.quality || '1080'),
+    options,
+    output_formats: outputFormats || ['9:16'],
+    ...(r.blobUrl ? { source_blob_url: r.blobUrl } : {}),
+  }).select().single();
+  if (error) throw error;
+  const { data: j, error: e2 } = await supabase.from('jobs').insert({ project_id: p.id, type: 'fetch' }).select().single();
+  if (e2) throw e2;
+  await startJob(p.id, j.id, 'fetch');
+  return p;
+}
+
+async function createIdeaProject({ title, options, outputFormats }) {
+  const { data: p, error } = await supabase.from('projects').insert({
+    source_type: 'idea',
+    source_url: null,
+    title: title || 'Story video',
+    clip_length: '30-60',
+    quality: '1080',
+    options: { ...options, outputType: 'story' },
+    output_formats: outputFormats || ['9:16'],
+    status: 'fetched',
+  }).select().single();
+  if (error) throw error;
+  const { data: j, error: e2 } = await supabase.from('jobs').insert({ project_id: p.id, type: 'story' }).select().single();
+  if (e2) throw e2;
+  await startJob(p.id, j.id, 'story_script');
+  return p;
+}
+
+function storyEstimate(lengthSec) {
+  const sec = Math.max(0, Number(lengthSec) || 0);
+  const chapters = sec >= 180 ? Math.max(2, Math.ceil(sec / 100)) : 1;
+  const images = sec >= 180 ? chapters * 9 : Math.max(6, Math.round(sec / 8));
+  const neurons = images * 57.6;
+  const voiceChars = Math.round(sec * 14);
+  return { chapters, images, neurons: Math.round(neurons), voiceChars };
+}
+
+function VideoModeCard({ mode, toast, voices, onDone }) {
+  const [source, setSource] = useState(emptySource());
+  const [clipLen, setClipLen] = useState('30-60');
+  const [maxClips, setMaxClips] = useState(5);
+  const [format, setFormat] = useState('9:16');
+  const [captionSize, setCaptionSize] = useState('large');
+  const [copyLang, setCopyLang] = useState('same');
+  const [longMode, setLongMode] = useState('best_segment');
+  const [storyAngle, setStoryAngle] = useState('60s_story');
+  const [storyAngleText, setStoryAngleText] = useState('');
+  const [storyLen, setStoryLen] = useState('60');
+  const [language, setLanguage] = useState('auto');
+  const [artStyle, setArtStyle] = useState('bold_cartoon');
+  const [artStyleText, setArtStyleText] = useState('');
+  const [storyFormat, setStoryFormat] = useState('9:16');
+  const [storyCaptions, setStoryCaptions] = useState(true);
+  const [voiceEnabled, setVoiceEnabled] = useState(true);
+  const [voiceMode, setVoiceMode] = useState('auto');
+  const [voiceId, setVoiceId] = useState('');
+  const [rights, setRights] = useState(false);
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState('');
+
+  const meta = {
+    captions: { title: 'Clips + Captions', desc: 'Best moments from your video with burned-in captions.' },
+    post: { title: 'Clips + Post Text', desc: 'Clips with titles and post copy, no captions.' },
+    voiceover: { title: 'Clips + AI Voiceover', desc: 'Clips with an AI narrator voiceover.' },
+    long: { title: 'Long Video', desc: 'One 10–15 minute cut from your video.' },
+    story: { title: 'Story Video', desc: 'Your video retold with AI pictures, voice and captions.' },
+  }[mode];
+
+  async function start() {
+    setBusy(true); setError('');
     try {
-      const { data: { session } } = await supabase.auth.getSession();
-      if (!session) throw new Error('You are not signed in.');
-      const ytRe = /^https?:\/\/(www\.)?(youtube\.com\/(watch\?v=|shorts\/|embed\/)|youtu\.be\/)/i;
-      let src = '';
-      let title = '';
-      let type = 'url';
-
-      if (sourceTab === 'idea') {
-        const idea = ideaText.trim();
-        if (!idea) throw new Error('Type a topic or paste a script first.');
-        const { data: { user } } = await supabase.auth.getUser();
-        const t = (ideaTitle || '').trim() || idea.slice(0, 80).replace(/\s+/g, ' ').trim() || 'Story idea';
-        const { data: p, error } = await supabase.from('projects').insert({
-          source_type: 'idea',
-          source_url: null,
-          title: t,
-          clip_length: '30-60',
-          quality: '1080',
-          options: { ideaText: idea, outputType: 'story' },
-          output_formats: ['9:16'],
-          status: 'fetched',
-        }).select().single();
-        if (error) throw error;
-        setIdeaText(''); setIdeaTitle('');
-        toast('Idea project created. Choose your story options next.', 'success');
-        if (onCreated) onCreated(p);
-        window.location.href = '/project/' + p.id;
-        return;
+      const base = {
+        jumpCuts: false, hookOverlay: mode === 'post' ? false : true, smartReframe: true,
+        captionStyle: 'bold', language: 'auto', captionLanguage: 'original', copyLanguage: mode === 'post' ? copyLang : 'same',
+        outputType: 'shorts', captionSize,
+        voiceover: { enabled: false, mode: 'auto', voiceId: '', voiceName: '', mix: 'duck', volume: 0.9, language: 'same' },
+      };
+      let options = base;
+      let outputFormats = [format];
+      if (mode === 'captions') {
+        options = { ...base, captions: true, outputType: 'shorts', maxClips: Number(maxClips), autoStartStage: 'generate' };
+      } else if (mode === 'post') {
+        options = { ...base, captions: false, outputType: 'shorts', maxClips: Number(maxClips), copyLanguage: copyLang, autoStartStage: 'generate' };
+      } else if (mode === 'voiceover') {
+        options = {
+          ...base, captions: true, outputType: 'shorts', maxClips: Number(maxClips),
+          voiceover: { enabled: true, mode: voiceMode, voiceId: voiceMode === 'manual' ? voiceId : '', voiceName: '', mix: 'duck', volume: 0.9, language: 'same' },
+          autoStartStage: 'generate',
+        };
+      } else if (mode === 'long') {
+        options = { ...base, captions: true, hookOverlay: false, outputType: 'long_cut', longLength: '10-15', longMode, maxClips: 1, autoStartStage: 'generate' };
+        outputFormats = ['16:9'];
+      } else if (mode === 'story') {
+        if (!rights) throw new Error('Please confirm you own this content or have the rights before generating.');
+        const story = {
+          angle: storyAngle, angleText: storyAngleText || '', lengthSec: Number(storyLen) || 60,
+          artStyle, artStyleText: artStyleText || '', format: storyFormat || '9:16',
+          captions: !!storyCaptions, voiceEnabled: !!voiceEnabled, voiceMode: voiceMode || 'auto',
+          voiceId: voiceMode === 'manual' ? (voiceId || '') : '', ideaText: '',
+          captionSize: 'large', language: language || 'auto', rightsOk: true,
+        };
+        options = {
+          outputType: 'story', language: language || 'auto', captionSize: 'large', captionStyle: 'bold', hookOverlay: false,
+          voiceover: { enabled: !!voiceEnabled, mode: voiceMode || 'auto', voiceId: voiceMode === 'manual' ? (voiceId || '') : '', voiceName: '', mix: 'replace', volume: 1.0, language: 'same' },
+          story, autoStartStage: 'story_script',
+        };
+        outputFormats = [storyFormat || '9:16'];
       }
-
-      if (sourceTab === 'upload') {
-        if (!file) throw new Error('Pick a video file first.');
-        const safe = file.name.replace(/[^a-zA-Z0-9._-]/g, '_');
-        const uploadStart = Date.now();
-        const uploadSize = file.size || 0;
-        setUploadInfo('');
-        const blob = await upload('videos/' + safe, file, {
-          access: 'public',
-          handleUploadUrl: '/api/blob',
-          clientPayload: session.access_token,
-          multipart: true,
-          onUploadProgress: (p) => {
-            const pctv = Math.round(p.percentage || 0);
-            setPct(pctv);
-            const elapsed = (Date.now() - uploadStart) / 1000;
-            if (elapsed > 0.8 && pctv > 0 && uploadSize > 0) {
-              const loaded = uploadSize * (pctv / 100);
-              const speed = loaded / elapsed;
-              const remain = Math.max(0, uploadSize - loaded);
-              const eta = speed > 0 ? remain / speed : 0;
-              const speedStr = speed > 1024 * 1024 ? (speed / (1024 * 1024)).toFixed(1) + ' MB/s' : (speed / 1024).toFixed(1) + ' KB/s';
-              const etaStr = eta > 60 ? Math.ceil(eta / 60) + ' min left' : Math.max(1, Math.round(eta)) + 's left';
-              setUploadInfo(`${speedStr}, ${etaStr}`);
-            }
-          },
-        });
-        src = blob.url;
-        title = file.name;
-        type = 'upload';
-        setUploadInfo('');
-      } else if (sourceTab === 'youtube') {
-        const v = yt.trim();
-        if (!ytRe.test(v)) throw new Error('Paste a valid YouTube link (youtube.com or youtu.be).');
-        const { data: { user } } = await supabase.auth.getUser();
-        const { data: existing } = await supabase.from('projects').select('id,title,video_title,status').eq('user_id', user.id).eq('source_url', v).order('created_at', { ascending: false }).limit(1);
-        if (existing && existing.length > 0) {
-          const ex = existing[0];
-          const go = confirm(`You already added this YouTube video (${ex.video_title || ex.title || 'project'}). Open the existing project instead?`);
-          if (go) { window.location.href = '/project/' + ex.id; return; }
-        }
-        src = v; title = v; type = 'youtube';
-      } else {
-        const v = link.trim();
-        if (!/^https?:\/\//i.test(v)) throw new Error('Paste a valid video link.');
-        const ytMatch = ytRe.test(v);
-        if (ytMatch) {
-          const { data: { user } } = await supabase.auth.getUser();
-          const { data: existing } = await supabase.from('projects').select('id,title,video_title,status').eq('user_id', user.id).eq('source_url', v).order('created_at', { ascending: false }).limit(1);
-          if (existing && existing.length > 0) {
-            const ex = existing[0];
-            const go = confirm(`You already added this YouTube video (${ex.video_title || ex.title || 'project'}). Open the existing project instead?`);
-            if (go) { window.location.href = '/project/' + ex.id; return; }
-          }
-        }
-        src = v; title = v; type = ytMatch ? 'youtube' : 'url';
-      }
-
-      const { data: { user } } = await supabase.auth.getUser();
-      const { data: p, error } = await supabase.from('projects').insert({
-        source_type: type,
-        source_url: src,
-        title,
-        clip_length: '30-60',
-        quality: String(quality),
-        options: {},
-        output_formats: ['9:16'],
-        ...(type === 'upload' ? { source_blob_url: src } : {}),
-      }).select().single();
-      if (error) throw error;
-
-      const { data: j, error: e2 } = await supabase.from('jobs').insert({ project_id: p.id, type: 'fetch' }).select().single();
-      if (e2) throw e2;
-      setFile(null); setYt(''); setLink(''); setPct(0);
-      toast(type === 'upload' ? 'Upload complete. Checking the video...' : 'Project created. Fetching the video...', 'success');
-      if (onCreated) onCreated(p);
-      await startJob(p.id, j.id, 'fetch');
+      const p = await createVideoProject({ source, clipLength: clipLen, options, outputFormats });
+      toast('Project created. Starting automatically...', 'success');
+      if (onDone) onDone(p);
       window.location.href = '/project/' + p.id;
     } catch (e) {
       const m = (e && e.message) || String(e);
-      setErr(m);
-      toast(m, 'error');
+      setError(friendlyErr(m));
     }
     setBusy(false);
   }
 
-  const canGo = !busy && (
-    (sourceTab === 'upload' && !!file) ||
-    (sourceTab === 'youtube' && ytMode === 'cloud' && /^https?:\/\/(www\.)?(youtube\.com\/(watch\?v=|shorts\/|embed\/)|youtu\.be\/)/i.test(yt.trim())) ||
-    (sourceTab === 'link' && /^https?:\/\//i.test(link.trim())) ||
-    (sourceTab === 'idea' && !!ideaText.trim())
+  const voicePicker = voiceEnabled && (
+    <div style={{ marginTop: 8 }}>
+      <label style={{ marginTop: 0 }}>Voice</label>
+      <select value={voiceMode} onChange={(e) => setVoiceMode(e.target.value)}>
+        <option value='auto'>Auto (AI picks)</option>
+        <option value='manual'>Choose a voice</option>
+      </select>
+      {voiceMode === 'manual' && (
+        <select style={{ marginTop: 6 }} value={voiceId} onChange={(e) => setVoiceId(e.target.value)}>
+          <option value=''>Select a voice...</option>
+          {voices.map((v) => <option key={v.id} value={v.id}>{v.name}{v.accent ? ` (${v.accent})` : ''}</option>)}
+        </select>
+      )}
+    </div>
   );
 
+  const needsRights = mode === 'story';
+
   return (
-    <div className='card'>
-      <h2 className='section-title' style={{ marginBottom: 4 }}>New project</h2>
-      <p className='muted' style={{ marginTop: 0, marginBottom: 14 }}>{sourceTab === 'idea' ? 'Start from a topic or script. We’ll turn it into an illustrated story video with AI pictures, voice, and captions.' : 'Add a video source. We’ll fetch it first, then you’ll choose how to generate clips.'}</p>
-
-      <div className='stepper' style={{ marginBottom: 14 }}>
-        {sourceTab === 'idea' ? (<>
-          <span className='step-pill active'>1. Idea</span>
-          <span className='step-pill'>2. Storyboard</span>
-          <span className='step-pill'>3. Generate video</span>
-        </>) : (<>
-          <span className='step-pill active'>1. Fetch</span>
-          <span className='step-pill'>2. Choose options</span>
-          <span className='step-pill'>3. Generate</span>
-        </>)}
-      </div>
-
-      <div className='seg'>
-        <button className={sourceTab === 'youtube' ? 'active' : ''} onClick={() => setSourceTab('youtube')}>YouTube</button>
-        <button className={sourceTab === 'upload' ? 'active' : ''} onClick={() => setSourceTab('upload')}>Upload</button>
-        <button className={sourceTab === 'link' ? 'active' : ''} onClick={() => setSourceTab('link')}>Link</button>
-        <button className={sourceTab === 'idea' ? 'active' : ''} onClick={() => setSourceTab('idea')}>Idea</button>
-      </div>
-
-      {sourceTab === 'youtube' && (
-        <div>
-          <label>YouTube link</label>
-          <div className='input-wrap'>
-            <input placeholder='https://www.youtube.com/watch?v=...' value={yt} onChange={(e) => setYt(e.target.value)} inputMode='url' />
-            {yt ? <button type='button' className='clear-btn' aria-label='Clear link' onClick={() => setYt('')}>×</button> : null}
+    <ModeCard title={meta.title} desc={meta.desc} onStart={start} busy={busy} error={error} disabled={needsRights && !rights}>
+      <SourceFields source={source} setSource={setSource} />
+      {(mode === 'captions' || mode === 'post' || mode === 'voiceover') && (
+        <div className='field-grid' style={{ marginTop: 8 }}>
+          <div>
+            <label style={{ marginTop: 0 }}>Clip length</label>
+            <select value={clipLen} onChange={(e) => setClipLen(e.target.value)}>
+              {CLIP_LEN_OPTIONS.map(([v, l]) => <option key={v} value={v}>{l}</option>)}
+            </select>
           </div>
-          <label style={{ marginTop: 10 }}>Quality</label>
-          <select value={quality} onChange={(e) => setQuality(e.target.value)}>
-            <option value='720'>720p</option>
-            <option value='1080'>1080p (default)</option>
-            <option value='1440'>1440p</option>
-            <option value='2160'>4K</option>
-          </select>
-          <div className='choice-grid' style={{ marginTop: 12 }}>
-            <label className={'choice-card' + (ytMode === 'cloud' ? ' active' : '')}>
-              <input type='radio' name='ytmode' checked={ytMode === 'cloud'} onChange={() => setYtMode('cloud')} />
-              <div className='choice-body'>
-                <div className='choice-title'>Try cloud download</div>
-                <div className='choice-desc'>Runs on Vercel. May fail on some YouTube videos due to bot checks.</div>
-              </div>
-            </label>
-            <label className={'choice-card' + (ytMode === 'phone' ? ' active' : '')}>
-              <input type='radio' name='ytmode' checked={ytMode === 'phone'} onChange={() => setYtMode('phone')} />
-              <div className='choice-body'>
-                <div className='choice-title'>Download on my phone (recommended)</div>
-                <div className='choice-desc'>Most reliable. Runs yt-dlp on your phone (Termux) and uploads the video to ClipFlix.</div>
-              </div>
-            </label>
+          <div>
+            <label style={{ marginTop: 0 }}>Clips per video</label>
+            <select value={maxClips} onChange={(e) => setMaxClips(Number(e.target.value))}>
+              {[1, 3, 5, 8, 10].map((n) => <option key={n} value={n}>{n + (n === 1 ? ' clip' : ' clips')}</option>)}
+            </select>
           </div>
-          {ytMode === 'phone' && (
-            <div style={{ marginTop: 12, padding: 12, background: '#111114', border: '1px solid #2a2a2f', borderRadius: 12 }}>
-              <div className='tiny' style={{ marginBottom: 8 }}>Run this in Termux:</div>
-              <div style={{ display: 'flex', gap: 8, alignItems: 'stretch', minWidth: 0 }}>
-                <code style={{ display: 'block', flex: 1, minWidth: 0, padding: 10, background: '#0a0a0c', borderRadius: 8, fontSize: 12, overflowX: 'auto', whiteSpace: 'pre-wrap', wordBreak: 'break-word' }}>{phoneCmd}</code>
-                <button className='btn ghost small' type='button' onClick={copyCmd} style={{ flexShrink: 0 }}>{copied ? 'Copied' : 'Copy'}</button>
-              </div>
-              <p className='tiny' style={{ marginTop: 8, marginBottom: 0 }}>After it finishes, open the printed project link to choose options and generate clips.</p>
+        </div>
+      )}
+      {(mode === 'captions' || mode === 'post' || mode === 'voiceover') && (
+        <div className='field-grid' style={{ marginTop: 8 }}>
+          <div>
+            <label style={{ marginTop: 0 }}>Format</label>
+            <select value={format} onChange={(e) => setFormat(e.target.value)}>
+              {FORMAT_OPTIONS.map(([v, l]) => <option key={v} value={v}>{l}</option>)}
+            </select>
+          </div>
+          {mode === 'post' ? (
+            <div>
+              <label style={{ marginTop: 0 }}>Post text language</label>
+              <select value={copyLang} onChange={(e) => setCopyLang(e.target.value)}>
+                <option value='same'>Same as video</option>
+                <option value='en'>English</option>
+              </select>
+            </div>
+          ) : (
+            <div>
+              <label style={{ marginTop: 0 }}>Caption size</label>
+              <select value={captionSize} onChange={(e) => setCaptionSize(e.target.value)}>
+                <option value='small'>Small</option>
+                <option value='medium'>Medium</option>
+                <option value='large'>Large</option>
+                <option value='xl'>XL</option>
+              </select>
             </div>
           )}
         </div>
       )}
-      {sourceTab === 'upload' && (
-        <div>
-          <label>Video file</label>
-          <input type='file' accept='video/*,audio/*' onChange={(e) => setFile(e.target.files && e.target.files[0] ? e.target.files[0] : null)} />
-          {file && <p className='tiny' style={{ marginTop: 6 }}>Selected: {file.name}{file.size ? ` · ${fmtBytes(file.size)}` : ''}</p>}
-          <p className='tiny' style={{ marginTop: 6 }}>The file uploads first, then we check it and open the options screen.</p>
+      {mode === 'post' && <p className='tiny' style={{ marginTop: 6, marginBottom: 0 }}>Captions are off. Clips include titles and post copy.</p>}
+      {mode === 'voiceover' && voicePicker}
+      {mode === 'long' && (
+        <div style={{ marginTop: 8 }}>
+          <label style={{ marginTop: 0 }}>Length</label>
+          <select value='10-15' disabled>
+            <option value='10-15'>10–15 minutes (one 16:9 cut)</option>
+          </select>
+          <label>Cut style</label>
+          <select value={longMode} onChange={(e) => setLongMode(e.target.value)}>
+            <option value='best_segment'>Best segment (one continuous stretch)</option>
+            <option value='highlights_reel'>Highlights reel (stitched moments)</option>
+          </select>
+          <p className='tiny' style={{ marginTop: 6, marginBottom: 0 }}>Source must be at least 10 minutes.</p>
         </div>
       )}
-      {sourceTab === 'link' && (
-        <div>
-          <label>Direct video link</label>
-          <div className='input-wrap'>
-            <input placeholder='https://... (direct .mp4 or video URL)' value={link} onChange={(e) => setLink(e.target.value)} inputMode='url' />
-            {link ? <button type='button' className='clear-btn' aria-label='Clear link' onClick={() => setLink('')}>×</button> : null}
+      {mode === 'story' && (
+        <div style={{ marginTop: 8 }}>
+          <div className='field-grid'>
+            <div>
+              <label style={{ marginTop: 0 }}>Story angle</label>
+              <select value={storyAngle} onChange={(e) => setStoryAngle(e.target.value)}>
+                <option value='60s_story'>60 second story</option>
+                <option value='5_facts'>5 facts</option>
+                <option value='cliffhanger'>Cliffhanger version</option>
+                <option value='simple'>Explain it simply</option>
+                <option value='custom'>Custom instruction</option>
+              </select>
+            </div>
+            <div>
+              <label style={{ marginTop: 0 }}>Target length</label>
+              <select value={storyLen} onChange={(e) => setStoryLen(e.target.value)}>
+                <option value='30'>30 seconds</option>
+                <option value='60'>60 seconds</option>
+                <option value='90'>90 seconds</option>
+                <option value='180'>180 seconds (3 min)</option>
+              </select>
+            </div>
           </div>
-          <p className='tiny' style={{ marginTop: 6 }}>Direct file links work best. YouTube links are also accepted here.</p>
-        </div>
-      )}
-
-      {sourceTab === 'idea' && (
-        <div>
-          <label>Project title (optional)</label>
-          <input placeholder='e.g. 5 facts about coffee' value={ideaTitle} onChange={(e) => setIdeaTitle(e.target.value)} />
-          <label style={{ marginTop: 10 }}>Topic or script</label>
-          <div className='input-wrap textarea'>
-            <textarea value={ideaText} onChange={(e) => setIdeaText(e.target.value)} placeholder='Type a topic (e.g. "Why cats purr") or paste a full script...' rows={6} style={{ width: '100%', resize: 'vertical', minHeight: 140 }} />
-            {ideaText ? <button type='button' className='clear-btn' aria-label='Clear' onClick={() => setIdeaText('')}>×</button> : null}
+          {storyAngle === 'custom' && (
+            <div>
+              <label>Custom instruction</label>
+              <input value={storyAngleText} onChange={(e) => setStoryAngleText(e.target.value)} placeholder='e.g. Make it dramatic and mysterious' />
+            </div>
+          )}
+          <div className='field-grid'>
+            <div>
+              <label>Spoken language</label>
+              <select value={language} onChange={(e) => setLanguage(e.target.value)}>
+                {LANG_OPTIONS.map(([v, l]) => <option key={v} value={v}>{l}</option>)}
+              </select>
+            </div>
+            <div>
+              <label>Art style</label>
+              <select value={artStyle} onChange={(e) => setArtStyle(e.target.value)}>
+                {STYLE_OPTIONS.map(([v, l]) => <option key={v} value={v}>{l}</option>)}
+              </select>
+            </div>
           </div>
-          <p className='tiny' style={{ marginTop: 6 }}>No video needed. ClipFlix will write a storyboard from your topic/script and turn it into an illustrated story video.</p>
+          {artStyle === 'custom' && (
+            <div>
+              <label>Custom art style</label>
+              <input value={artStyleText} onChange={(e) => setArtStyleText(e.target.value)} placeholder='e.g. cinematic 3D, pastel colors' />
+            </div>
+          )}
+          <div className='field-grid'>
+            <div>
+              <label>Format</label>
+              <select value={storyFormat} onChange={(e) => setStoryFormat(e.target.value)}>
+                {FORMAT_OPTIONS.map(([v, l]) => <option key={v} value={v}>{l}</option>)}
+              </select>
+            </div>
+            <div>
+              <label>Captions</label>
+              <select value={storyCaptions ? 'on' : 'off'} onChange={(e) => setStoryCaptions(e.target.value === 'on')}>
+                <option value='on'>On</option>
+                <option value='off'>Off</option>
+              </select>
+            </div>
+          </div>
+          <div className='toggle-row' style={{ marginTop: 6 }}>
+            <div>
+              <div className='tlabel'>AI voiceover</div>
+              <div className='tdesc'>Off = captions only, using estimated scene timing.</div>
+            </div>
+            <label className='switch'>
+              <input type='checkbox' checked={voiceEnabled} onChange={(e) => setVoiceEnabled(e.target.checked)} />
+              <span className='slider' />
+            </label>
+          </div>
+          {voicePicker}
+          <label style={{ display: 'flex', gap: 8, alignItems: 'flex-start', marginTop: 10, cursor: 'pointer' }}>
+            <input type='checkbox' checked={rights} onChange={(e) => setRights(e.target.checked)} style={{ marginTop: 2 }} />
+            <span className='tiny' style={{ color: '#ddd' }}>This is my own content or I have the rights to use it.</span>
+          </label>
+          <p className='tiny' style={{ marginTop: 6, marginBottom: 0, color: '#f6c36a' }}>Illustrated slideshow-style video with motion (not full animation). Add a new angle or real value to each remix.</p>
         </div>
       )}
+    </ModeCard>
+  );
+}
 
-      <div style={{ height: 14 }} />
-      {sourceTab === 'youtube' && ytMode === 'phone' ? (
-        <p className='muted' style={{ margin: 0 }}>Copy the command above and run it on your phone. No cloud fetch needed.</p>
-      ) : (
-        <button className='btn block' onClick={create} disabled={!canGo}>
-          {busy ? (pct > 0 && pct < 100 ? `Uploading ${pct}%${uploadInfo ? ' · ' + uploadInfo : ''}` : (sourceTab === 'idea' ? 'Creating...' : 'Fetching video...')) : (sourceTab === 'idea' ? 'Create idea project' : 'Fetch video')}
-        </button>
+function IdeaVideoCard({ toast, usage, voices, onDone }) {
+  const [ideaText, setIdeaText] = useState('');
+  const [title, setTitle] = useState('');
+  const [lengthKind, setLengthKind] = useState('short');
+  const [shortLen, setShortLen] = useState('60');
+  const [longLen, setLongLen] = useState('180');
+  const [format, setFormat] = useState('9:16');
+  const [language, setLanguage] = useState('auto');
+  const [artStyle, setArtStyle] = useState('bold_cartoon');
+  const [artStyleText, setArtStyleText] = useState('');
+  const [captions, setCaptions] = useState(true);
+  const [voiceEnabled, setVoiceEnabled] = useState(true);
+  const [voiceMode, setVoiceMode] = useState('auto');
+  const [voiceId, setVoiceId] = useState('');
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState('');
+
+  const lengthSec = Number(lengthKind === 'short' ? shortLen : longLen) || 60;
+  const est = storyEstimate(lengthSec);
+  const cfRemainingImgs = Math.max(0, Math.floor((10000 - Number(usage?.cfToday || 0)) / 57.6));
+  const voiceRemaining = Math.max(0, 10000 - Number(usage?.voiceMonth || 0));
+  const isLong = lengthKind === 'long';
+  const overImages = est.images > cfRemainingImgs;
+  const overVoice = voiceEnabled && est.voiceChars > voiceRemaining;
+
+  async function start() {
+    setBusy(true); setError('');
+    try {
+      if (!ideaText.trim()) throw new Error('Type a topic or paste a script first.');
+      const story = {
+        angle: '60s_story', angleText: '', lengthSec, artStyle, artStyleText: artStyleText || '',
+        format: format || '9:16', captions: !!captions, voiceEnabled: !!voiceEnabled,
+        voiceMode: voiceMode || 'auto', voiceId: voiceMode === 'manual' ? (voiceId || '') : '',
+        ideaText: ideaText.trim(), captionSize: 'large', language: language || 'auto',
+      };
+      const options = {
+        ideaText: ideaText.trim(), outputType: 'story', language: language || 'auto', captionSize: 'large',
+        captionStyle: 'bold', hookOverlay: false,
+        voiceover: { enabled: !!voiceEnabled, mode: voiceMode || 'auto', voiceId: voiceMode === 'manual' ? (voiceId || '') : '', voiceName: '', mix: 'replace', volume: 1.0, language: 'same' },
+        story,
+      };
+      const t = (title || '').trim() || ideaText.trim().slice(0, 80).replace(/\s+/g, ' ').trim() || 'Story video';
+      const p = await createIdeaProject({ title: t, options, outputFormats: [format || '9:16'] });
+      toast('Creating your story video...', 'success');
+      if (onDone) onDone(p);
+      window.location.href = '/project/' + p.id;
+    } catch (e) {
+      setError((e && e.message) || String(e));
+    }
+    setBusy(false);
+  }
+
+  return (
+    <ModeCard title='Create My Own Video' desc='A new video from your topic or script. No upload needed.' onStart={start} busy={busy} error={error} disabled={!ideaText.trim()}>
+      <label style={{ marginTop: 0 }}>Project title (optional)</label>
+      <input placeholder='e.g. 5 facts about coffee' value={title} onChange={(e) => setTitle(e.target.value)} />
+      <label>Topic or script</label>
+      <textarea value={ideaText} onChange={(e) => setIdeaText(e.target.value)} placeholder='Type a topic or paste a full script...' rows={4} style={{ width: '100%', resize: 'vertical', minHeight: 96 }} />
+      <div className='field-grid' style={{ marginTop: 8 }}>
+        <div>
+          <label style={{ marginTop: 0 }}>Length</label>
+          <select value={lengthKind} onChange={(e) => setLengthKind(e.target.value)}>
+            <option value='short'>Short</option>
+            <option value='long'>Long</option>
+          </select>
+        </div>
+        <div>
+          <label style={{ marginTop: 0 }}>{lengthKind === 'short' ? 'Seconds' : 'Minutes'}</label>
+          {lengthKind === 'short' ? (
+            <select value={shortLen} onChange={(e) => setShortLen(e.target.value)}>
+              <option value='30'>30 seconds</option>
+              <option value='60'>60 seconds</option>
+              <option value='90'>90 seconds</option>
+            </select>
+          ) : (
+            <select value={longLen} onChange={(e) => setLongLen(e.target.value)}>
+              <option value='180'>3 minutes</option>
+              <option value='300'>5 minutes</option>
+              <option value='600'>10 minutes</option>
+            </select>
+          )}
+        </div>
+      </div>
+      <div className='field-grid'>
+        <div>
+          <label>Format</label>
+          <select value={format} onChange={(e) => setFormat(e.target.value)}>
+            {FORMAT_OPTIONS.map(([v, l]) => <option key={v} value={v}>{l}</option>)}
+          </select>
+        </div>
+        <div>
+          <label>Spoken language</label>
+          <select value={language} onChange={(e) => setLanguage(e.target.value)}>
+            {LANG_OPTIONS.map(([v, l]) => <option key={v} value={v}>{l}</option>)}
+          </select>
+        </div>
+      </div>
+      <label>Art style</label>
+      <select value={artStyle} onChange={(e) => setArtStyle(e.target.value)}>
+        {STYLE_OPTIONS.map(([v, l]) => <option key={v} value={v}>{l}</option>)}
+      </select>
+      {artStyle === 'custom' && <input style={{ marginTop: 6 }} value={artStyleText} onChange={(e) => setArtStyleText(e.target.value)} placeholder='e.g. cinematic 3D, pastel colors' />}
+      <div className='field-grid'>
+        <div>
+          <label>Captions</label>
+          <select value={captions ? 'on' : 'off'} onChange={(e) => setCaptions(e.target.value === 'on')}>
+            <option value='on'>On</option>
+            <option value='off'>Off</option>
+          </select>
+        </div>
+        <div>
+          <label>AI voiceover</label>
+          <select value={voiceEnabled ? 'on' : 'off'} onChange={(e) => setVoiceEnabled(e.target.value === 'on')}>
+            <option value='on'>On (ElevenLabs)</option>
+            <option value='off'>Off (captions only)</option>
+          </select>
+        </div>
+      </div>
+      {voiceEnabled && (
+        <div style={{ marginTop: 8 }}>
+          <label style={{ marginTop: 0 }}>Voice</label>
+          <select value={voiceMode} onChange={(e) => setVoiceMode(e.target.value)}>
+            <option value='auto'>Auto (AI picks)</option>
+            <option value='manual'>Choose a voice</option>
+          </select>
+          {voiceMode === 'manual' && (
+            <select style={{ marginTop: 6 }} value={voiceId} onChange={(e) => setVoiceId(e.target.value)}>
+              <option value=''>Select a voice...</option>
+              {voices.map((v) => <option key={v.id} value={v.id}>{v.name}{v.accent ? ` (${v.accent})` : ''}</option>)}
+            </select>
+          )}
+        </div>
       )}
-      {busy && pct > 0 && pct < 100 && <div className='bar'><div style={{ width: pct + '%' }} /></div>}
-      {err && <p className='err' style={{ marginTop: 10 }}>{err}</p>}
+      {!voiceEnabled && <p className='tiny' style={{ marginTop: 6, marginBottom: 0 }}>Captions only: scenes use estimated durations and no ElevenLabs characters are used.</p>}
+      {isLong && (
+        <div style={{ marginTop: 10, padding: 10, background: '#101014', border: '1px solid #2a2a2f', borderRadius: 10 }}>
+          <div className='tlabel' style={{ marginBottom: 4 }}>Estimated usage for {Math.round(lengthSec / 60)} min</div>
+          <div className='tiny'>Chapters: <b>{est.chapters}</b> · Images: <b style={{ color: overImages ? '#f6c36a' : '#ddd' }}>{est.images}</b> (~{est.neurons.toLocaleString()} Cloudflare neurons) · about <b>{cfRemainingImgs}</b> images left today (10,000 neurons/day free).</div>
+          {voiceEnabled ? (
+            <div className='tiny' style={{ marginTop: 4 }}>Voice: about <b style={{ color: overVoice ? '#f6c36a' : '#ddd' }}>{est.voiceChars.toLocaleString()}</b> ElevenLabs characters · <b>{voiceRemaining.toLocaleString()}</b> characters left this month (10,000/month free).</div>
+          ) : (
+            <div className='tiny' style={{ marginTop: 4 }}>Voice is off: captions only, 0 ElevenLabs characters.</div>
+          )}
+          {(overImages || overVoice) && (
+            <div className='warn' style={{ marginTop: 6, marginBottom: 0 }}>
+              {overImages ? 'Estimated images exceed today\'s free image budget; progress is saved per chapter/scene and can resume tomorrow. ' : ''}
+              {overVoice ? 'Estimated voice exceeds the remaining monthly free characters; turn voice off (captions only) or shorten the video.' : ''}
+            </div>
+          )}
+          <div className='tiny' style={{ marginTop: 6 }}>Long videos are built and rendered in chapters; progress is saved so an interrupted run can resume.</div>
+        </div>
+      )}
+    </ModeCard>
+  );
+}
+
+function NewProjectTab({ toast, onCreated, onGoLibrary }) {
+  const [voices, setVoices] = useState([]);
+  const [usage, setUsage] = useState({ cfToday: 0, voiceMonth: 0, loaded: false });
+
+  useEffect(() => {
+    let cancelled = false;
+    (async () => {
+      try {
+        const { data: { session } } = await supabase.auth.getSession();
+        const r = await fetch('/api/voices', { headers: { Authorization: 'Bearer ' + (session?.access_token || '') } });
+        const j = await r.json().catch(() => ({}));
+        if (!cancelled && r.ok) setVoices(Array.isArray(j.voices) ? j.voices : []);
+      } catch {}
+    })();
+    (async () => {
+      try {
+        const now = new Date();
+        const monthStart = new Date(Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), 1)).toISOString();
+        const dayStart = new Date(); dayStart.setUTCHours(0, 0, 0, 0);
+        const { data } = await supabase.from('ai_logs').select('model,prompt_tokens,input_tokens,created_at').gte('created_at', monthStart);
+        let cfToday = 0; let voiceMonth = 0;
+        for (const row of (data || [])) {
+          const model = String(row.model || '');
+          const val = Number(row.input_tokens != null ? row.input_tokens : row.prompt_tokens) || 0;
+          if (model === 'cloudflare-flux-1-schnell' && new Date(row.created_at) >= dayStart) cfToday += val;
+          if (model.startsWith('elevenlabs')) voiceMonth += val;
+        }
+        if (!cancelled) setUsage({ cfToday, voiceMonth, loaded: true });
+      } catch {
+        if (!cancelled) setUsage((u) => ({ ...u, loaded: true }));
+      }
+    })();
+    return () => { cancelled = true; };
+  }, []);
+
+  return (
+    <div>
+      <div className='card' style={{ padding: 16 }}>
+        <h2 className='section-title' style={{ marginBottom: 4 }}>What do you want to make?</h2>
+        <p className='muted' style={{ marginTop: 0, marginBottom: 0 }}>Pick a card and press Start. Each card only shows its own options.</p>
+      </div>
+      <div className='mode-grid'>
+        <VideoModeCard mode='captions' toast={toast} voices={voices} onDone={onCreated} />
+        <VideoModeCard mode='post' toast={toast} voices={voices} onDone={onCreated} />
+        <VideoModeCard mode='voiceover' toast={toast} voices={voices} onDone={onCreated} />
+        <VideoModeCard mode='long' toast={toast} voices={voices} onDone={onCreated} />
+        <VideoModeCard mode='story' toast={toast} voices={voices} onDone={onCreated} />
+        <IdeaVideoCard toast={toast} usage={usage} voices={voices} onDone={onCreated} />
+      </div>
     </div>
   );
 }
