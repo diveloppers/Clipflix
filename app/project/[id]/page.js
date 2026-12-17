@@ -529,7 +529,7 @@ export default function ProjectPage() {
           <Link href='/' className='btn ghost small' style={{ textDecoration: 'none' }}>Library</Link>
         </div>
       </div>
-      <main className='wrap'>
+      <main className='content'>
         {toast && <div className='toast-wrap'><div className='toast success'>{toast}</div></div>}
         <Link href='/' className='back-btn' style={{ textDecoration: 'none' }}>← Back</Link>
 
