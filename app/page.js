@@ -803,13 +803,25 @@ async function createIdeaProject({ title, options, outputFormats }) {
   return p;
 }
 
-function storyEstimate(lengthSec) {
+const STORY_CF_MODELS = ['cloudflare-flux-2-klein-4b', 'cloudflare-flux-1-schnell'];
+const STORY_CF_MODEL = 'cloudflare-flux-2-klein-4b';
+const STORY_NEURONS_PER_TILE = 26.05;
+const STORY_IMAGE_DIMS = { '9:16': [720, 1280], '16:9': [1280, 720], '1:1': [1024, 1024], '4:5': [864, 1080] };
+
+function storyImageEstimate(format) {
+  const [w, h] = STORY_IMAGE_DIMS[format] || STORY_IMAGE_DIMS['9:16'];
+  const tiles = Math.ceil(w / 512) * Math.ceil(h / 512);
+  return { width: w, height: h, tiles, neurons: tiles * STORY_NEURONS_PER_TILE };
+}
+
+function storyEstimate(lengthSec, format = '9:16') {
   const sec = Math.max(0, Number(lengthSec) || 0);
   const chapters = sec >= 180 ? Math.max(2, Math.ceil(sec / 100)) : 1;
   const images = sec >= 180 ? chapters * 9 : Math.max(6, Math.round(sec / 8));
-  const neurons = images * 57.6;
+  const perImage = storyImageEstimate(format);
+  const neurons = images * perImage.neurons;
   const voiceChars = Math.round(sec * 14);
-  return { chapters, images, neurons: Math.round(neurons), voiceChars };
+  return { chapters, images, neurons: Math.round(neurons), voiceChars, perImage };
 }
 
 function VideoModeCard({ mode, toast, voices, onDone, selectedMode, onOpen, onBack }) {
@@ -972,6 +984,7 @@ function VideoModeCard({ mode, toast, voices, onDone, selectedMode, onOpen, onBa
         {mode === 'long' && <p className='tiny' style={{ marginTop: 6, marginBottom: 0 }}>Source must be at least 10 minutes.</p>}
         {mode === 'story' && <>
           {!voiceEnabled && <p className='tiny' style={{ marginTop: 6, marginBottom: 0 }}>Captions only: no ElevenLabs characters are used.</p>}
+          <div className='tiny' style={{ marginTop: 8 }}>Images: Cloudflare FLUX.2 Klein 4B at {storyImageEstimate(storyFormat).width}×{storyImageEstimate(storyFormat).height} ({storyFormat}) · ~{Math.round(storyImageEstimate(storyFormat).neurons)} neurons/image. Free tier ~10,000 neurons/day (~{Math.floor(10000 / storyImageEstimate(storyFormat).neurons)} images).</div>
           <label style={{ display: 'flex', gap: 8, alignItems: 'flex-start', marginTop: 10, cursor: 'pointer' }}>
             <input type='checkbox' checked={rights} onChange={(e) => setRights(e.target.checked)} style={{ marginTop: 2 }} />
             <span className='tiny' style={{ color: '#ddd' }}>This is my own content or I have the rights to use it.</span>
@@ -1006,8 +1019,9 @@ function IdeaVideoCard({ toast, usage, voices, onDone, selectedMode, onOpen, onB
   const [sheet, setSheet] = useState(null);
 
   const lengthSec = Number(lengthKind === 'short' ? shortLen : longLen) || 60;
-  const est = storyEstimate(lengthSec);
-  const cfRemainingImgs = Math.max(0, Math.floor((10000 - Number(usage?.cfToday || 0)) / 57.6));
+  const formatEst = storyImageEstimate(format);
+  const est = storyEstimate(lengthSec, format);
+  const cfRemainingImgs = Math.max(0, Math.floor((10000 - Number(usage?.cfToday || 0)) / formatEst.neurons));
   const voiceRemaining = Math.max(0, 10000 - Number(usage?.voiceMonth || 0));
   const isLong = lengthKind === 'long';
   const overImages = est.images > cfRemainingImgs;
@@ -1092,7 +1106,7 @@ function IdeaVideoCard({ toast, usage, voices, onDone, selectedMode, onOpen, onB
         {isLong && (
           <div style={{ marginTop: 10, padding: 10, background: '#101014', border: '1px solid #2a2a2f', borderRadius: 10 }}>
             <div className='tlabel' style={{ marginBottom: 4 }}>Estimated usage for {Math.round(lengthSec / 60)} min</div>
-            <div className='tiny'>Chapters: <b>{est.chapters}</b> · Images: <b style={{ color: overImages ? '#f6c36a' : '#ddd' }}>{est.images}</b> (~{est.neurons.toLocaleString()} Cloudflare neurons) · about <b>{cfRemainingImgs}</b> images left today (10,000 neurons/day free).</div>
+            <div className='tiny'>Chapters: <b>{est.chapters}</b> · Images: <b style={{ color: overImages ? '#f6c36a' : '#ddd' }}>{est.images}</b> (~{est.neurons.toLocaleString()} Cloudflare neurons at {formatEst.width}×{formatEst.height}, ~{Math.round(formatEst.neurons)} each) · about <b>{cfRemainingImgs}</b> images left today (10,000 neurons/day free).</div>
             {voiceEnabled ? (
               <div className='tiny' style={{ marginTop: 4 }}>Voice: about <b style={{ color: overVoice ? '#f6c36a' : '#ddd' }}>{est.voiceChars.toLocaleString()}</b> ElevenLabs characters · <b>{voiceRemaining.toLocaleString()}</b> characters left this month (10,000/month free).</div>
             ) : (
@@ -1140,7 +1154,7 @@ function NewProjectTab({ toast, onCreated, onGoLibrary }) {
         for (const row of (data || [])) {
           const model = String(row.model || '');
           const val = Number(row.input_tokens != null ? row.input_tokens : row.prompt_tokens) || 0;
-          if (model === 'cloudflare-flux-1-schnell' && new Date(row.created_at) >= dayStart) cfToday += val;
+          if (STORY_CF_MODELS.includes(model) && new Date(row.created_at) >= dayStart) cfToday += val;
           if (model.startsWith('elevenlabs')) voiceMonth += val;
         }
         if (!cancelled) setUsage({ cfToday, voiceMonth, loaded: true });

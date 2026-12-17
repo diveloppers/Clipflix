@@ -5,6 +5,24 @@ import Link from 'next/link';
 import { useParams } from 'next/navigation';
 import { supabase } from '../../../lib/supabase';
 
+const STORY_CF_MODELS = ['cloudflare-flux-2-klein-4b', 'cloudflare-flux-1-schnell'];
+const STORY_CF_MODEL = 'cloudflare-flux-2-klein-4b';
+const STORY_NEURONS_PER_TILE = 26.05;
+const STORY_IMAGE_DIMS = { '9:16': [720, 1280], '16:9': [1280, 720], '1:1': [1024, 1024], '4:5': [864, 1080] };
+function storyFormatOf(project, storyboard) {
+  const f = storyboard?.meta?.format || project?.options?.story?.format || '9:16';
+  return STORY_IMAGE_DIMS[f] ? f : '9:16';
+}
+function storyImageEstimate(format) {
+  const [w, h] = STORY_IMAGE_DIMS[format] || STORY_IMAGE_DIMS['9:16'];
+  const tiles = Math.ceil(w / 512) * Math.ceil(h / 512);
+  return { width: w, height: h, tiles, neurons: tiles * STORY_NEURONS_PER_TILE };
+}
+function storyAspectStyle(project, storyboard) {
+  const f = storyFormatOf(project, storyboard);
+  return { aspectRatio: f === '16:9' ? '16/9' : (f === '1:1' ? '1/1' : (f === '4:5' ? '4/5' : '9/16')) };
+}
+
 function fmtDur(s) {
   const n = Math.max(0, Math.round(Number(s) || 0));
   const h = Math.floor(n / 3600);
@@ -213,7 +231,7 @@ export default function ProjectPage() {
       for (const row of (logs || [])) {
         const model = String(row.model || '');
         const val = Number(row.input_tokens != null ? row.input_tokens : row.prompt_tokens) || 0;
-        if (model === 'cloudflare-flux-1-schnell' && new Date(row.created_at) >= dayStart) cfToday += val;
+        if (STORY_CF_MODELS.includes(model) && new Date(row.created_at) >= dayStart) cfToday += val;
         if (model.startsWith('elevenlabs')) voiceMonth += val;
       }
       setUsage({ cfToday, voiceMonth });
@@ -810,22 +828,23 @@ export default function ProjectPage() {
                     </div>
 
                     <div style={{ marginTop: 12, padding: 10, background: '#101014', border: '1px solid #2a2a2f', borderRadius: 10 }}>
-                      <div className='tiny'>Image generation uses Cloudflare Workers AI (FLUX.1 Schnell). Free tier is about 10,000 neurons/day (~150-200 preview images). The storyboard screen shows your remaining budget for today.</div>
+                      <div className='tiny'>Image generation uses Cloudflare Workers AI (FLUX.2 Klein 4B) at the selected aspect ratio ({storyImageEstimate(storyFormat).width}×{storyImageEstimate(storyFormat).height}, ~{Math.round(storyImageEstimate(storyFormat).neurons)} neurons/image). Free tier is 10,000 neurons/day (~{Math.floor(10000 / storyImageEstimate(storyFormat).neurons)} images). The storyboard screen shows your remaining budget for today.</div>
                     </div>
                     {project?.source_type === 'idea' && Number(storyLength) >= 180 && (() => {
                       const sec = Number(storyLength) || 180;
                       const chapters = Math.max(2, Math.ceil(sec / 100));
                       const images = chapters * 9;
-                      const neurons = Math.round(images * 57.6);
+                      const fmtEst = storyImageEstimate(storyFormat);
+                      const neurons = Math.round(images * fmtEst.neurons);
                       const voiceChars = Math.round(sec * 14);
-                      const cfRemainingImgs = Math.max(0, Math.floor((10000 - Number(usage.cfToday || 0)) / 57.6));
+                      const cfRemainingImgs = Math.max(0, Math.floor((10000 - Number(usage.cfToday || 0)) / fmtEst.neurons));
                       const voiceRemaining = Math.max(0, 10000 - Number(usage.voiceMonth || 0));
                       const overImages = images > cfRemainingImgs;
                       const overVoice = storyVoiceEnabled && voiceChars > voiceRemaining;
                       return (
                         <div style={{ marginTop: 10, padding: 10, background: '#101014', border: '1px solid #2a2a2f', borderRadius: 10 }}>
                           <div className='tlabel' style={{ marginBottom: 4 }}>Estimated usage for long video ({Math.round(sec / 60)} min, {chapters} chapters)</div>
-                          <div className='tiny'>Images: <b style={{ color: overImages ? '#f6c36a' : '#ddd' }}>{images}</b> (~{neurons.toLocaleString()} Cloudflare neurons) · about <b>{cfRemainingImgs}</b> images left today (10,000 neurons/day free).</div>
+                          <div className='tiny'>Images: <b style={{ color: overImages ? '#f6c36a' : '#ddd' }}>{images}</b> (~{neurons.toLocaleString()} Cloudflare neurons at {fmtEst.width}×{fmtEst.height}, ~{Math.round(fmtEst.neurons)} each) · about <b>{cfRemainingImgs}</b> images left today (10,000 neurons/day free).</div>
                           {storyVoiceEnabled ? (
                             <div className='tiny' style={{ marginTop: 4 }}>Voice: about <b style={{ color: overVoice ? '#f6c36a' : '#ddd' }}>{voiceChars.toLocaleString()}</b> ElevenLabs characters · <b>{voiceRemaining.toLocaleString()}</b> left this month (10,000/month free).</div>
                           ) : (
@@ -1574,7 +1593,7 @@ function StoryboardPanel({ project, storyboard, busy, onStart, onReload, showToa
     (async () => {
       try {
         const start = new Date(); start.setUTCHours(0,0,0,0);
-        const { data } = await supabase.from('ai_logs').select('input_tokens,prompt_tokens,raw').eq('model','cloudflare-flux-1-schnell').gte('created_at', start.toISOString());
+        const { data } = await supabase.from('ai_logs').select('input_tokens,prompt_tokens,raw').in('model', STORY_CF_MODELS).gte('created_at', start.toISOString());
         const used = (data||[]).reduce((n,r)=>n + (Number(r.input_tokens != null ? r.input_tokens : ((r.raw && r.raw.neurons) || r.prompt_tokens))||0), 0);
         setNeuronsUsed(used);
       } catch {}
@@ -1691,8 +1710,8 @@ function StoryboardPanel({ project, storyboard, busy, onStart, onReload, showToa
           const imgUrl = scene.image_url || (scene.image_path ? publicClipUrl(scene.image_path) : '');
           return (
             <div key={scene.id || i} className='scene-card'>
-              <div className='scene-image' style={{ aspectRatio: project?.options?.story?.format === '16:9' ? '16/9' : (project?.options?.story?.format === '1:1' ? '1/1' : (project?.options?.story?.format === '4:5' ? '4/5' : '9/16')) }}>
-                {imgUrl ? <img src={imgUrl} alt={'Scene ' + (i+1)} /> : <div className='thumb-fallback'>{isBusyStatus && project.status === 'imaging' ? '...' : 'No image'}</div>}
+              <div className='scene-image' style={storyAspectStyle(project, storyboard)}>
+                {imgUrl ? <img src={imgUrl} alt={'Scene ' + (i+1)} style={{ objectFit: 'contain' }} /> : <div className='thumb-fallback'>{isBusyStatus && project.status === 'imaging' ? '...' : 'No image'}</div>}
               </div>
               <div className='scene-body'>
                 <div className='scene-head'>
@@ -1723,15 +1742,17 @@ function StoryboardPanel({ project, storyboard, busy, onStart, onReload, showToa
       {(() => {
         const used = Number(neuronsUsed || 0);
         const remaining = Math.max(0, 10000 - used);
-        const estPerImage = 4.8 * 4 + 9.6 * 4; // 4 tiles * 4.8 + 4 steps * 9.6 = 57.6
+        const fmt = storyFormatOf(project, storyboard);
+        const est = storyImageEstimate(fmt);
+        const estPerImage = est.neurons;
         const remainingImages = Math.floor(remaining / estPerImage);
         const needed = localScenes.filter(sc => !(sc.image_path || sc.image_url)).length;
         const plan = needed * estPerImage;
         return (
           <div style={{ marginTop: 10, padding: 10, background: '#101014', border: '1px solid #2a2a2f', borderRadius: 10 }}>
-            <div className='tiny'>Image budget today (Cloudflare FLUX.1 Schnell): <b style={{ color: '#ddd' }}>{Math.round(used).toLocaleString()}</b> / 10,000 neurons used · about <b style={{ color: remainingImages < 10 ? '#f6c36a' : '#7ee2a0' }}>{remainingImages}</b> images left today.</div>
+            <div className='tiny'>Image budget today (Cloudflare FLUX.2 Klein 4B, {fmt} = {est.width}×{est.height}, {est.tiles} tiles): <b style={{ color: '#ddd' }}>{Math.round(used).toLocaleString()}</b> / 10,000 neurons used · about <b style={{ color: remainingImages < 10 ? '#f6c36a' : '#7ee2a0' }}>{remainingImages}</b> images left today.</div>
             {needed > 0 && plan > remaining && <div className='warn' style={{ marginTop: 6, marginBottom: 0 }}>This storyboard needs about {needed} more image(s) (~{Math.round(plan)} neurons) but only ~{Math.round(remaining)} neurons remain today. You can continue anyway and retry tomorrow (saved scenes will be kept).</div>}
-            <div className='tiny' style={{ marginTop: 6 }}>Estimate is approximate (4-step preview, 1024×1024 = 4 tiles). Actual usage may vary.</div>
+            <div className='tiny' style={{ marginTop: 6 }}>Estimate: ~{Math.round(estPerImage)} neurons/image ({est.tiles} output tiles × {STORY_NEURONS_PER_TILE} neurons; FLUX.2 Klein 4B, 4 fixed steps, native {fmt} size). Actual usage may vary.</div>
           </div>
         );
       })()}

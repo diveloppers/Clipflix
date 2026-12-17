@@ -5584,34 +5584,99 @@ def story_hash(*parts):
     return hashlib.sha256(raw.encode('utf-8')).hexdigest()
 
 
-def story_estimate_neurons(steps, tiles=4):
-    # FLUX.1 Schnell pricing: 4.80 neurons per 512x512 tile + 9.60 neurons per step.
-    # A 1024x1024 image is 4 tiles.
-    return (4.80 * float(tiles)) + (9.60 * float(steps))
+# Cloudflare Workers AI image model for Story studio.
+# FLUX.1 [schnell] only accepts prompt + steps and always returns 1024x1024.
+# FLUX.2 [klein] 4B accepts native width/height (multipart form data), runs
+# 4 steps, and costs 26.05 neurons per 512x512 output tile.
+STORY_IMAGE_MODEL = '@cf/black-forest-labs/flux-2-klein-4b'
+STORY_IMAGE_MODEL_KEY = 'cloudflare-flux-2-klein-4b'
+STORY_IMAGE_LEGACY_MODEL_KEY = 'cloudflare-flux-1-schnell'
+STORY_NEURONS_PER_OUTPUT_TILE = 26.05
+STORY_IMAGE_FORMAT_DIMS = {
+    '9:16': (720, 1280),
+    '16:9': (1280, 720),
+    '1:1': (1024, 1024),
+    '4:5': (864, 1080),
+}
+STORY_FRAME_INSTRUCTIONS = {
+    '9:16': 'Vertical 9:16 portrait frame. Compose specifically for a tall vertical frame: full head, face and hair completely inside the frame with generous headroom above; do not crop heads, faces, hands or feet; leave clean space in the lower third for captions.',
+    '16:9': 'Widescreen 16:9 landscape frame. Compose specifically for a wide cinematic frame with the subject on a rule-of-thirds point; keep heads and faces fully inside the frame with headroom, never cut off at the top edge.',
+    '1:1': 'Square 1:1 frame. Compose a balanced centered subject with the full head and face inside the frame and comfortable headroom; do not crop heads.',
+    '4:5': 'Portrait 4:5 frame. Compose a medium shot with the full head and face inside the frame, generous headroom, and the subject centered slightly above the vertical midpoint; no cropped heads; leave room for captions at the bottom.',
+}
+
+
+def story_format(fmt):
+    f = str(fmt or '9:16').strip()
+    return f if f in STORY_IMAGE_FORMAT_DIMS else '9:16'
+
+
+def story_image_dimensions(fmt):
+    """Native generation size matching the selected video aspect ratio."""
+    return STORY_IMAGE_FORMAT_DIMS[story_format(fmt)]
+
+
+def story_frame_dimensions(fmt, quality='preview'):
+    """Uploaded preview / render frame dimensions for the selected format."""
+    f = story_format(fmt)
+    if f == '16:9':
+        return (1280, 720) if quality == 'preview' else (1920, 1080)
+    if f == '1:1':
+        return (1080, 1080)
+    if f == '4:5':
+        return (864, 1080) if quality != 'preview' else (768, 960)
+    return (720, 1280) if quality == 'preview' else (1080, 1920)
+
+
+def story_frame_instruction(fmt):
+    return STORY_FRAME_INSTRUCTIONS[story_format(fmt)]
+
+
+def story_estimate_neurons(width, height=None):
+    """Neuron estimate for FLUX.2 [klein] 4B: 26.05 per 512x512 output tile.
+    Also accepts a format string (e.g. '9:16') for convenience."""
+    if height is None and isinstance(width, str) and width in STORY_IMAGE_FORMAT_DIMS:
+        width, height = story_image_dimensions(width)
+    if height is None:
+        # Legacy signature story_estimate_neurons(steps, tiles) is not used for billing anymore.
+        return STORY_NEURONS_PER_OUTPUT_TILE
+    w = max(1, int(width or 0))
+    h = max(1, int(height or 0))
+    tiles = int(math.ceil(w / 512.0)) * int(math.ceil(h / 512.0))
+    return STORY_NEURONS_PER_OUTPUT_TILE * tiles
 
 
 def story_today_neurons_used():
-    # Sum from ai_logs for this user today (UTC) with model='cloudflare-flux-1-schnell'
+    # Sum from ai_logs for this user today (UTC), including legacy FLUX.1 logs.
     try:
         today = time.strftime('%Y-%m-%dT00:00:00')
-        rows = rest("ai_logs?user_id=eq." + cfg['userId'] + "&created_at=gte." + today + "&model=eq.cloudflare-flux-1-schnell&select=input_tokens", 'GET')
         total = 0.0
-        for r in (rows or []):
-            try: total += float(r.get('input_tokens') or 0)
-            except Exception: pass
+        for model_key in (STORY_IMAGE_MODEL_KEY, STORY_IMAGE_LEGACY_MODEL_KEY):
+            rows = rest("ai_logs?user_id=eq." + cfg['userId'] + "&created_at=gte." + today + "&model=eq." + model_key + "&select=input_tokens,prompt_tokens,raw", 'GET')
+            for r in (rows or []):
+                try:
+                    v = r.get('input_tokens')
+                    if v is None:
+                        v = r.get('prompt_tokens')
+                    if v is None and isinstance(r.get('raw'), dict):
+                        v = r['raw'].get('neurons')
+                    total += float(v or 0)
+                except Exception:
+                    pass
         return total
     except Exception as e:
         log('neuron count lookup failed: ' + safe_msg(e))
         return 0.0
 
 
-def story_log_neurons(neurons, meta=None):
+def story_log_neurons(neurons, meta=None, model_key=None):
     tokens = int(round(neurons))
+    model_key = model_key or STORY_IMAGE_MODEL_KEY
     row = {
         'user_id': cfg.get('userId'),
         'project_id': cfg.get('projectId'),
         'provider': 'cloudflare',
-        'model': 'cloudflare-flux-1-schnell',
+        'model': model_key,
         'input_tokens': tokens,
         'output_tokens': 0,
         'prompt_tokens': tokens,
@@ -5626,7 +5691,7 @@ def story_log_neurons(neurons, meta=None):
         try:
             insert('ai_logs', {
                 'project_id': cfg.get('projectId'),
-                'model': 'cloudflare-flux-1-schnell',
+                'model': model_key,
                 'prompt_tokens': tokens,
                 'completion_tokens': 0,
                 'success': True,
@@ -5636,31 +5701,49 @@ def story_log_neurons(neurons, meta=None):
             log('neuron log fallback failed: ' + safe_msg(e2))
 
 
-def cf_generate_image(prompt, steps=4, seed=None, timeout=120):
+def cf_generate_image(prompt, width=1024, height=1024, seed=None, guidance=3.5, timeout=120):
     account_id = (cfg.get('cloudflareAccountId') or '').strip()
     token = (cfg.get('cloudflareApiToken') or '').strip()
     if not account_id or not token:
         raise RuntimeError('Missing CLOUDFLARE_ACCOUNT_ID or CLOUDFLARE_API_TOKEN')
-    url = f"https://api.cloudflare.com/client/v4/accounts/{account_id}/ai/run/@cf/black-forest-labs/flux-1-schnell"
-    body = {'prompt': str(prompt)[:2048], 'steps': max(1, min(8, int(steps or 4)))}
+    url = f"https://api.cloudflare.com/client/v4/accounts/{account_id}/ai/run/{STORY_IMAGE_MODEL}"
+    try:
+        w = max(256, min(2048, int(width or 1024)))
+        h = max(256, min(2048, int(height or 1024)))
+    except Exception:
+        w, h = 1024, 1024
+    fields = {
+        'prompt': str(prompt)[:2048],
+        'width': str(w),
+        'height': str(h),
+        'guidance': str(guidance),
+    }
     if seed is not None:
         try:
-            body['seed'] = int(seed) % 2147483647
+            fields['seed'] = str(int(seed) % 2147483647)
         except Exception:
             pass
     last_err = None
     for attempt in range(4):
         try:
-            r = requests.post(url, headers={'Authorization': 'Bearer ' + token, 'Content-Type': 'application/json'}, json=body, timeout=timeout)
+            # FLUX.2 models take multipart form data, not JSON.
+            r = requests.post(url, headers={'Authorization': 'Bearer ' + token}, data=fields, timeout=timeout)
             txt = r.text
             if r.status_code == 429 or r.status_code >= 500:
                 last_err = f'Cloudflare {r.status_code}: {txt[:300]}'
                 sleep(min(30, 3 * (2 ** attempt)))
                 continue
-            if not r.ok and 'seed' in txt.lower() and 'additional' in txt.lower() and 'seed' in body:
-                body2 = dict(body); body2.pop('seed', None)
-                r = requests.post(url, headers={'Authorization': 'Bearer ' + token, 'Content-Type': 'application/json'}, json=body2, timeout=timeout)
-                txt = r.text
+            if not r.ok:
+                low = txt.lower()
+                retry_fields = dict(fields)
+                changed = False
+                for key in ('seed', 'guidance'):
+                    if key in retry_fields and key in low:
+                        retry_fields.pop(key, None)
+                        changed = True
+                if changed:
+                    r = requests.post(url, headers={'Authorization': 'Bearer ' + token}, data=retry_fields, timeout=timeout)
+                    txt = r.text
             if not r.ok:
                 raise RuntimeError(f'Cloudflare image error {r.status_code}: {txt[:400]}')
             j = r.json()
@@ -5677,7 +5760,8 @@ def cf_generate_image(prompt, steps=4, seed=None, timeout=120):
 
 
 def story_make_square_bg(src_path, out_path, w, h):
-    # Place image on a blurred, zoomed copy of itself for non-square formats.
+    # Place the full uncropped image on a blurred, zoomed copy of itself.
+    # Used only when an older/source image does not already match the frame.
     run_cmd([
         ffmpeg_bin(), '-y', '-i', src_path,
         '-filter_complex',
@@ -5688,20 +5772,32 @@ def story_make_square_bg(src_path, out_path, w, h):
     ], capture=True, check=True)
 
 
+def _story_probe_image_aspect(path):
+    try:
+        code, out, err = run_cmd([ffprobe_bin(), '-v', 'error', '-select_streams', 'v:0', '-show_entries', 'stream=width,height', '-of', 'json', path])
+        if code == 0 and out:
+            j = json.loads(out)
+            st = (j.get('streams') or [{}])[0]
+            w = float(st.get('width') or 0)
+            h = float(st.get('height') or 0)
+            if w > 0 and h > 0:
+                return w / h
+    except Exception:
+        pass
+    return None
+
+
 def story_prepare_scene_image(src_path, out_path, fmt, quality='preview'):
-    # FLUX.1 Schnell has no width/height params; output is square. Compose to target format.
-    if fmt == '16:9':
-        W,H = (1280,720) if quality=='preview' else (1920,1080)
-    elif fmt == '1:1':
-        W,H = (1024,1024)
-    elif fmt == '4:5':
-        W,H = (864,1080) if quality!='preview' else (720,900)
-    else: # 9:16
-        W,H = (1080,1920) if quality!='preview' else (720,1280)
-    if W == H:
-        # just resize
+    W, H = story_frame_dimensions(fmt, quality=quality)
+    target_ar = W / float(H)
+    src_ar = _story_probe_image_aspect(src_path)
+    if src_ar and abs(src_ar - target_ar) <= 0.03:
+        # Native-aspect generation: resize to the frame without cropping anything.
+        run_cmd([ffmpeg_bin(), '-y', '-i', src_path, '-vf', f'scale={W}:{H}', out_path], capture=True, check=True)
+    elif W == H and src_ar and abs(src_ar - 1.0) <= 0.03:
         run_cmd([ffmpeg_bin(), '-y', '-i', src_path, '-vf', f'scale={W}:{H}', out_path], capture=True, check=True)
     else:
+        # Legacy/off-ratio image: contain it uncropped over a blurred backdrop.
         story_make_square_bg(src_path, out_path, W, H)
     return out_path, W, H
 
@@ -5780,7 +5876,7 @@ def story_script_main():
     language = str(story.get('language') or options.get('language') or 'auto')
     art_style = str(story.get('artStyle') or 'bold_cartoon')
     art_style_text = str(story.get('artStyleText') or '').strip()
-    fmt = str(story.get('format') or '9:16')
+    fmt = story_format(story.get('format') or '9:16')
 
     angle_map = {
         '60s_story': 'a punchy story with a clear beginning, middle, and end',
@@ -5877,6 +5973,7 @@ Rules:
 - Each narration is short and spoken.
 - Each image_prompt must repeat the same character/style details so characters look consistent across scenes.
 - No on-image text instructions.
+- Frame composition (must be respected in every image_prompt): {story_frame_instruction(fmt)}
 - Angle: {angle_desc}.
 - Art style: {art_desc}.
 - Spoken language: {language} (if auto, match the source language).
@@ -5945,6 +6042,7 @@ Rules:
 - Each narration is short and spoken.
 - Each image_prompt must repeat the same character/style details so characters look consistent across scenes.
 - No on-image text instructions.
+- Frame composition (must be respected in every image_prompt): {story_frame_instruction(fmt)}
 - Angle: {angle_desc}.
 - Art style: {art_desc}.
 - Spoken language: {language} (if auto, match the source language).
@@ -5990,8 +6088,10 @@ def story_images_main():
     if not scenes:
         raise RuntimeError('No storyboard scenes found. Create a storyboard first.')
 
-    fmt = str(story.get('format') or storyboard.get('meta', {}).get('format') or '9:16')
+    fmt = story_format(story.get('format') or storyboard.get('meta', {}).get('format') or '9:16')
     style_bible = storyboard.get('style_bible') if isinstance(storyboard.get('style_bible'), dict) else {}
+    gen_w, gen_h = story_image_dimensions(fmt)
+    frame_instruction = story_frame_instruction(fmt)
     # fixed seed per project
     seed_base = 0
     for ch in str(cfg.get('projectId') or ''):
@@ -6000,14 +6100,14 @@ def story_images_main():
     today_used = story_today_neurons_used()
     daily_limit = 10000.0
     remaining = max(0.0, daily_limit - today_used)
-    # estimate: 4 steps preview, 4 tiles
-    est_per_image = story_estimate_neurons(4, 4)
+    # FLUX.2 [klein] 4B: 4 fixed steps, native aspect dimensions, 26.05 neurons/output tile.
+    est_per_image = story_estimate_neurons(gen_w, gen_h)
     need = 0
     for sc in scenes:
         if not (isinstance(sc, dict) and sc.get('image_path')):
             need += 1
     plan_neurons = need * est_per_image
-    log(f'neuron budget: used_today={today_used:.1f} remaining={remaining:.1f} plan={plan_neurons:.1f} need_images={need}')
+    log(f'neuron budget: used_today={today_used:.1f} remaining={remaining:.1f} plan={plan_neurons:.1f} need_images={need} model={STORY_IMAGE_MODEL_KEY} size={gen_w}x{gen_h}')
     if need > 0 and plan_neurons > remaining:
         # save warning but try as many as possible; if none possible, stop
         if remaining < est_per_image:
@@ -6039,15 +6139,18 @@ def story_images_main():
         pct = 30 + int((i / max(1, total)) * 55)
         story_step(pct, f'Generating image {i+1}/{total}', 'imaging')
         prompt = str(scene.get('image_prompt') or scene.get('narration') or 'illustration').strip()
-        # reinforce style bible
+        # reinforce style bible and frame composition so heads are never cropped
         sb = style_bible
-        style_prefix = f"{sb.get('art_style','')}. {sb.get('mood','')}. Palette: {sb.get('color_palette','')}. Characters: {sb.get('characters','')}. "
+        style_prefix = (
+            f"{sb.get('art_style','')}. {sb.get('mood','')}. Palette: {sb.get('color_palette','')}. "
+            f"Characters: {sb.get('characters','')}. {frame_instruction} "
+        )
         full_prompt = (style_prefix + prompt).strip()
         if len(full_prompt) > 2000: full_prompt = full_prompt[:2000]
         seed = (seed_base + i * 101) % 2147483647
-        steps = 4  # preview/low step count first
+        neurons = story_estimate_neurons(gen_w, gen_h)
 
-        cache_key = story_hash(full_prompt, seed, steps, 'v1')
+        cache_key = story_hash(full_prompt, seed, STORY_IMAGE_MODEL_KEY, gen_w, gen_h, 'v2')
         cache_local = Path('.img_cache'); cache_local.mkdir(exist_ok=True)
         cache_file = cache_local / f'{cache_key}.jpg'
         img_bytes = None
@@ -6057,8 +6160,8 @@ def story_images_main():
 
         if img_bytes is None:
             try:
-                img_bytes = cf_generate_image(full_prompt, steps=steps, seed=seed)
-                story_log_neurons(story_estimate_neurons(steps, 4), {'scene': i+1, 'seed': seed, 'steps': steps})
+                img_bytes = cf_generate_image(full_prompt, width=gen_w, height=gen_h, seed=seed, guidance=3.5)
+                story_log_neurons(neurons, {'scene': i+1, 'seed': seed, 'model': STORY_IMAGE_MODEL_KEY, 'width': gen_w, 'height': gen_h, 'neurons_per_tile': STORY_NEURONS_PER_OUTPUT_TILE, 'format': fmt})
                 try: cache_file.write_bytes(img_bytes)
                 except Exception: pass
             except Exception as e:
@@ -6066,8 +6169,8 @@ def story_images_main():
                 # retry once
                 try:
                     sleep(2)
-                    img_bytes = cf_generate_image(full_prompt, steps=steps, seed=seed)
-                    story_log_neurons(story_estimate_neurons(steps, 4), {'scene': i+1, 'seed': seed, 'steps': steps, 'retry': True})
+                    img_bytes = cf_generate_image(full_prompt, width=gen_w, height=gen_h, seed=seed, guidance=3.5)
+                    story_log_neurons(neurons, {'scene': i+1, 'seed': seed, 'model': STORY_IMAGE_MODEL_KEY, 'width': gen_w, 'height': gen_h, 'neurons_per_tile': STORY_NEURONS_PER_OUTPUT_TILE, 'format': fmt, 'retry': True})
                 except Exception as e2:
                     log(f'scene {i+1} image retry failed: {safe_msg(e2)}')
                     if last_good_path:
@@ -6076,9 +6179,9 @@ def story_images_main():
                         scenes[i]['image_note'] = 'Reused previous scene image after generation failure.'
                         warnings.append(f'Scene {i+1}: image generation failed, reused previous scene image.')
                     else:
-                        # create a plain placeholder
+                        # create a plain placeholder at the target frame size
                         placeholder = Path(f'scene_{i+1}_placeholder.jpg')
-                        run_cmd([ffmpeg_bin(), '-y', '-f', 'lavfi', '-i', f'color=c=#1a1a2e:s=1024x1024:d=1', '-frames:v', '1', str(placeholder)], capture=True)
+                        run_cmd([ffmpeg_bin(), '-y', '-f', 'lavfi', '-i', f'color=c=#1a1a2e:s={gen_w}x{gen_h}:d=1', '-frames:v', '1', str(placeholder)], capture=True)
                         img_bytes = placeholder.read_bytes() if placeholder.exists() else None
                     if img_bytes is None:
                         storyboard['scenes'] = scenes
@@ -6099,7 +6202,10 @@ def story_images_main():
             scene['image_path'] = stored_path
             scene['image_url'] = public_url
             scene['image_seed'] = seed
-            scene['image_steps'] = steps
+            scene['image_model'] = STORY_IMAGE_MODEL_KEY
+            scene['image_width'] = gen_w
+            scene['image_height'] = gen_h
+            scene['image_neurons'] = neurons
             last_good_path = stored_path
             last_good_url = public_url
         except Exception as e:

@@ -324,7 +324,12 @@ def main():
             'scenes': scenes,
         }
 
-    def fake_cf_image(prompt, steps=4, seed=None, timeout=120):
+    image_calls = []
+
+    def fake_cf_image(prompt, width=1024, height=1024, seed=None, guidance=3.5, timeout=120):
+        image_calls.append({'width': width, 'height': height, 'seed': seed, 'prompt': prompt})
+        assert '9:16' in str(prompt) or 'frame' in str(prompt).lower(), prompt[:200]
+        assert int(width) > 0 and int(height) > 0
         return dummy_bytes
 
     def fake_fetch_voices():
@@ -439,15 +444,26 @@ def main():
             assert ass_end is not None and abs(ass_end - dur) <= 0.15, (i, ass_end, dur)
             sum_dur += dur
         assert abs(final_dur - sum_dur) <= 0.4, (final_dur, sum_dur)
-        logs = [r for r in STATE['ai_logs'] if r.get('project_id') == pid and r.get('model') == 'cloudflare-flux-1-schnell']
+        logs = [r for r in STATE['ai_logs'] if r.get('project_id') == pid and r.get('model') == 'cloudflare-flux-2-klein-4b']
         assert len(logs) == expect_scenes, len(logs)
         assert all((r.get('input_tokens') or 0) > 0 for r in logs)
+        assert all((r.get('raw') or {}).get('width') == 720 and (r.get('raw') or {}).get('height') == 1280 for r in logs)
         used = pipeline.story_today_neurons_used()
         assert used > 0, used
         print(f'[ok] {pid}: {len(scenes)} scenes, final={final_dur:.2f}s, captions+voice synced, neurons={used:.0f}')
         return scenes, clip
 
     try:
+        # ---------- Image format / neuron estimate helpers ----------
+        assert pipeline.story_image_dimensions('9:16') == (720, 1280)
+        assert pipeline.story_image_dimensions('16:9') == (1280, 720)
+        assert pipeline.story_image_dimensions('1:1') == (1024, 1024)
+        assert pipeline.story_image_dimensions('4:5') == (864, 1080)
+        assert round(pipeline.story_estimate_neurons('9:16'), 2) == round(26.05 * 6, 2)
+        assert round(pipeline.story_estimate_neurons('1:1'), 2) == round(26.05 * 4, 2)
+        assert '9:16' in pipeline.story_frame_instruction('9:16') and 'crop' in pipeline.story_frame_instruction('9:16').lower()
+        print('[ok] image format dimensions + neuron estimates')
+
         # ---------- Short story with interruption + resume ----------
         pid, jid, uid = str(uuid.uuid4()), str(uuid.uuid4()), str(uuid.uuid4())
         new_project(pid, jid, uid, length_sec=60, angle='60s_story', voice_enabled=True)
