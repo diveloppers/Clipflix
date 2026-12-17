@@ -89,6 +89,7 @@ export async function POST(req) {
   if (freshProject) project = freshProject;
 
   const options = (project && project.options && typeof project.options === 'object') ? project.options : {};
+  const maxClips = Number(options.maxClips || (st && st.max_clips) || 5);
 
   // Ensure job exists / is marked running
   const jobRowId = jobId || null;
@@ -149,7 +150,7 @@ export async function POST(req) {
       clipLen: project.clip_length || '30-60',
       quality: project.quality || '1080',
       options,
-      maxClips: (st && st.max_clips) || 5,
+      maxClips,
       groqKey,
       openrouterKey,
       deepseekKey,

@@ -113,6 +113,8 @@ export default function ProjectPage() {
   const [genOutputType, setGenOutputType] = useState('shorts');
   const [genLongLength, setGenLongLength] = useState('10-15');
   const [genLongMode, setGenLongMode] = useState('best_segment');
+  const [genCaptionSize, setGenCaptionSize] = useState('large');
+  const [genVoiceover, setGenVoiceover] = useState({ enabled: false, mode: 'auto', voiceId: '', mix: 'duck', volume: 0.9, language: 'same' });
 
   const showToast = (msg) => { setToast(msg); setTimeout(() => setToast(''), 2200); };
 
@@ -159,6 +161,9 @@ export default function ProjectPage() {
       if (o.outputType === 'long_cut') setGenFormats(['16:9']);
       if (o.longLength) setGenLongLength(o.longLength);
       if (o.longMode) setGenLongMode(o.longMode);
+      if (o.maxClips) setGenMax(Number(o.maxClips));
+      if (o.captionSize) setGenCaptionSize(o.captionSize);
+      if (o.voiceover && typeof o.voiceover === 'object') setGenVoiceover((prev) => ({ ...prev, ...o.voiceover }));
     }
     setLoading(false);
   }, [id]);
@@ -193,7 +198,7 @@ export default function ProjectPage() {
           quality: String(genQuality),
           ai_query: genQuery.trim() || null,
           output_formats: formatsToSave,
-          options: { jumpCuts: genJumpCuts, hookOverlay: genHookOverlay, smartReframe: genSmartReframe, captionStyle: genCaptionStyle, language: genLanguage, captionLanguage: genCaptionLang, copyLanguage: genCopyLang, outputType: genOutputType, longLength: genLongLength, longMode: genLongMode },
+          options: { jumpCuts: genJumpCuts, hookOverlay: genHookOverlay, smartReframe: genSmartReframe, captionStyle: genCaptionStyle, language: genLanguage, captionLanguage: genCaptionLang, copyLanguage: genCopyLang, outputType: genOutputType, longLength: genLongLength, longMode: genLongMode, maxClips: Number(genMax) || 5, captionSize: genCaptionSize, voiceover: genVoiceover },
           error: null,
         }).eq('id', project.id);
       } else {
@@ -349,10 +354,31 @@ export default function ProjectPage() {
               </div>
             </div>
 
-            {(isFetched || (project.status === 'done' && project.source_blob_url)) && (
+                        {(isFetched || (project.status === 'done' && project.source_blob_url)) && (
               <div className='card'>
-                <h2 className='section-title' style={{ marginBottom: 4 }}>{isFetched ? 'Ready to generate' : 'Re-run with a new query'}</h2>
-                <p className='muted' style={{ marginTop: 0 }}>{isFetched ? 'Source is ready. Choose options, then generate clips.' : 'Uses the stored source and saved transcript. Only the AI and rendering steps run again.'}</p>
+                <div className='stepper' style={{ marginBottom: 12 }}>
+                  <span className={'step-pill ' + (project.source_blob_url ? 'done' : 'active')}>1. Fetch</span>
+                  <span className={'step-pill ' + (isFetched ? 'active' : (project.status === 'done' ? 'done' : ''))}>2. Choose options</span>
+                  <span className={'step-pill ' + (project.status === 'done' ? 'active' : '')}>3. Generate</span>
+                </div>
+                <h2 className='section-title' style={{ marginBottom: 4 }}>{isFetched ? 'Ready to generate' : 'Re-run with new options'}</h2>
+                <p className='muted' style={{ marginTop: 0 }}>{isFetched ? 'Source is ready. Choose your options, then generate clips.' : 'Uses the stored source and saved transcript. Only AI and rendering run again.'}</p>
+
+                <div style={{ padding: 12, background: '#101014', border: '1px solid #2a2a2f', borderRadius: 12, marginBottom: 14, display: 'flex', gap: 12, alignItems: 'center', flexWrap: 'wrap' }}>
+                  <div style={{ width: 120, minWidth: 120, aspectRatio: '16/9', borderRadius: 10, overflow: 'hidden', background: '#1a1a20', position: 'relative' }}>
+                    <Thumb src={projectThumb(project)} />
+                  </div>
+                  <div style={{ minWidth: 0, flex: 1 }}>
+                    <div style={{ fontWeight: 800, lineHeight: 1.3, wordBreak: 'break-word' }}>{project.video_title || project.title || 'Untitled project'}</div>
+                    <div className='muted' style={{ marginTop: 6, display: 'flex', gap: 8, flexWrap: 'wrap' }}>
+                      {project.duration_seconds ? <span>{fmtDur(project.duration_seconds)}</span> : null}
+                      {resolution && <span>{resolution}</span>}
+                      {project.source_size ? <span>{fmtBytes(project.source_size)}</span> : null}
+                      {project.source_type && <span>{project.source_type}</span>}
+                    </div>
+                  </div>
+                </div>
+
                 <label>AI query (optional)</label>
                 <div className='input-wrap textarea'>
                   <textarea value={genQuery} onChange={(e) => setGenQuery(e.target.value)} placeholder='Example: Find funny moments about AI mistakes' rows={3} style={{ width: '100%', resize: 'vertical', minHeight: 96 }} />
@@ -361,7 +387,19 @@ export default function ProjectPage() {
                 <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap', marginTop: 8 }}>
                   {chips.map((c) => <button key={c} type='button' className='btn ghost small' onClick={() => setGenQuery(c)}>{c}</button>)}
                 </div>
+
                 <div className='field-grid'>
+                  <div>
+                    <label>Output type</label>
+                    <select value={genOutputType} onChange={(e) => {
+                      const on = e.target.value === 'long_cut';
+                      setGenOutputType(on ? 'long_cut' : 'shorts');
+                      if (on) { setGenLongLength('10-15'); setGenFormats(['16:9']); }
+                    }}>
+                      <option value='shorts'>Shorts (clips)</option>
+                      <option value='long_cut'>Long form (10–15 min)</option>
+                    </select>
+                  </div>
                   <div>
                     <label>Quality</label>
                     <select value={genQuality} onChange={(e) => setGenQuality(e.target.value)}>
@@ -371,38 +409,6 @@ export default function ProjectPage() {
                       <option value='2160'>4K</option>
                     </select>
                   </div>
-                  <div>
-                    <label>Clip length</label>
-                    {genOutputType === 'long_cut' ? (
-                      <div className='muted' style={{ minHeight: 48, display: 'flex', alignItems: 'center', padding: '0 4px' }}>Long form uses 10–15 min.</div>
-                    ) : (
-                      <select value={genLen} onChange={(e) => setGenLen(e.target.value)}>
-                        <option value='15-30'>15-30 sec</option>
-                        <option value='30-60'>30-60 sec</option>
-                        <option value='60-90'>60-90 sec</option>
-                        <option value='90-180'>90 sec–3 min</option>
-                      </select>
-                    )}
-                  </div>
-                </div>
-
-                <div className='toggle-row' style={{ marginTop: 12, padding: '12px 0', borderTop: '1px solid #1f1f25', borderBottom: '1px solid #1f1f25' }}>
-                  <div>
-                    <div className='tlabel'>Long form (optional)</div>
-                    <div className='tdesc'>Make a 10–15 min cut in 16:9. Off by default.</div>
-                    {project?.duration_seconds && project.duration_seconds < 600 && <div className='tiny' style={{ color: '#f6c36a', marginTop: 4 }}>Source is shorter than 10 minutes, so long form is unavailable.</div>}
-                  </div>
-                  <label className='switch'>
-                    <input type='checkbox' checked={genOutputType === 'long_cut'} disabled={!!(project?.duration_seconds && project.duration_seconds < 600)} onChange={(e) => {
-                      const on = e.target.checked;
-                      setGenOutputType(on ? 'long_cut' : 'shorts');
-                      if (on) {
-                        setGenLongLength('10-15');
-                        setGenFormats(['16:9']);
-                      }
-                    }} />
-                    <span className='slider' />
-                  </label>
                 </div>
 
                 {genOutputType === 'long_cut' ? (
@@ -420,19 +426,31 @@ export default function ProjectPage() {
                         <option value='highlights_reel'>Highlights reel (stitched moments)</option>
                       </select>
                     </div>
-                    <p className='tiny' style={{ gridColumn: '1 / -1', margin: 0 }}>Long form is 16:9 only, limited to 3 outputs per run, and lasts 10–15 min. Files over 45 MB are stored in Blob.</p>
+                    <p className='tiny' style={{ gridColumn: '1 / -1', margin: 0 }}>Long form is 16:9 only, limited to 3 outputs per run, and lasts 10–15 min.</p>
                   </div>
                 ) : (
-                  <>
-                    <label>Clips per video</label>
-                    <select value={genMax} onChange={(e) => setGenMax(Number(e.target.value))}>
-                      {[3,5,8,10].map((n) => <option key={n} value={n}>{n} clips</option>)}
-                    </select>
-                  </>
+                  <div className='field-grid'>
+                    <div>
+                      <label>Clip length</label>
+                      <select value={genLen} onChange={(e) => setGenLen(e.target.value)}>
+                        <option value='15-30'>15-30 sec</option>
+                        <option value='30-60'>30-60 sec</option>
+                        <option value='60-90'>60-90 sec</option>
+                        <option value='90-180'>90 sec–3 min</option>
+                      </select>
+                    </div>
+                    <div>
+                      <label>Clips per video</label>
+                      <select value={genMax} onChange={(e) => setGenMax(Number(e.target.value))}>
+                        {[3,5,8,10].map((n) => <option key={n} value={n}>{n} clips</option>)}
+                      </select>
+                    </div>
+                  </div>
                 )}
-                {genOutputType === 'long_cut' && (
-                  <p className='warn' style={{ marginTop: 10 }}>Long form can take longer to render. Keep formats to 1–2 for best results.</p>
-                )}
+
+                {genOutputType === 'long_cut' && project?.duration_seconds && project.duration_seconds < 600 && <p className='warn' style={{ marginTop: 10 }}>Source is shorter than 10 minutes, so long form is unavailable.</p>}
+                {genOutputType === 'long_cut' && <p className='warn' style={{ marginTop: 10 }}>Long form can take longer to render. Keep formats to 1–2 for best results.</p>}
+
                 <div style={{ marginTop: 10 }}>
                   <label>Output formats</label>
                   <div className='format-grid'>
@@ -447,7 +465,7 @@ export default function ProjectPage() {
                 </div>
                 <div className='field-grid'>
                   <div>
-                    <label>Video language</label>
+                    <label>Video language (spoken)</label>
                     <select value={genLanguage} onChange={(e) => setGenLanguage(e.target.value)}>
                       <option value='auto'>Auto (detect)</option>
                       <option value='en'>English</option>
@@ -468,7 +486,7 @@ export default function ProjectPage() {
                   </div>
                   <div>
                     <label>Caption language</label>
-                    <select value={genCaptionLang} onChange={(e) => setGenCaptionLang(e.target.value)}>
+                    <select value={genCaptionLang} onChange={(e) => { const v = e.target.value; setGenCaptionLang(v); if (v === 'en') setGenCopyLang('en'); }}>
                       <option value='original'>Original</option>
                       <option value='en'>English (translated)</option>
                     </select>
@@ -497,8 +515,9 @@ export default function ProjectPage() {
                     </div>
                   </div>
                 </details>
-                <div style={{ height: 14 }} />
-                <button className='btn block' onClick={() => startStage('generate')} disabled={busy}>{busy ? 'Starting...' : (isFetched ? 'Generate clips' : 'Re-run with new query')}</button>
+                <div className='sticky-actions'>
+                  <button className='btn block' onClick={() => startStage('generate')} disabled={busy || (genOutputType === 'long_cut' && !!(project?.duration_seconds && project.duration_seconds < 600))}>{busy ? 'Starting...' : (isFetched ? 'Generate clips' : 'Re-run with new options')}</button>
+                </div>
               </div>
             )}
 
