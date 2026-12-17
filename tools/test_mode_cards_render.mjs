@@ -55,6 +55,9 @@ Module._load = function (request, parent, isMain) {
   if (request === './components/ConfirmSheet') return {
     ConfirmSheet: () => null, default: () => null,
   };
+  if (request === './components/StorageMeter') return {
+    StorageMeter: () => null, default: () => null,
+  };
   if (request === './components/AppShell') return {
     AppShell: ({ children, topRight }) => React.createElement('div', null, topRight, children),
   };
@@ -64,7 +67,7 @@ Module._load = function (request, parent, isMain) {
   };
   if (request === '../lib/storage' || request.endsWith('/lib/storage')) return {
     getStorageUsage: async () => null, uploadSourceParts: async () => ({ parts: [] }),
-    SOURCE_PART_BYTES: 32 * 1024 * 1024, STORAGE_LIMIT_BYTES: 1024 * 1024 * 1024,
+    SOURCE_PART_BYTES: 32 * 1024 * 1024, STORAGE_LIMIT_BYTES: 1024 * 1024 * 1024, STORAGE_WARN_BYTES: 800 * 1024 * 1024,
   };
   if (request === '../lib/back' || request.endsWith('/lib/back')) return {
     useBackLayer: () => {}, backOne: (fn) => fn(), pushSameLayerState: () => {},
