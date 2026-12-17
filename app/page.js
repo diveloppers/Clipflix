@@ -596,7 +596,7 @@ function AccountTab({ projects, storageBytes, onSignOut }) {
         <h3 className='section-title' style={{ marginBottom: 8 }}>Environment</h3>
         <p className='muted' style={{ marginTop: 0 }}>Server-side API keys (values are never shown).</p>
         <div style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
-          {[['GROQ_API_KEY', health?.groq], ['OPENROUTER_API_KEY', health?.openrouter], ['ELEVENLABS_API_KEY', health?.elevenlabs]].map(([name, ok]) => (
+          {[['GROQ_API_KEY', health?.groq], ['OPENROUTER_API_KEY', health?.openrouter], ['ELEVENLABS_API_KEY', health?.elevenlabs], ['CLOUDFLARE_ACCOUNT_ID + CLOUDFLARE_API_TOKEN', health?.cloudflare]].map(([name, ok]) => (
             <div key={name} style={{ display: 'flex', justifyContent: 'space-between', gap: 10, padding: '10px 12px', background: '#101014', border: '1px solid #2a2a2f', borderRadius: 10 }}>
               <span style={{ fontSize: 13, fontWeight: 700, wordBreak: 'break-word' }}>{name}</span>
               <span className='tiny' style={{ color: ok ? '#7ee2a0' : '#f6c36a', fontWeight: 700, flexShrink: 0 }}>{ok ? 'Configured' : 'Missing'}</span>
