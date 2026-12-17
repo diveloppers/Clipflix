@@ -4,6 +4,7 @@ import { useEffect, useState, useCallback, useMemo, useRef } from 'react';
 import Link from 'next/link';
 import { useParams } from 'next/navigation';
 import { supabase } from '../../../lib/supabase';
+import { parsePronunciationLines, pronunciationLines } from '../../../lib/narration';
 
 const STORY_CF_MODELS = ['cloudflare-flux-2-klein-4b', 'cloudflare-flux-1-schnell'];
 const STORY_CF_MODEL = 'cloudflare-flux-2-klein-4b';
@@ -1587,6 +1588,13 @@ function StoryboardPanel({ project, storyboard, busy, onStart, onReload, showToa
   const [saving, setSaving] = useState(false);
   const [regenBusy, setRegenBusy] = useState('');
   const [neuronsUsed, setNeuronsUsed] = useState(null);
+  const [pronText, setPronText] = useState('');
+  const [savingPron, setSavingPron] = useState(false);
+  const [previewBusy, setPreviewBusy] = useState('');
+  const [playingPreview, setPlayingPreview] = useState('');
+  const sceneAudioRef = useRef(null);
+  const sceneAudioUrlRef = useRef('');
+  const pronSignature = JSON.stringify(storyboard?.pronunciations || project?.options?.story?.pronunciations || []);
 
   const imageSignature = scenes.map((sc) => sc.image_path || sc.image_url || '').join('|');
   useEffect(() => {
@@ -1601,6 +1609,72 @@ function StoryboardPanel({ project, storyboard, busy, onStart, onReload, showToa
   }, [project?.id, project?.status, imageSignature]);
 
   useEffect(() => { setLocalScenes(Array.isArray(storyboard?.scenes) ? storyboard.scenes : []); }, [storyboard]);
+  useEffect(() => {
+    setPronText(pronunciationLines(storyboard?.pronunciations || project?.options?.story?.pronunciations || ''));
+  }, [project?.id, pronSignature]);
+
+  function stopScenePreview() {
+    try { if (sceneAudioRef.current) { sceneAudioRef.current.pause(); sceneAudioRef.current = null; } } catch {}
+    if (sceneAudioUrlRef.current) { try { URL.revokeObjectURL(sceneAudioUrlRef.current); } catch {} sceneAudioUrlRef.current = ''; }
+    setPlayingPreview('');
+  }
+
+  useEffect(() => () => { try { if (sceneAudioRef.current) sceneAudioRef.current.pause(); } catch {} if (sceneAudioUrlRef.current) { try { URL.revokeObjectURL(sceneAudioUrlRef.current); } catch {} } }, []);
+
+  async function savePronunciations() {
+    setSavingPron(true);
+    try {
+      const list = parsePronunciationLines(pronText);
+      const sbDoc = { ...(storyboard || {}), pronunciations: list };
+      const { error } = await supabase.from('projects').update({ storyboard: sbDoc }).eq('id', project.id);
+      if (error) throw error;
+      showToast(list.length ? 'Pronunciation list saved' : 'Pronunciation list cleared');
+      await onReload();
+    } catch (e) {
+      showToast((e && e.message) || String(e));
+    }
+    setSavingPron(false);
+  }
+
+  async function previewSceneVoice(i) {
+    const key = 'scene-' + i;
+    if (playingPreview === key) { stopScenePreview(); return; }
+    const scene = localScenes[i];
+    if (!scene) return;
+    setPreviewBusy(key);
+    stopScenePreview();
+    try {
+      const { data: { session } } = await supabase.auth.getSession();
+      const r = await fetch('/api/story/voice-preview', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Authorization: 'Bearer ' + (session?.access_token || '') },
+        body: JSON.stringify({
+          projectId: project.id,
+          sceneIndex: i,
+          narration: scene.narration || '',
+          voiceId: project?.options?.voiceover?.voiceId || project?.options?.voiceover?.selectedVoiceId || project?.options?.story?.voiceId || '',
+          pronunciations: parsePronunciationLines(pronText),
+        }),
+      });
+      if (!r.ok) {
+        const j = await r.json().catch(() => ({}));
+        throw new Error(j.error || 'Voice preview failed');
+      }
+      const blob = await r.blob();
+      const url = URL.createObjectURL(blob);
+      sceneAudioUrlRef.current = url;
+      const a = new Audio(url);
+      sceneAudioRef.current = a;
+      a.onended = () => { if (sceneAudioUrlRef.current === url) { try { URL.revokeObjectURL(url); } catch {} sceneAudioUrlRef.current = ''; } setPlayingPreview((cur) => cur === key ? '' : cur); };
+      a.onerror = () => { setPlayingPreview((cur) => cur === key ? '' : cur); showToast('Could not play preview'); };
+      setPlayingPreview(key);
+      await a.play();
+    } catch (e) {
+      showToast((e && e.message) || String(e));
+      setPlayingPreview('');
+    }
+    setPreviewBusy('');
+  }
 
   async function saveScenes(nextScenes, msg) {
     setSaving(true);
@@ -1705,6 +1779,16 @@ function StoryboardPanel({ project, storyboard, busy, onStart, onReload, showToa
         </div>
       )}
 
+      <div style={{ padding: 12, background: '#101014', border: '1px solid #2a2a2f', borderRadius: 12, marginBottom: 12 }}>
+        <div className='tlabel' style={{ marginBottom: 4 }}>Pronunciation list (optional)</div>
+        <p className='tiny' style={{ margin: '0 0 8px' }}>One pair per line: <b>term = spoken form</b>. Applied before each scene is voiced and to scene voice previews. Numbers, dates, symbols and abbreviations are normalized automatically for the spoken language.</p>
+        <textarea value={pronText} onChange={(e) => setPronText(e.target.value)} rows={3} style={{ width: '100%', resize: 'vertical', minHeight: 72 }} placeholder={'ElevenLabs = eleven labs\nDr. Okafor = Doctor Okafor\nNASA = N A S A'} />
+        <div style={{ marginTop: 8, display: 'flex', gap: 8, flexWrap: 'wrap', alignItems: 'center' }}>
+          <button type='button' className='btn ghost small' onClick={savePronunciations} disabled={savingPron || isBusyStatus}>{savingPron ? 'Saving...' : 'Save pronunciation list'}</button>
+          <span className='tiny'>Preview uses the current edited pronunciation list even before saving.</span>
+        </div>
+      </div>
+
       <div style={{ display: 'flex', flexDirection: 'column', gap: 12 }}>
         {localScenes.map((scene, i) => {
           const imgUrl = scene.image_url || (scene.image_path ? publicClipUrl(scene.image_path) : '');
@@ -1723,6 +1807,7 @@ function StoryboardPanel({ project, storyboard, busy, onStart, onReload, showToa
                 <div className='scene-actions'>
                   <button className='btn ghost small' onClick={() => persistScene(i)} disabled={saving || busy}>{saving ? 'Saving...' : 'Save text'}</button>
                   <button className='btn ghost small' onClick={() => regenNarration(i)} disabled={!!regenBusy || busy || isBusyStatus}>{regenBusy === 'txt-'+i ? 'Working...' : 'Regenerate narration'}</button>
+                  <button className='btn ghost small' onClick={() => previewSceneVoice(i)} disabled={previewBusy === 'scene-'+i || busy || !String(scene.narration || '').trim()}>{previewBusy === 'scene-'+i ? 'Generating...' : (playingPreview === 'scene-'+i ? 'Stop preview' : 'Preview voice')}</button>
                   <button className='btn ghost small' onClick={() => regenImage(i)} disabled={!!regenBusy || busy || isBusyStatus}>{regenBusy === 'img-'+i ? 'Working...' : (imgUrl ? 'Regenerate image' : 'Generate image')}</button>
                   <button className='btn ghost small' onClick={() => deleteScene(i)} disabled={saving || busy || isBusyStatus || localScenes.length <= 1}>Delete</button>
                 </div>

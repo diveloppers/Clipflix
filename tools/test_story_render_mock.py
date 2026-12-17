@@ -292,8 +292,23 @@ def main():
     tts_calls = []
     script_calls = []
 
+    proofread_calls = []
+
     def fake_llm_json(prompt, system=None, tag='story', **kwargs):
         script_calls.append(tag)
+        if tag == 'story-proofread':
+            proofread_calls.append(prompt)
+            # Return the same scene narrations so proofread keeps text stable.
+            import re as _re
+            m = _re.search(r'Scenes JSON:\s*(\[.*)', prompt, _re.S)
+            try:
+                scenes_in = json.loads(m.group(1)) if m else []
+            except Exception:
+                scenes_in = []
+            return {
+                'language_code': 'en',
+                'scenes': [{'index': it.get('index'), 'narration': it.get('narration')} for it in scenes_in if isinstance(it, dict)],
+            }
         ch = 1
         if tag.startswith('story-script-ch'):
             try:
@@ -338,8 +353,11 @@ def main():
     def fake_pick_voice(voices, **kwargs):
         return ('voice1', 'mocked pick', 'Mock Voice', None)
 
-    def fake_tts(text, voice_id, voices_cache, model_id='eleven_multilingual_v2'):
+    tts_meta = []
+
+    def fake_tts(text, voice_id, voices_cache, model_id='eleven_multilingual_v2', language_code=None, voice_settings=None):
         tts_calls.append(text)
+        tts_meta.append({'text': text, 'model_id': model_id, 'language_code': language_code, 'voice_settings': voice_settings})
         out = workroot / f'tts_{len(tts_calls)}.mp3'
         dur, data = make_mp3_bytes(text, out)
         tts_raw_durations[text] = dur
@@ -350,6 +368,7 @@ def main():
     pipeline.elevenlabs_fetch_voices = fake_fetch_voices
     pipeline.pick_voice_with_llm = fake_pick_voice
     pipeline.elevenlabs_tts_with_fallback = fake_tts
+    pipeline.elevenlabs_best_model = lambda language=None, preferred=None: 'eleven_v4'
     pipeline.sleep = lambda s: None
 
     def new_project(pid, jid, uid, length_sec, angle, voice_enabled=True):
@@ -427,8 +446,9 @@ def main():
         for i, sc in enumerate(scenes):
             dur = float(sc.get('duration_actual') or 0)
             assert dur > 0.5, sc
-            raw_req = tts_raw_durations.get(sc['narration'])
-            assert raw_req is not None
+            spoken = pipeline.normalize_narration_for_tts(sc['narration'], 'en', None)
+            raw_req = tts_raw_durations.get(spoken) or tts_raw_durations.get(sc['narration'])
+            assert raw_req is not None, (sc['narration'], spoken)
             # Scene must be at least as long as measured narration (plus small tail), not cut off.
             assert dur >= raw_req - 0.05, (i, dur, raw_req)
             assert dur <= raw_req + 0.6, (i, dur, raw_req)
@@ -463,6 +483,17 @@ def main():
         assert round(pipeline.story_estimate_neurons('1:1'), 2) == round(26.05 * 4, 2)
         assert '9:16' in pipeline.story_frame_instruction('9:16') and 'crop' in pipeline.story_frame_instruction('9:16').lower()
         print('[ok] image format dimensions + neuron estimates')
+
+        # ---------- Narration normalization ----------
+        n_en = pipeline.normalize_narration_for_tts('Dr. Smith paid $42.50 for 3 tickets on 2024-03-05 — 50% off & more.', 'en', [{'term': 'Smith', 'say': 'Smyth'}])
+        assert 'Doctor' in n_en and 'forty-two dollars' in n_en and 'fifty cents' in n_en
+        assert 'March fifth, twenty twenty-four' in n_en and 'fifty percent' in n_en and 'and' in n_en
+        assert 'Smyth' in n_en and not any(ch.isdigit() for ch in n_en), n_en
+        n_es = pipeline.normalize_narration_for_tts('El 50% de la gente & más', 'es', None)
+        assert 'por ciento' in n_es and ' y ' in n_es, n_es
+        n_ord = pipeline.normalize_narration_for_tts('1st, 2nd, 3rd, 21st, 20th', 'en', None)
+        assert 'first' in n_ord and 'second' in n_ord and 'twenty-first' in n_ord and 'twentieth' in n_ord, n_ord
+        print('[ok] narration normalization + pronunciation list')
 
         # ---------- Short story with interruption + resume ----------
         pid, jid, uid = str(uuid.uuid4()), str(uuid.uuid4()), str(uuid.uuid4())
@@ -516,6 +547,10 @@ def main():
         pipeline.story_render_main()
         verify_rendered(pid2, jid2, 4)
         assert len(script_calls) >= 3  # short + long chapters
+        assert proofread_calls, 'proofread LLM pass was not run'
+        assert any(m.get('model_id') == 'eleven_v4' for m in tts_meta), tts_meta[:2]
+        assert any(m.get('language_code') == 'en' for m in tts_meta), tts_meta[:2]
+        assert all(m.get('voice_settings') for m in tts_meta)
         print('[ok] long/custom story chapters rendered and joined')
 
         # ---------- Verify migration covers the story clip columns ----------

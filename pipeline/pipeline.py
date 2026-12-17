@@ -575,6 +575,475 @@ def normalize_lang_code(value):
 
 
 
+def _detect_lang_simple(text):
+    t = str(text or '')
+    if re.search(r'[\u0600-\u06FF]', t): return 'ar'
+    if re.search(r'[\u0400-\u04FF]', t): return 'ru'
+    if re.search(r'[\u0900-\u097F]', t): return 'hi'
+    if re.search(r'[\u3040-\u30FF]', t): return 'ja'
+    if re.search(r'[\uAC00-\uD7AF]', t): return 'ko'
+    if re.search(r'[\u4E00-\u9FFF]', t): return 'zh'
+    return 'en'
+
+
+# ---------- Narration normalization before TTS ----------
+_TTS_ABBREV_EN = [
+    (r'\be\.g\.', 'for example'), (r'\bi\.e\.', 'that is'),
+    (r'\betc\.', 'et cetera'), (r'\bvs\.', 'versus'),
+    (r'\bapprox\.', 'approximately'), (r'\bMr\.', 'Mister'),
+    (r'\bMrs\.', 'Missus'), (r'\bMs\.', 'Miss'), (r'\bDr\.', 'Doctor'),
+    (r'\bProf\.', 'Professor'), (r'\bJr\.', 'Junior'), (r'\bSr\.', 'Senior'),
+    (r'\bInc\.', 'Incorporated'), (r'\bLtd\.', 'Limited'), (r'\bCorp\.', 'Corporation'),
+    (r'\bDept\.', 'Department'), (r'\bGov\.', 'Governor'), (r'\bSen\.', 'Senator'),
+    (r'\bRep\.', 'Representative'), (r'\bAve\.', 'Avenue'),
+    (r'\bBlvd\.', 'Boulevard'), (r'\bRd\.', 'Road'),
+    (r'\bJan\.', 'January'), (r'\bFeb\.', 'February'), (r'\bMar\.', 'March'),
+    (r'\bApr\.', 'April'), (r'\bJun\.', 'June'), (r'\bJul\.', 'July'),
+    (r'\bAug\.', 'August'), (r'\bSep\.', 'September'), (r'\bSept\.', 'September'),
+    (r'\bOct\.', 'October'), (r'\bNov\.', 'November'), (r'\bDec\.', 'December'),
+    (r'\bMon\.', 'Monday'), (r'\bTue\.', 'Tuesday'), (r'\bTues\.', 'Tuesday'),
+    (r'\bWed\.', 'Wednesday'), (r'\bThu\.', 'Thursday'), (r'\bThur\.', 'Thursday'),
+    (r'\bFri\.', 'Friday'), (r'\bSat\.', 'Saturday'), (r'\bSun\.', 'Sunday'),
+    (r'\bU\.S\.A\.', 'United States of America'),
+    (r'\bU\.S\.', 'United States'), (r'\bUSA\b', 'United States of America'),
+    (r'\bUK\b', 'United Kingdom'), (r'\bOK\b', 'okay'),
+]
+_TTS_MONTHS = {
+    'en': ['January','February','March','April','May','June','July','August','September','October','November','December'],
+    'es': ['enero','febrero','marzo','abril','mayo','junio','julio','agosto','septiembre','octubre','noviembre','diciembre'],
+    'fr': ['janvier','février','mars','avril','mai','juin','juillet','août','septembre','octobre','novembre','décembre'],
+    'pt': ['janeiro','fevereiro','março','abril','maio','junho','julho','agosto','setembro','outubro','novembro','dezembro'],
+    'de': ['Januar','Februar','März','April','Mai','Juni','Juli','August','September','Oktober','November','Dezember'],
+    'tr': ['Ocak','Şubat','Mart','Nisan','Mayıs','Haziran','Temmuz','Ağustos','Eylül','Ekim','Kasım','Aralık'],
+    'id': ['Januari','Februari','Maret','April','Mei','Juni','Juli','Agustus','September','Oktober','November','Desember'],
+    'ru': ['января','февраля','марта','апреля','мая','июня','июля','августа','сентября','октября','ноября','декабря'],
+    'ar': ['يناير','فبراير','مارس','أبريل','مايو','يونيو','يوليو','أغسطس','سبتمبر','أكتوبر','نوفمبر','ديسمبر'],
+    'hi': ['जनवरी','फ़रवरी','मार्च','अप्रैल','मई','जून','जुलाई','अगस्त','सितंबर','अक्टूबर','नवंबर','दिसंबर'],
+    'sw': ['Januari','Februari','Machi','Aprili','Mei','Juni','Julai','Agosti','Septemba','Oktoba','Novemba','Desemba'],
+}
+_TTS_SYMBOLS = {
+    'percent': {'en':'percent','es':'por ciento','fr':'pour cent','pt':'por cento','de':'Prozent','tr':'yüzde','id':'persen','ru':'процентов','ar':'بالمئة','hi':'प्रतिशत','sw':'asilimia','ja':'パーセント','ko':'퍼센트','zh':'百分之'},
+    'and': {'en':'and','es':'y','fr':'et','pt':'e','de':'und','tr':'ve','id':'dan','ru':'и','ar':'و','hi':'और','sw':'na','ja':'と','ko':'그리고','zh':'和'},
+    'plus': {'en':'plus','es':'más','fr':'plus','pt':'mais','de':'plus','tr':'artı','id':'ditambah','ru':'плюс','ar':'زائد','hi':'प्लस','sw':'pamoja na','ja':'プラス','ko':'더하기','zh':'加'},
+    'equals': {'en':'equals','es':'igual a','fr':'égale','pt':'igual a','de':'gleich','tr':'eşittir','id':'sama dengan','ru':'равно','ar':'يساوي','hi':'बराबर','sw':'ni sawa na','ja':'イコール','ko':'같다','zh':'等于'},
+    'at': {'en':'at','es':'arroba','fr':'arobase','pt':'arroba','de':'at','tr':'et','id':'at','ru':'собака','ar':'آت','hi':'एट','sw':'at','ja':'アット','ko':'골뱅이','zh':'艾特'},
+    'number': {'en':'number','es':'número','fr':'numéro','pt':'número','de':'Nummer','tr':'numara','id':'nomor','ru':'номер','ar':'رقم','hi':'संख्या','sw':'nambari','ja':'番号','ko':'번호','zh':'号'},
+    'degrees': {'en':'degrees','es':'grados','fr':'degrés','pt':'graus','de':'Grad','tr':'derece','id':'derajat','ru':'градусов','ar':'درجات','hi':'डिग्री','sw':'digrii','ja':'度','ko':'도','zh':'度'},
+}
+_TTS_UNITS_EN = [
+    (r'(?<=\d)\s?km/h\b', ' kilometers per hour'),
+    (r'(?<=\d)\s?mph\b', ' miles per hour'),
+    (r'(?<=\d)\s?km\b', ' kilometers'),
+    (r'(?<=\d)\s?kg\b', ' kilograms'),
+    (r'(?<=\d)\s?cm\b', ' centimeters'),
+    (r'(?<=\d)\s?mm\b', ' millimeters'),
+    (r'(?<=\d)\s?ft\b', ' feet'),
+    (r'(?<=\d)\s?lbs\b', ' pounds'),
+    (r'(?<=\d)\s?oz\b', ' ounces'),
+    (r'(?<=\d)\s?GB\b', ' gigabytes'),
+    (r'(?<=\d)\s?MB\b', ' megabytes'),
+    (r'(?<=\d)\s?TB\b', ' terabytes'),
+    (r'(?<=\d)\s?hrs?\b', ' hours'),
+    (r'(?<=\d)\s?mins?\b', ' minutes'),
+    (r'(?<=\d)\s?secs?\b', ' seconds'),
+]
+_TTS_CURRENCIES = {
+    '$': {'en': ('dollars','cents'), 'es': ('dólares','centavos'), 'fr': ('dollars','cents'), 'pt': ('dólares','centavos'), 'de': ('Dollar','Cent'), 'tr': ('dolar','sent'), 'id': ('dolar','sen'), 'ru': ('долларов','центов'), 'ar': ('دولار','سنت'), 'hi': ('डॉलर','सेंट')},
+    '€': {'en': ('euros','cents'), 'es': ('euros','céntimos'), 'fr': ('euros','centimes'), 'pt': ('euros','cêntimos'), 'de': ('Euro','Cent'), 'tr': ('avro','sent'), 'id': ('euro','sen'), 'ru': ('евро','центов'), 'ar': ('يورو','سنت'), 'hi': ('यूरो','सेंट')},
+    '£': {'en': ('pounds','pence'), 'es': ('libras','peniques'), 'fr': ('livres','pence'), 'pt': ('libras','pence'), 'de': ('Pfund','Pence'), 'tr': ('sterlin','peni'), 'id': ('pound','pence'), 'ru': ('фунтов','пенсов'), 'ar': ('جنيه','بنس'), 'hi': ('पाउंड','पेंस')},
+    '¥': {'en': ('yen',''), 'es': ('yenes',''), 'fr': ('yens',''), 'pt': ('ienes',''), 'de': ('Yen',''), 'tr': ('yen',''), 'id': ('yen',''), 'ru': ('иен',''), 'ar': ('ين',''), 'hi': ('येन','')},
+}
+
+
+def _en_int_words(n):
+    n = int(n)
+    if n == 0:
+        return 'zero'
+    ones = ['', 'one','two','three','four','five','six','seven','eight','nine','ten','eleven','twelve','thirteen','fourteen','fifteen','sixteen','seventeen','eighteen','nineteen']
+    tens = ['', '', 'twenty','thirty','forty','fifty','sixty','seventy','eighty','ninety']
+    if n < 0:
+        return 'minus ' + _en_int_words(-n)
+    if n < 20:
+        return ones[n]
+    if n < 100:
+        return tens[n // 10] + (('-' + ones[n % 10]) if n % 10 else '')
+    if n < 1000:
+        return ones[n // 100] + ' hundred' + ((', ' + _en_int_words(n % 100)) if n % 100 else '')
+    for size, name in ((10**12, 'trillion'), (10**9, 'billion'), (10**6, 'million'), (1000, 'thousand')):
+        if n >= size:
+            return _en_int_words(n // size) + ' ' + name + ((', ' + _en_int_words(n % size)) if n % size else '')
+    return str(n)
+
+
+def _en_year_words(y):
+    y = int(y)
+    hi, lo = y // 100, y % 100
+    if y < 1000:
+        return _number_to_words(y, 'en')
+    if lo == 0:
+        return _number_to_words(hi, 'en') + ' hundred'
+    if lo < 10:
+        return _number_to_words(hi, 'en') + ' oh ' + _number_to_words(lo, 'en')
+    return _number_to_words(hi, 'en') + ' ' + _number_to_words(lo, 'en')
+
+
+def _number_to_words(value, lang='en', ordinal=False):
+    lang = normalize_lang_code(lang) or 'en'
+    try:
+        from num2words import num2words
+        lm = {'en':'en','ar':'ar','es':'es','fr':'fr','pt':'pt','de':'de','ru':'ru','tr':'tr','id':'id','ja':'ja','ko':'ko'}
+        target = lm.get(lang, lang)
+        out = num2words(float(value) if isinstance(value, float) else int(value), lang=target, to='ordinal' if ordinal else 'cardinal')
+        return str(out).replace('-', ' ')
+    except Exception:
+        pass
+    if lang != 'en':
+        # LLM proofread pass handles other languages; leave digits if no local converter.
+        return str(value)
+    if ordinal:
+        try:
+            n = int(value)
+            special = {1:'first',2:'second',3:'third',4:'fourth',5:'fifth',6:'sixth',7:'seventh',8:'eighth',9:'ninth',10:'tenth',11:'eleventh',12:'twelfth'}
+            if n in special: return special[n]
+            def ord_word(w):
+                m = {'one':'first','two':'second','three':'third','five':'fifth','eight':'eighth','nine':'ninth','twelve':'twelfth'}
+                if w in m: return m[w]
+                if w.endswith('y'): return w[:-1] + 'ieth'
+                return w + 'th'
+            base = _en_int_words(n).replace(',', '')
+            if '-' in base:
+                parts = base.split('-')
+                parts[-1] = ord_word(parts[-1])
+                return '-'.join(parts)
+            words = base.split(' ')
+            words[-1] = ord_word(words[-1])
+            return ' '.join(words)
+        except Exception:
+            return str(value)
+    if isinstance(value, float):
+        if abs(value - round(value)) < 1e-9:
+            return _en_int_words(int(round(value)))
+        whole = int(value)
+        frac = str(value).split('.', 1)[1]
+        return _en_int_words(whole) + ' point ' + ' '.join(_en_int_words(int(c)) for c in frac)
+    try:
+        return _en_int_words(int(value)).replace(',', '')
+    except Exception:
+        return str(value)
+
+
+def _parse_pronunciations(raw):
+    items = []
+    def add(term, say):
+        term = str(term or '').strip()
+        say = str(say or '').strip()
+        if term and say:
+            items.append((term, say))
+    if isinstance(raw, dict):
+        for k, v in raw.items():
+            add(k, v)
+    elif isinstance(raw, list):
+        for it in raw:
+            if isinstance(it, dict):
+                add(it.get('term') or it.get('from') or it.get('word') or it.get('grapheme'), it.get('say') or it.get('replacement') or it.get('to') or it.get('pronunciation') or it.get('alias'))
+            elif isinstance(it, str):
+                for sep in ('=>', '=', ':', '->'):
+                    if sep in it:
+                        a, b = it.split(sep, 1)
+                        add(a, b)
+                        break
+    elif isinstance(raw, str):
+        for line in raw.splitlines():
+            line = line.strip()
+            if not line or line.startswith('#'):
+                continue
+            for sep in ('=>', '=', ':', '->'):
+                if sep in line:
+                    a, b = line.split(sep, 1)
+                    add(a, b)
+                    break
+    # longest terms first to avoid partial overrides
+    items.sort(key=lambda x: len(x[0]), reverse=True)
+    return items
+
+
+def apply_pronunciation_list(text, pronunciations):
+    out = str(text or '')
+    for term, say in _parse_pronunciations(pronunciations):
+        try:
+            pattern = r'(?<!\w)' + re.escape(term) + r'(?!\w)'
+            out = re.sub(pattern, say, out, flags=re.IGNORECASE | re.UNICODE)
+        except Exception:
+            out = out.replace(term, say)
+    return out
+
+
+def _localize_word(table, lang, fallback=''):
+    return (table.get(lang) or table.get('en') or fallback)
+
+
+def normalize_narration_for_tts(text, language=None, pronunciations=None):
+    """Expand numbers, dates, currency, symbols and abbreviations into natural
+    spoken form for the chosen language before sending to TTS. The LLM
+    proofread pass also normalizes language-specific cases; this deterministic
+    pass is the safety net and applies the editable pronunciation list last."""
+    s = str(text or '').strip()
+    if not s:
+        return ''
+    lang = normalize_lang_code(language) or _detect_lang_simple(s)
+    months = _TTS_MONTHS.get(lang) or _TTS_MONTHS['en']
+
+    # URLs and emails -> readable
+    s = re.sub(r'https?://(\S+)', lambda m: re.sub(r'[./_-]+', ' ', m.group(1)), s)
+    s = re.sub(r'\b([A-Za-z0-9._%+-]+)@([A-Za-z0-9.-]+)\.[A-Za-z]{2,}\b', lambda m: m.group(1).replace('.', ' ') + ' at ' + m.group(2).replace('.', ' ') + ' dot ' + m.group(0).rsplit('.', 1)[-1], s)
+
+    # Dates: YYYY-MM-DD
+    def date_ymd(m):
+        y, mo, d = int(m.group(1)), int(m.group(2)), int(m.group(3))
+        if not (1 <= mo <= 12 and 1 <= d <= 31):
+            return m.group(0)
+        if lang == 'en':
+            d_txt = _number_to_words(d, lang, ordinal=True)
+            return f"{months[mo-1]} {d_txt}, {_en_year_words(y)}"
+        return f"{_number_to_words(d, lang)} {months[mo-1]} {_number_to_words(y, lang)}"
+    s = re.sub(r'\b(\d{4})-(\d{1,2})-(\d{1,2})\b', date_ymd, s)
+
+    # Dates: MM/DD/YYYY (en) or DD/MM/YYYY (other)
+    def date_slash(m):
+        a, b, y = int(m.group(1)), int(m.group(2)), int(m.group(3))
+        if lang == 'en':
+            mo, d = a, b
+        else:
+            d, mo = a, b
+        if not (1 <= mo <= 12 and 1 <= d <= 31):
+            return m.group(0)
+        if lang == 'en':
+            return f"{months[mo-1]} {_number_to_words(d, lang, ordinal=True)}, {_en_year_words(y)}"
+        return f"{_number_to_words(d, lang)} {months[mo-1]} {_number_to_words(y, lang)}"
+    s = re.sub(r'\b(\d{1,2})/(\d{1,2})/(\d{4})\b', date_slash, s)
+
+    # Times: HH:MM
+    def time_hm(m):
+        h, mi = int(m.group(1)), int(m.group(2))
+        if h > 23 or mi > 59:
+            return m.group(0)
+        suffix = ''
+        h12 = h
+        if lang == 'en':
+            ampm = 'AM' if h < 12 else 'PM'
+            h12 = h % 12 or 12
+            suffix = ' ' + ampm
+        htxt = _number_to_words(h12, lang)
+        if mi == 0:
+            return htxt + " o'clock" + suffix if lang == 'en' else f"{htxt} {suffix}".strip()
+        return f"{htxt} {_number_to_words(mi, lang)}{suffix}"
+    s = re.sub(r'\b(\d{1,2}):(\d{2})\b', time_hm, s)
+
+    # Currency values
+    def money(m):
+        sym, raw = m.group(1), m.group(2).replace(',', '')
+        try:
+            val = float(raw)
+        except Exception:
+            return m.group(0)
+        cur = _TTS_CURRENCIES.get(sym, {})
+        names = _localize_word(cur, lang, ('', '')) if cur else None
+        if isinstance(names, tuple):
+            major, minor = names
+        else:
+            major, minor = ('', '')
+        whole = int(val)
+        frac = int(round((val - whole) * 100))
+        if lang == 'en':
+            out = _number_to_words(whole, lang) + ' ' + (major or 'units')
+            if frac:
+                out += ' and ' + _number_to_words(frac, lang) + ' ' + (minor or 'cents')
+            return out
+        # For other languages, LLM pass normally handles this. Spoken-friendly fallback:
+        return f"{_number_to_words(whole, lang)} {major}".strip()
+    s = re.sub(r'([$€£¥])\s?(\d[\d,]*(?:\.\d{1,2})?)', money, s)
+
+    # Percent
+    percent_word = _localize_word(_TTS_SYMBOLS['percent'], lang, 'percent')
+    def pct(m):
+        num = m.group(1).replace(',', '')
+        try:
+            val = float(num) if '.' in num else int(num)
+            return _number_to_words(val, lang) + ' ' + percent_word
+        except Exception:
+            return m.group(0)
+    if lang == 'en':
+        s = re.sub(r'(\d[\d,]*(?:\.\d+)?)\s?%', pct, s)
+    else:
+        def pct_other(m):
+            raw = m.group(1).replace(',', '')
+            try:
+                val = float(raw) if '.' in raw else int(raw)
+                return _number_to_words(val, lang) + ' ' + percent_word
+            except Exception:
+                return m.group(1) + ' ' + percent_word
+        s = re.sub(r'(\d[\d,]*(?:\.\d+)?)\s?%', pct_other, s)
+
+    # Abbreviations (language-specific map for English; LLM handles others)
+    if lang == 'en':
+        s = re.sub(r'\bSt\.\s+(?=[A-Z])', 'Saint ', s)
+        s = re.sub(r'\bSt\.', 'Street', s)
+        for pat, repl in _TTS_ABBREV_EN:
+            s = re.sub(pat, repl, s, flags=re.IGNORECASE if pat not in (r'\bOK\b', r'\bUK\b', r'\bUSA\b') else 0)
+        for pat, repl in _TTS_UNITS_EN:
+            s = re.sub(pat, repl, s, flags=re.IGNORECASE)
+    else:
+        # Common unit expansions in Latin/other scripts; LLM proofread covers native forms.
+        s = re.sub(r'(?<=\d)\s?km\b', ' ' + _localize_word({'en':'kilometers','es':'kilómetros','fr':'kilomètres','pt':'quilômetros','de':'Kilometer','tr':'kilometre','id':'kilometer','ru':'километров'}, lang, 'km'), s, flags=re.IGNORECASE)
+
+    # Symbols
+    s = s.replace('&', ' ' + _localize_word(_TTS_SYMBOLS['and'], lang, 'and') + ' ')
+    s = s.replace('+', ' ' + _localize_word(_TTS_SYMBOLS['plus'], lang, 'plus') + ' ')
+    s = s.replace('=', ' ' + _localize_word(_TTS_SYMBOLS['equals'], lang, 'equals') + ' ')
+    s = s.replace('@', ' ' + _localize_word(_TTS_SYMBOLS['at'], lang, 'at') + ' ')
+    s = s.replace('°', ' ' + _localize_word(_TTS_SYMBOLS['degrees'], lang, 'degrees') + ' ')
+    s = re.sub(r'#\s?(?=\d)', _localize_word(_TTS_SYMBOLS['number'], lang, 'number') + ' ', s)
+
+    # Remaining numbers / ordinals
+    def ordinal_repl(m):
+        return _number_to_words(int(m.group(1)), lang, ordinal=True)
+    s = re.sub(r'\b(\d{1,4})(?:st|nd|rd|th)\b', ordinal_repl, s, flags=re.IGNORECASE)
+    def number_repl(m):
+        raw = m.group(0).replace(',', '')
+        if re.fullmatch(r'\d{1,3}(?:,\d{3})+', m.group(0)) or re.fullmatch(r'\d+', m.group(0)) or re.fullmatch(r'\d+\.\d+', m.group(0)):
+            try:
+                if '.' in raw:
+                    return _number_to_words(float(raw), lang)
+                if len(raw) == 4 and 1900 <= int(raw) <= 2099 and lang == 'en':
+                    # years read naturally: twenty twenty-four
+                    y = int(raw)
+                    hi, lo = y // 100, y % 100
+                    if lo == 0:
+                        return _number_to_words(hi, lang) + ' hundred'
+                    if lo < 10:
+                        return _number_to_words(hi, lang) + ' oh ' + _number_to_words(lo, lang)
+                    return _number_to_words(hi, lang) + ' ' + _number_to_words(lo, lang)
+                return _number_to_words(int(raw), lang)
+            except Exception:
+                return m.group(0)
+        return m.group(0)
+    s = re.sub(r'\b\d{1,3}(?:,\d{3})+(?:\.\d+)?\b|\b\d+\.\d+\b|\b\d+\b', number_repl, s)
+
+    # Currency words for non-English where symbol was replaced but number remained? handled above.
+    # Clean spacing around punctuation
+    s = re.sub(r'\s+', ' ', s)
+    s = re.sub(r'\s+([,.;:!?])', r'\1', s)
+    s = re.sub(r'([(\[])\s+', r'\1', s)
+    s = re.sub(r'\s+([)\]])', r'\1', s)
+    s = s.strip()
+    # Editable pronunciation list always wins at the very end.
+    s = apply_pronunciation_list(s, pronunciations)
+    return re.sub(r'\s+', ' ', s).strip()
+
+
+ELEVEN_VOICE_SETTINGS = {
+    'stability': 0.5,
+    'similarity_boost': 0.8,
+    'style': 0.0,
+    'use_speaker_boost': True,
+    'speed': 1.0,
+}
+ELEVEN_MODEL_V4 = 'eleven_v4'
+ELEVEN_MODEL_PRIORITY = ['eleven_v4', 'eleven_v3', 'eleven_multilingual_v2', 'eleven_flash_v2_5']
+_ELEVEN_MODEL_CACHE = {'key': None, 'at': 0.0, 'data': None}
+
+
+def _eleven_settings_for_model(model_id):
+    # Keep settings explicit and stable across every scene/request.
+    if str(model_id or '').startswith('eleven_v4'):
+        return {'stability': ELEVEN_VOICE_SETTINGS['stability'], 'similarity_boost': ELEVEN_VOICE_SETTINGS['similarity_boost']}
+    return dict(ELEVEN_VOICE_SETTINGS)
+
+
+def _eleven_models_available():
+    """Cache /v1/models + /v1/user/subscription so we pick the best model
+    actually available on the account's plan."""
+    key = elevenlabs_key()
+    if not key:
+        return []
+    now = time.time()
+    if _ELEVEN_MODEL_CACHE.get('key') == key and _ELEVEN_MODEL_CACHE.get('data') is not None and now - float(_ELEVEN_MODEL_CACHE.get('at') or 0) < 3600:
+        return _ELEVEN_MODEL_CACHE['data']
+    out = []
+    try:
+        r = requests.get('https://api.elevenlabs.io/v1/models', headers={'xi-api-key': key}, timeout=15)
+        if r.ok:
+            models = r.json()
+            if isinstance(models, list):
+                for m in models:
+                    if not isinstance(m, dict):
+                        continue
+                    if m.get('can_do_text_to_speech') is False:
+                        continue
+                    if m.get('requires_alpha_access'):
+                        continue
+                    out.append(m)
+    except Exception as e:
+        log('elevenlabs models lookup failed: ' + safe_msg(e))
+    # Subscription lookup is best-effort; used to log plan/tier and avoid paid-only gating surprises.
+    tier = ''
+    try:
+        sr = requests.get('https://api.elevenlabs.io/v1/user/subscription', headers={'xi-api-key': key}, timeout=10)
+        if sr.ok:
+            tier = str((sr.json() or {}).get('tier') or '')
+    except Exception:
+        pass
+    if tier:
+        log('elevenlabs plan tier=' + tier)
+    # Extract model ids
+    ids = [str(m.get('model_id') or '') for m in out if m.get('model_id')]
+    _ELEVEN_MODEL_CACHE.update({'key': key, 'at': now, 'data': out, 'ids': ids, 'tier': tier})
+    return out
+
+
+def elevenlabs_model_candidates(language=None):
+    """Priority-ordered model ids, best available on the plan first."""
+    lang = normalize_lang_code(language)
+    models = _eleven_models_available()
+    by_id = {str(m.get('model_id') or ''): m for m in models if isinstance(m, dict)}
+    ordered = []
+    def supports_lang(m):
+        if not lang:
+            return True
+        langs = m.get('languages') if isinstance(m.get('languages'), list) else None
+        if not langs:
+            return True
+        ids = set()
+        for l in langs:
+            if isinstance(l, dict):
+                v = str(l.get('language_id') or '').strip().lower()
+                if v:
+                    ids.add(v)
+            elif isinstance(l, str):
+                ids.add(l.strip().lower())
+        return not ids or lang in ids or lang.split('-')[0] in ids
+    for mid in ELEVEN_MODEL_PRIORITY:
+        if by_id:
+            if mid in by_id and supports_lang(by_id[mid]):
+                ordered.append(mid)
+        else:
+            ordered.append(mid)
+    # If language filtering removed everything, fall back to priority models that exist.
+    if not ordered:
+        for mid in ELEVEN_MODEL_PRIORITY:
+            if not by_id or mid in by_id:
+                ordered.append(mid)
+    return ordered or ['eleven_multilingual_v2']
+
+
+def elevenlabs_best_model(language=None, preferred=None):
+    lang = normalize_lang_code(language)
+    candidates = elevenlabs_model_candidates(lang)
+    if preferred and preferred not in candidates:
+        candidates = [preferred] + candidates
+    return candidates[0] if candidates else 'eleven_multilingual_v2'
+
+
 def elevenlabs_key():
     return (cfg.get('elevenlabsKey') or os.environ.get('ELEVENLABS_API_KEY') or '').strip()
 
@@ -640,46 +1109,97 @@ def elevenlabs_pick_premade_fallback(voices):
             return by_name[name.lower()]
     return pool[0]
 
-def elevenlabs_tts_bytes(text, voice_id, model_id='eleven_multilingual_v2', output_format='mp3_44100_128'):
+def elevenlabs_tts_bytes(text, voice_id, model_id=None, output_format='mp3_44100_128', language_code=None, voice_settings=None, timeout=120):
     key = elevenlabs_key()
     if not key:
         raise RuntimeError('Missing ELEVENLABS_API_KEY')
+    mid = model_id or globals().get('DUB_ELEVEN_MODEL') or 'eleven_multilingual_v2'
+    lang = normalize_lang_code(language_code) or (str(language_code).strip().lower() if language_code and str(language_code).strip().lower() not in ('auto','detect','automatic','none','null','unknown') else None)
     url = f'https://api.elevenlabs.io/v1/text-to-speech/{voice_id}'
     headers = {'xi-api-key': key, 'Content-Type': 'application/json', 'Accept': 'audio/mpeg'}
-    payload = {'text': text, 'model_id': model_id}
-    r = requests.post(url, headers=headers, params={'output_format': output_format}, json=payload, timeout=120)
+    payload = {
+        'text': text,
+        'model_id': mid,
+        'apply_text_normalization': 'on',
+    }
+    if lang:
+        payload['language_code'] = lang
+    settings = voice_settings if isinstance(voice_settings, dict) and voice_settings else _eleven_settings_for_model(mid)
+    if settings:
+        payload['voice_settings'] = settings
+    r = requests.post(url, headers=headers, params={'output_format': output_format}, json=payload, timeout=timeout)
+    # Some older models reject language_code / newer settings fields; retry without them.
+    if not r.ok and r.status_code in (400, 422):
+        low = (r.text or '').lower()
+        changed = False
+        p2 = dict(payload)
+        if 'language_code' in low and 'language_code' in p2:
+            p2.pop('language_code', None); changed = True
+        if ('voice_settings' in low or 'speed' in low or 'style' in low) and isinstance(p2.get('voice_settings'), dict):
+            vs = dict(p2['voice_settings'])
+            for k in ('speed', 'style', 'use_speaker_boost'):
+                if k in low and k in vs:
+                    vs.pop(k, None); changed = True
+            if changed:
+                p2['voice_settings'] = vs
+        if changed:
+            r = requests.post(url, headers=headers, params={'output_format': output_format}, json=p2, timeout=timeout)
     if not r.ok:
         err = RuntimeError(f'ElevenLabs TTS error ({r.status_code}): {r.text[:400]}')
         err.status_code = r.status_code
+        err.status = r.status_code
         err.detail = r.text[:400]
         raise err
     return r.content
 
-def elevenlabs_tts_with_fallback(text, voice_id, voices_cache, model_id='eleven_multilingual_v2'):
+def elevenlabs_tts_with_fallback(text, voice_id, voices_cache, model_id=None, language_code=None, voice_settings=None):
     warning = None
     chosen = voice_id
-    try:
-        audio = elevenlabs_tts_bytes(text, chosen, model_id=model_id)
-        name = ''
-        for v in voices_cache:
-            if str(v.get('voice_id') or '') == chosen:
-                name = str(v.get('name') or '')
-                break
-        return audio, chosen, name, warning
-    except Exception as e:
-        detail = safe_msg(getattr(e, 'detail', '') or str(e))
-        status = getattr(e, 'status_code', None)
-        if status in (400, 401, 402, 403, 404, 422):
-            fb = elevenlabs_pick_premade_fallback(voices_cache)
-            if fb and fb.get('id') and fb.get('id') != chosen:
-                try:
-                    audio = elevenlabs_tts_bytes(text, fb['id'], model_id=model_id)
-                    warning = f"Selected voice was not available on your ElevenLabs plan; used premade voice '{fb.get('name')}' instead."
-                    log(warning)
-                    return audio, fb['id'], fb.get('name') or '', warning
-                except Exception as e2:
-                    raise RuntimeError(f'ElevenLabs TTS failed and fallback also failed: {safe_msg(e2)[:300]} | original: {detail[:200]}')
-        raise
+    lang = normalize_lang_code(language_code)
+    candidates = []
+    if model_id:
+        candidates.append(model_id)
+    for mid in elevenlabs_model_candidates(lang):
+        if mid not in candidates:
+            candidates.append(mid)
+    if not candidates:
+        candidates = ['eleven_multilingual_v2']
+    last_err = None
+    for mid in candidates:
+        settings = voice_settings or _eleven_settings_for_model(mid)
+        try:
+            audio = elevenlabs_tts_bytes(text, chosen, model_id=mid, language_code=lang, voice_settings=settings)
+            name = ''
+            for v in (voices_cache or []):
+                if str((v or {}).get('voice_id') or '') == chosen:
+                    name = str((v or {}).get('name') or '')
+                    break
+            return audio, chosen, name, warning
+        except Exception as e:
+            last_err = e
+            detail = safe_msg(getattr(e, 'detail', '') or str(e))
+            status = getattr(e, 'status_code', None) or getattr(e, 'status', None)
+            low = detail.lower()
+            if status in (400, 402, 403, 404, 422) and any(w in low for w in ('model', 'plan', 'subscription', 'not available', 'unsupported', 'not allowed')):
+                log(f'elevenlabs model {mid} unavailable on plan, trying next: {detail[:180]}')
+                continue
+            if status in (400, 401, 402, 403, 404, 422):
+                fb = elevenlabs_pick_premade_fallback(voices_cache or [])
+                if fb and fb.get('id') and fb.get('id') != chosen:
+                    try:
+                        audio = elevenlabs_tts_bytes(text, fb['id'], model_id=mid, language_code=lang, voice_settings=settings)
+                        warning = f"Selected voice was not available on your ElevenLabs plan; used premade voice '{fb.get('name')}' instead."
+                        log(warning)
+                        return audio, fb['id'], fb.get('name') or '', warning
+                    except Exception as e2:
+                        last_err = e2
+                        continue
+            if status in (429, 500, 502, 503, 504) or status is None:
+                raise
+            last_err = e
+    if last_err:
+        raise last_err
+    raise RuntimeError('ElevenLabs TTS failed')
 
 def _voice_cache_key(voice_id, text, model_id, settings):
     raw = json.dumps({'v': voice_id, 't': text, 'm': model_id, 's': settings or {}}, ensure_ascii=False, sort_keys=True)
@@ -832,7 +1352,8 @@ def pick_voice_with_llm(voices, *, video_summary, topics, language, clip_tone, c
 def synthesize_voiceover_track(segments, clip_start, clip_end, voice_id, voice_name, options, clip_idx):
     # Build one voice track for a clip. segments are [{s,e,t}] in original/source timeline.
     vo_opts = (options or {}).get('voiceover') or {}
-    model_id = 'eleven_multilingual_v2'
+    vo_lang = normalize_lang_code((options or {}).get('captionLanguage') or (options or {}).get('language') or (options or {}).get('language_code'))
+    model_id = elevenlabs_best_model(vo_lang)
     warnings = []
     used_voice_id = voice_id
     used_voice_name = voice_name or ''
@@ -880,7 +1401,7 @@ def synthesize_voiceover_track(segments, clip_start, clip_end, voice_id, voice_n
             cache_hits += 1
         else:
             try:
-                audio_bytes, new_voice_id, new_voice_name, warn = elevenlabs_tts_with_fallback(text, used_voice_id, voices_cache, model_id=model_id)
+                audio_bytes, new_voice_id, new_voice_name, warn = elevenlabs_tts_with_fallback(text, used_voice_id, voices_cache, model_id=model_id, language_code=vo_lang)
                 if warn:
                     warnings.append(warn)
                 if new_voice_id and new_voice_id != used_voice_id:
@@ -3570,32 +4091,8 @@ def _cached_tts_put(key, data):
         pass
 
 
-def elevenlabs_tts_bytes(text, voice_id, model_id=DUB_ELEVEN_MODEL, timeout=120):
-    key = elevenlabs_key()
-    if not key:
-        raise RuntimeError('Missing ELEVENLABS_API_KEY')
-    url = f"https://api.elevenlabs.io/v1/text-to-speech/{voice_id}"
-    headers = {
-        'xi-api-key': key,
-        'Accept': 'audio/mpeg',
-        'Content-Type': 'application/json',
-    }
-    payload = {
-        'text': text,
-        'model_id': model_id,
-    }
-    r = requests.post(url, headers=headers, json=payload, timeout=timeout)
-    if r.status_code in (401, 402, 403):
-        err = RuntimeError(f'ElevenLabs TTS {r.status_code}: {r.text[:300]}')
-        err.status = r.status_code
-        raise err
-    if r.status_code == 429:
-        err = RuntimeError('ElevenLabs rate limited (429)')
-        err.status = 429
-        raise err
-    if not r.ok:
-        raise RuntimeError(f'ElevenLabs TTS {r.status_code}: {r.text[:300]}')
-    return r.content
+# elevenlabs_tts_bytes is defined once near the top of this module so story,
+# voiceover and dub requests all share stable settings/language/model logic.
 
 
 def synthesize_dub_segment(text, voice_id, model_id=DUB_ELEVEN_MODEL, max_retries=5):
@@ -6250,16 +6747,155 @@ def story_images_main():
     return storyboard
 
 
-def _story_scene_audio(scene, scene_index, voice_id, voice_name, options, project, total_scenes):
+def _story_word_count(text):
+    return len(re.findall(r'\S+', str(text or '')))
+
+
+def _story_resolved_language(project, options, story, storyboard):
+    candidates = [
+        (storyboard.get('meta') or {}).get('resolvedLanguage') if isinstance(storyboard.get('meta'), dict) else None,
+        (storyboard.get('meta') or {}).get('language') if isinstance(storyboard.get('meta'), dict) else None,
+        story.get('language'),
+        options.get('language'),
+        project.get('language') if isinstance(project, dict) else None,
+    ]
+    for c in candidates:
+        code = normalize_lang_code(c)
+        if code:
+            return code
+    # Last resort: use transcript/source language if known.
+    if isinstance(project, dict) and project.get('source_type') != 'idea':
+        try:
+            t = story_get_transcript()
+            if isinstance(t, dict):
+                code = normalize_lang_code(t.get('language'))
+                if code:
+                    return code
+        except Exception:
+            pass
+    return None
+
+
+def _story_source_context(project, options, story):
+    idea = str((story or {}).get('ideaText') or (options or {}).get('ideaText') or '').strip()
+    if project.get('source_type') == 'idea' or not project.get('source_type'):
+        return idea
+    try:
+        t = story_get_transcript()
+        if isinstance(t, dict):
+            txt = str(t.get('full_text') or '').strip()
+            if not txt:
+                segs = t.get('segments') or []
+                txt = ' '.join(str((sg or {}).get('t') or (sg or {}).get('text') or '').strip() for sg in segs if isinstance(sg, dict)).strip()
+            if txt:
+                return txt[:12000]
+    except Exception:
+        pass
+    return idea
+
+
+def _story_proofread_scenes(project, options, story, storyboard, scenes):
+    """Second LLM pass before TTS: copy-edit every narration, verify it does not
+    invent facts, and normalize numbers/dates/symbols/abbreviations into natural
+    spoken form for the chosen language. Cached by a signature so resume/retry
+    does not repeat or change already-proofread narrations."""
+    language = _story_resolved_language(project, options, story, storyboard)
+    tone = str(story.get('tone') or 'cinematic')
+    angle = str(story.get('angle') or '60s_story')
+    angle_text = str(story.get('angleText') or '').strip()
+    source_type = project.get('source_type') or 'idea'
+    narrations = [str(sc.get('narration') or '') for sc in scenes if isinstance(sc, dict)]
+    pron = _parse_pronunciations((storyboard or {}).get('pronunciations') or (story or {}).get('pronunciations') or (options or {}).get('pronunciations'))
+    keep_terms = [p[0] for p in pron][:60]
+    sig = story_hash('proofread-v2', language or 'auto', tone, angle, angle_text, source_type, '|'.join(narrations), '|'.join(keep_terms))
+    if storyboard.get('proofread_signature') == sig:
+        log('story proofreading already up to date; skipping LLM pass')
+        return scenes, language
+    source_text = _story_source_context(project, options, story)
+    lang_label = language or 'auto'
+    items = [{'index': i, 'narration': str(sc.get('narration') or '')} for i, sc in enumerate(scenes) if isinstance(sc, dict)]
+    no_invent = ''
+    if source_type == 'idea' or angle in ('5_facts', 'simple'):
+        no_invent = (
+            'CRITICAL: This is an explainer/fact-based video on a topic the user supplied. '
+            'Never invent facts, statistics, names, dates, quotes or events that are not present in the source/topic. '
+            'Only fix wording, grammar and spoken clarity; if a claim is not in the source, remove or keep it unchanged without adding new ones.\n'
+        )
+    prompt = f'''You are a meticulous copy editor and TTS script proofreader. Proofread the scene narrations of an illustrated short video before they are sent to text-to-speech.
+Return ONLY valid JSON: {{"language_code":"en","scenes":[{{"index":0,"narration":"..."}}]}}
+
+Rules:
+- Return every scene in the same order and with the same index; do not merge, split, add or remove scenes.
+- Keep the same meaning and facts. {no_invent}
+- Fix grammar, typos, punctuation, repetition and awkward phrasing. Keep lines vivid but natural to speak aloud.
+- Keep each scene about the same length as the original (one or two short spoken sentences); do not pad it.
+- Expand numbers, dates, times, currency, percentages, units, symbols and abbreviations into natural spoken words for language {lang_label}. Example (English): "$42.50 on 2024-03-05" -> "forty-two dollars and fifty cents on March fifth, twenty twenty-four". Use the natural reading conventions of the target language.
+- Do not add stage directions, speaker labels, markdown or bracketed audio tags.
+- Keep these terms spelled exactly as written so the pronunciation list can match them: {json.dumps(keep_terms, ensure_ascii=False) if keep_terms else 'none'}
+- Tone: {tone}. Story angle: {angle}{(' — ' + angle_text) if angle_text else ''}.
+- Spoken language: {lang_label}.
+
+Source/topic facts:
+{(source_text or '(not provided)')[:6000]}
+
+Scenes JSON:
+{json.dumps(items, ensure_ascii=False)[:12000]}
+'''
+    try:
+        out = story_llm_json(prompt, 'You are a careful script proofreader for spoken narration. Reply with ONLY valid JSON.', tag='story-proofread')
+        edited = {}
+        raw_list = out.get('scenes') if isinstance(out, dict) else None
+        if not language and isinstance(out, dict):
+            detected = normalize_lang_code(out.get('language_code') or out.get('language'))
+            if detected:
+                language = detected
+        if isinstance(raw_list, list):
+            for item in raw_list:
+                if not isinstance(item, dict):
+                    continue
+                try:
+                    idx = int(item.get('index', item.get('i', -1)))
+                except Exception:
+                    continue
+                txt = str(item.get('narration') or item.get('text') or '').strip()
+                if 0 <= idx < len(scenes) and txt:
+                    edited[idx] = txt[:700]
+        changed = 0
+        for idx, txt in edited.items():
+            if isinstance(scenes[idx], dict) and scenes[idx].get('narration') != txt:
+                scenes[idx]['narration'] = txt
+                changed += 1
+        log(f'story proofread pass updated {changed} scene narration(s)')
+    except Exception as e:
+        log('story proofread failed, keeping original narration: ' + safe_msg(e))
+    storyboard['proofread_signature'] = sig
+    storyboard['proofread_version'] = 2
+    try:
+        meta = dict(storyboard.get('meta') or {}) if isinstance(storyboard.get('meta'), dict) else {}
+        if language:
+            meta['resolvedLanguage'] = language
+        storyboard['meta'] = meta
+    except Exception:
+        pass
+    return scenes, language
+
+
+def _story_scene_audio(scene, scene_index, voice_id, voice_name, options, project, total_scenes, language=None, pronunciations=None, model_id=None):
     """Synthesize one scene's voice and return (audio_path, duration_seconds, chars_used)."""
-    narration = str(scene.get('narration') or '').strip()
-    if not narration:
+    raw_narration = str(scene.get('narration') or '').strip()
+    if not raw_narration:
         return None, float(scene.get('duration_est') or 4.0), 0
-    model_id = 'eleven_multilingual_v2'
-    key = _voice_cache_key(voice_id, narration, model_id, {'story': True})
+    if not language:
+        language = _story_resolved_language(project, options, {}, {})
+    spoken_text = normalize_narration_for_tts(raw_narration, language, pronunciations)
+    if not spoken_text:
+        spoken_text = raw_narration
+    model_id = model_id or elevenlabs_best_model(language)
+    settings = _eleven_settings_for_model(model_id)
+    key = _voice_cache_key(voice_id, spoken_text, model_id, {'story': True, 'lang': normalize_lang_code(language), 'settings': settings})
     cached = maybe_get_cached_voice_bytes(key)
     audio_bytes = None
-    chars_used = len(narration)
+    chars_used = len(spoken_text)
     if cached:
         audio_bytes = cached
         chars_used = 0
@@ -6267,8 +6903,16 @@ def _story_scene_audio(scene, scene_index, voice_id, voice_name, options, projec
         voices_cache = []
         try: voices_cache = elevenlabs_fetch_voices()
         except Exception: pass
-        audio_bytes, used_voice_id, used_voice_name, warn = elevenlabs_tts_with_fallback(narration, voice_id, voices_cache, model_id=model_id)
+        audio_bytes, used_voice_id, used_voice_name, warn = elevenlabs_tts_with_fallback(
+            spoken_text, voice_id, voices_cache, model_id=model_id,
+            language_code=language, voice_settings=settings,
+        )
         maybe_store_cached_voice_bytes(key, audio_bytes)
+        if warn:
+            log('story tts warning: ' + str(warn))
+        if scene is not None:
+            scene['_voice_model'] = model_id
+            scene['_tts_language'] = normalize_lang_code(language) or ''
     raw_path = f'story_scene_{scene_index+1}_voice.mp3'
     with open(raw_path, 'wb') as f: f.write(audio_bytes)
     dur = ffprobe_duration(raw_path)
@@ -6511,7 +7155,7 @@ def _story_join_chapters(files, out_name):
     return out_name
 
 
-def _story_scene_render_key(sc, g, fmt, captions_on, caption_size, hook_overlay, voice_enabled, voice_id):
+def _story_scene_render_key(sc, g, fmt, captions_on, caption_size, hook_overlay, voice_enabled, voice_id, tts_sig=''):
     dur = sc.get('duration_actual')
     if dur is None:
         dur = sc.get('duration_est')
@@ -6526,6 +7170,7 @@ def _story_scene_render_key(sc, g, fmt, captions_on, caption_size, hook_overlay,
         'hook' if (hook_overlay and g == 0) else '',
         'voice' if voice_enabled else 'novoice',
         str(voice_id or ''),
+        str(tts_sig or ''),
     )
 
 
@@ -6578,7 +7223,7 @@ def story_render_main():
     if not scenes:
         raise RuntimeError('No storyboard scenes found.')
 
-    fmt = str(story.get('format') or storyboard.get('meta', {}).get('format') or '9:16')
+    fmt = story_format(story.get('format') or storyboard.get('meta', {}).get('format') or '9:16')
     captions_on = bool(story.get('captions', True))
     caption_size = str(story.get('captionSize') or options.get('captionSize') or 'large')
     hook_overlay = bool(options.get('hookOverlay'))
@@ -6588,6 +7233,24 @@ def story_render_main():
     missing = [i for i, sc in enumerate(scenes) if not (isinstance(sc, dict) and sc.get('image_path'))]
     if missing:
         raise RuntimeError('Some scenes have no images yet. Generate images first.')
+
+    # Proofread + language-aware normalization pass (second LLM pass) before TTS.
+    storyboard['scenes'] = scenes
+    scenes, resolved_language = _story_proofread_scenes(project, options, story, storyboard, scenes)
+    storyboard['scenes'] = scenes
+    try:
+        story_save_project({'storyboard': storyboard})
+    except Exception:
+        pass
+    pronunciations = (storyboard.get('pronunciations') or story.get('pronunciations') or options.get('pronunciations'))
+    tts_model = elevenlabs_best_model(resolved_language) if voice_enabled else ''
+    tts_sig = story_hash(
+        'tts-v2',
+        resolved_language or 'auto',
+        tts_model,
+        json.dumps(_parse_pronunciations(pronunciations), ensure_ascii=False),
+        json.dumps(_eleven_settings_for_model(tts_model) if tts_model else {}, sort_keys=True),
+    ) if voice_enabled else 'novoice'
 
     # Group scenes into chapters. Long storyboards have explicit chapters;
     # short ones render as a single chapter.
@@ -6628,9 +7291,9 @@ def story_render_main():
                         voices_cache,
                         video_summary=project.get('title') or '',
                         topics=[],
-                        language=options.get('language') or 'auto',
-                        clip_tone='story narration',
-                        caption_language=options.get('language') or 'auto',
+                        language=resolved_language or options.get('language') or 'auto',
+                        clip_tone='story narration, tone: ' + str(story.get('tone') or 'cinematic'),
+                        caption_language=resolved_language or options.get('language') or 'auto',
                     )
                     if pick_id:
                         voice_id = pick_id
@@ -6651,7 +7314,7 @@ def story_render_main():
     for i, sc in enumerate(scenes):
         if not isinstance(sc, dict):
             continue
-        expected = _story_scene_render_key(sc, i, fmt, captions_on, caption_size, hook_overlay, voice_enabled, voice_id)
+        expected = _story_scene_render_key(sc, i, fmt, captions_on, caption_size, hook_overlay, voice_enabled, voice_id, tts_sig)
         if sc.get('render_path') and sc.get('render_key') == expected and sc.get('duration_actual'):
             scene_keys[i] = expected
             log(f'scene {i+1}: reusable rendered checkpoint, skipping voice')
@@ -6661,7 +7324,7 @@ def story_render_main():
         if voice_enabled:
             story_step(3 + int(30 * i / total_scenes), f'Voicing scene {i+1}/{len(scenes)}', 'voicing')
             try:
-                audio_path, dur_actual, chars = _story_scene_audio(sc, i, voice_id, voice_name, options, project, len(scenes))
+                audio_path, dur_actual, chars = _story_scene_audio(sc, i, voice_id, voice_name, options, project, len(scenes), language=resolved_language, pronunciations=pronunciations, model_id=tts_model)
                 sc['audio_path'] = audio_path
                 sc['duration_actual'] = dur_actual
                 total_chars += chars
@@ -6673,7 +7336,7 @@ def story_render_main():
         else:
             sc['duration_actual'] = float(sc.get('duration_est') or 4.0)
             sc['audio_path'] = None
-        scene_keys[i] = _story_scene_render_key(sc, i, fmt, captions_on, caption_size, hook_overlay, voice_enabled, voice_id)
+        scene_keys[i] = _story_scene_render_key(sc, i, fmt, captions_on, caption_size, hook_overlay, voice_enabled, voice_id, tts_sig)
 
     if voice_enabled:
         try:
@@ -6694,7 +7357,7 @@ def story_render_main():
                     'prompt_tokens': int(total_chars),
                     'completion_tokens': int(len(scenes)),
                     'success': True,
-                    'error': (f"chars={total_chars} scenes={len(scenes)} voice={voice_name or voice_id}")[:280],
+                    'error': (f"chars={total_chars} scenes={len(scenes)} voice={voice_name or voice_id} model={tts_model} lang={resolved_language or ''}")[:280],
                 })
             except Exception:
                 pass
@@ -6709,7 +7372,7 @@ def story_render_main():
         if not isinstance(sc, dict):
             continue
         dur = max(0.5, float(sc.get('duration_actual') or sc.get('duration_est') or 4.0))
-        key = scene_keys.get(g) or _story_scene_render_key(sc, g, fmt, captions_on, caption_size, hook_overlay, voice_enabled, voice_id)
+        key = scene_keys.get(g) or _story_scene_render_key(sc, g, fmt, captions_on, caption_size, hook_overlay, voice_enabled, voice_id, tts_sig)
         scene_keys[g] = key
         local_seg = f'story_scene_{g+1}_{key[:10]}.mp4'
         reused = False
