@@ -9,6 +9,7 @@ import time
 import math
 import hashlib
 import base64
+import signal
 import threading
 from pathlib import Path
 
@@ -6151,15 +6152,17 @@ def _story_scene_audio(scene, scene_index, voice_id, voice_name, options, projec
     dur = ffprobe_duration(raw_path)
     if dur <= 0.1:
         dur = max(2.0, float(scene.get('duration_est') or 4.0))
-    # add 0.3s padding
+    # Add a short silent tail so AAC encoding never clips the final syllable.
+    # Video, captions and scene duration all use this same measured duration.
     padded = f'story_scene_{scene_index+1}_voice_padded.mp3'
-    pad = 0.3
+    pad = 0.25
     code, _, _ = run_cmd([ffmpeg_bin(), '-y', '-i', raw_path, '-af', f'apad=pad_dur={pad:.3f}', '-t', f'{dur+pad:.3f}', '-ar', '44100', '-ac', '2', padded], capture=True)
-    if code != 0 or not os.path.exists(padded):
+    if code != 0 or not os.path.exists(padded) or os.path.getsize(padded) <= 0:
         padded = raw_path
         dur_padded = dur
     else:
-        dur_padded = dur + pad
+        measured = ffprobe_duration(padded)
+        dur_padded = measured if measured > 0.1 else (dur + pad)
     return padded, dur_padded, chars_used
 
 
@@ -6244,7 +6247,7 @@ ScaledBorderAndShadow: yes
 
 [V4+ Styles]
 Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding
-Style: Default,Arial,{base},&H00FFFFFF,&H0000D7FF,&H00000000,&H80000000,-1,0,0,0,100,100,0,0,1,4,1,2,60,60,{margin_v},1
+Style: Default,Noto Sans,{base},&H00FFFFFF,&H0000D7FF,&H00000000,&H80000000,-1,0,0,0,100,100,0,0,1,4,1,2,60,60,{margin_v},1
 
 [Events]
 Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
@@ -6271,8 +6274,15 @@ def _story_download_clip(storage_path, local_path):
     try:
         if os.path.exists(local_path) and os.path.getsize(local_path) > 1000:
             return True
-        url = cfg['supabaseUrl'] + '/storage/v1/object/clips/' + storage_path
-        r = requests.get(url, headers={'apikey': cfg['supabaseKey'], 'Authorization': 'Bearer ' + cfg['jwt']}, timeout=180)
+        p = str(storage_path)
+        if p.startswith('http://') or p.startswith('https://'):
+            r = requests.get(p, timeout=180)
+        else:
+            url = cfg['supabaseUrl'].rstrip('/') + '/storage/v1/object/clips/' + p.lstrip('/')
+            r = requests.get(url, headers={'apikey': cfg['supabaseKey'], 'Authorization': 'Bearer ' + cfg['jwt']}, timeout=180)
+            if not r.ok:
+                pub = cfg['supabaseUrl'].rstrip('/') + '/storage/v1/object/public/clips/' + p.lstrip('/')
+                r = requests.get(pub, timeout=180)
         if r.ok and len(r.content) > 1000:
             with open(local_path, 'wb') as f:
                 f.write(r.content)
@@ -6293,9 +6303,9 @@ def _story_upload_video_file(local_path, storage_path):
 
 
 def _story_ensure_image(scene, global_index):
-    img_local = f'story_img_{global_index+1}.jpg'
+    p = str(scene.get('image_path') or scene.get('image_url') or '')
+    img_local = f'story_img_{global_index+1}_{story_hash(p)[:8]}.jpg'
     if not os.path.exists(img_local) or os.path.getsize(img_local) <= 1000:
-        p = scene.get('image_path') or ''
         if not p:
             raise RuntimeError(f'Scene {global_index+1} has no image')
         ok = False
@@ -6379,6 +6389,64 @@ def _story_join_chapters(files, out_name):
     return out_name
 
 
+def _story_scene_render_key(sc, g, fmt, captions_on, caption_size, hook_overlay, voice_enabled, voice_id):
+    dur = sc.get('duration_actual')
+    if dur is None:
+        dur = sc.get('duration_est')
+    return story_hash(
+        'v2',
+        str(sc.get('narration') or ''),
+        str(sc.get('image_path') or sc.get('image_url') or ''),
+        f'{float(dur or 0):.3f}',
+        str(fmt),
+        'cap' if captions_on else 'nocap',
+        str(caption_size or ''),
+        'hook' if (hook_overlay and g == 0) else '',
+        'voice' if voice_enabled else 'novoice',
+        str(voice_id or ''),
+    )
+
+
+def _story_render_scene_segment(scene, g, duration, fmt, captions_on, caption_size, hook_overlay, out_path):
+    """Render one scene (Ken Burns motion + its measured voice + captions) to a standalone MP4."""
+    duration = max(0.5, float(duration or 1.0))
+    _story_ensure_image(scene, g)
+    kb_path = f'story_seg_{g+1}_kb.mp4'
+    story_make_kenburns(scene['_img_local'], kb_path, duration, fmt, g)
+
+    vf_parts = []
+    if captions_on:
+        ass_path = f'story_scene_{g+1}_{int(round(duration * 1000))}.ass'
+        with open(ass_path, 'w', encoding='utf-8') as f:
+            f.write(story_build_ass([{**scene, 'duration_actual': duration}], fmt, caption_size))
+        vf_parts.append(f"subtitles={escape_filter_path(ass_path)}:fontsdir={fonts_dir_arg()}")
+    if hook_overlay and g == 0:
+        hook = str(scene.get('narration') or '').strip()[:60]
+        hook = hook.replace('\\', ' ').replace("'", '').replace(':', ' ').replace(',', ' ').replace('\n', ' ')
+        if hook:
+            vf_parts.append(
+                f"drawtext=text='{hook}':fontcolor=white:fontsize=56:borderw=3:bordercolor=black:"
+                "x=(w-text_w)/2:y=h*0.12:enable='between(t,0,3)'"
+            )
+
+    audio_path = scene.get('audio_path') if (scene.get('audio_path') and os.path.exists(scene.get('audio_path'))) else None
+    cmd = [ffmpeg_bin(), '-y', '-i', kb_path]
+    if audio_path:
+        cmd += ['-i', audio_path]
+    else:
+        cmd += ['-f', 'lavfi', '-i', 'anullsrc=r=44100:cl=stereo']
+    cmd += ['-map', '0:v:0', '-map', '1:a:0']
+    if vf_parts:
+        cmd += ['-vf', ','.join(vf_parts), '-c:v', 'libx264', '-preset', 'veryfast', '-crf', '23', '-pix_fmt', 'yuv420p']
+    else:
+        cmd += ['-c:v', 'copy']
+    cmd += ['-c:a', 'aac', '-b:a', '128k', '-t', f'{duration:.3f}', '-movflags', '+faststart', out_path]
+    code, out, err = run_cmd(cmd, capture=True, timeout=max(120, int(duration * 30)))
+    if code != 0 or not os.path.exists(out_path) or os.path.getsize(out_path) <= 0:
+        raise RuntimeError('scene ffmpeg failed: ' + safe_msg((err or out)[-500:]))
+    return out_path
+
+
 def story_render_main():
     project = story_get_project()
     options = project.get('options') if isinstance(project.get('options'), dict) else {}
@@ -6405,7 +6473,8 @@ def story_render_main():
     groups = []
     if chapters_meta:
         for ch in chapters_meta:
-            if not isinstance(ch, dict): continue
+            if not isinstance(ch, dict):
+                continue
             ci = int(ch.get('index') if ch.get('index') is not None else len(groups))
             items = [(gi, sc) for gi, sc in enumerate(scenes) if isinstance(sc, dict) and int(sc.get('chapter') or 0) == ci]
             if items:
@@ -6414,38 +6483,77 @@ def story_render_main():
         groups = [{'index': 0, 'meta': None, 'items': list(enumerate(scenes))}]
     multi_chapter = len(groups) > 1
 
-    # Voice per scene (resume-friendly: cached audio is reused).
+    total_scenes = max(1, len(scenes))
+
+    # Resolve voice once so resume keys stay stable between Retry attempts.
+    voice_id = ''
+    voice_name = ''
     total_chars = 0
     if voice_enabled:
-        story_step(42, 'Creating voiceover', 'voicing')
+        story_step(3, 'Preparing voiceover', 'voicing')
         story_save_project({'status': 'voicing'})
-        voice_id = str(voiceover_cfg.get('voiceId') or story.get('voiceId') or '').strip()
+        voice_id = str(voiceover_cfg.get('voiceId') or story.get('voiceId') or voiceover_cfg.get('selectedVoiceId') or '').strip()
         voice_name = str(voiceover_cfg.get('voiceName') or '').strip()
-        if (voiceover_cfg.get('mode') or story.get('voiceMode') or 'auto') != 'manual' or not voice_id:
-            try:
-                voices_cache = elevenlabs_fetch_voices()
-                pick_id, reason, pick_name, _ = pick_voice_with_llm(voices_cache, video_summary=project.get('title') or '', topics=[], language=options.get('language') or 'auto', clip_tone='story narration', caption_language=options.get('language') or 'auto')
-                if pick_id:
-                    voice_id = pick_id; voice_name = pick_name or voice_name
-                if not voice_id:
-                    fb = elevenlabs_pick_premade_fallback(voices_cache)
-                    if fb: voice_id = fb.get('id', ''); voice_name = fb.get('name', '')
-            except Exception as e:
-                log('voice pick failed: ' + safe_msg(e))
+        manual = (voiceover_cfg.get('mode') or story.get('voiceMode') or 'auto') == 'manual'
+        if not manual or not voice_id:
+            if voiceover_cfg.get('selectedVoiceId'):
+                voice_id = str(voiceover_cfg.get('selectedVoiceId'))
+                voice_name = str(voiceover_cfg.get('selectedVoiceName') or voice_name)
+            else:
+                try:
+                    voices_cache = elevenlabs_fetch_voices()
+                    pick_id, reason, pick_name, _ = pick_voice_with_llm(
+                        voices_cache,
+                        video_summary=project.get('title') or '',
+                        topics=[],
+                        language=options.get('language') or 'auto',
+                        clip_tone='story narration',
+                        caption_language=options.get('language') or 'auto',
+                    )
+                    if pick_id:
+                        voice_id = pick_id
+                        voice_name = pick_name or voice_name
+                    if not voice_id:
+                        fb = elevenlabs_pick_premade_fallback(voices_cache)
+                        if fb:
+                            voice_id = fb.get('id', '')
+                            voice_name = fb.get('name', '')
+                except Exception as e:
+                    log('voice pick failed: ' + safe_msg(e))
         if not voice_id:
             voice_id = '21m00Tcm4TlvDq8ikWAM'
             voice_name = voice_name or 'Rachel'
-        for i, sc in enumerate(scenes):
-            story_step(42 + int((i / max(1, len(scenes))) * 16), f'Voicing scene {i+1}/{len(scenes)}', 'voicing')
+
+    scene_keys = {}
+    # Voice stage: reusable rendered scenes are skipped to make Retry resume.
+    for i, sc in enumerate(scenes):
+        if not isinstance(sc, dict):
+            continue
+        expected = _story_scene_render_key(sc, i, fmt, captions_on, caption_size, hook_overlay, voice_enabled, voice_id)
+        if sc.get('render_path') and sc.get('render_key') == expected and sc.get('duration_actual'):
+            scene_keys[i] = expected
+            log(f'scene {i+1}: reusable rendered checkpoint, skipping voice')
+            if voice_enabled:
+                story_step(3 + int(30 * (i + 1) / total_scenes), f'Voice ready {i+1}/{len(scenes)}', 'voicing')
+            continue
+        if voice_enabled:
+            story_step(3 + int(30 * i / total_scenes), f'Voicing scene {i+1}/{len(scenes)}', 'voicing')
             try:
                 audio_path, dur_actual, chars = _story_scene_audio(sc, i, voice_id, voice_name, options, project, len(scenes))
                 sc['audio_path'] = audio_path
                 sc['duration_actual'] = dur_actual
                 total_chars += chars
             except Exception as e:
-                log(f'voice failed for scene {i+1}: {safe_msg(e)}')
+                log(f'voice failed for scene {i+1}: ' + safe_msg(e))
                 sc['audio_path'] = None
                 sc['duration_actual'] = float(sc.get('duration_est') or 4.0)
+            story_step(3 + int(30 * (i + 1) / total_scenes), f'Voiced scene {i+1}/{len(scenes)}', 'voicing')
+        else:
+            sc['duration_actual'] = float(sc.get('duration_est') or 4.0)
+            sc['audio_path'] = None
+        scene_keys[i] = _story_scene_render_key(sc, i, fmt, captions_on, caption_size, hook_overlay, voice_enabled, voice_id)
+
+    if voice_enabled:
         try:
             opts2 = dict(options)
             vo2 = dict(voiceover_cfg)
@@ -6468,103 +6576,121 @@ def story_render_main():
                 })
             except Exception:
                 pass
-    else:
-        for sc in scenes:
-            sc['duration_actual'] = float(sc.get('duration_est') or 4.0)
-            sc['audio_path'] = None
 
     storyboard['scenes'] = scenes
     story_save_project({'storyboard': storyboard, 'status': 'rendering'})
-    story_step(62, 'Rendering chapters', 'rendering')
+    story_step(36, 'Rendering scenes', 'rendering')
 
+    # Render scene by scene, checkpointing each finished scene to storage.
+    local_scene_files = {}
+    for g, sc in enumerate(scenes):
+        if not isinstance(sc, dict):
+            continue
+        dur = max(0.5, float(sc.get('duration_actual') or sc.get('duration_est') or 4.0))
+        key = scene_keys.get(g) or _story_scene_render_key(sc, g, fmt, captions_on, caption_size, hook_overlay, voice_enabled, voice_id)
+        scene_keys[g] = key
+        local_seg = f'story_scene_{g+1}_{key[:10]}.mp4'
+        reused = False
+        if sc.get('render_path') and sc.get('render_key') == key and sc.get('duration_actual'):
+            if _story_download_clip(sc.get('render_path') or sc.get('render_url'), local_seg):
+                reused = True
+                log(f'scene {g+1}: reused rendered scene')
+        if not reused:
+            story_step(36 + int(48 * g / total_scenes), f'Rendering scene {g+1}/{len(scenes)}', 'rendering')
+            tmp_seg = f'story_scene_{g+1}_{key[:10]}_new.mp4'
+            try:
+                _story_render_scene_segment(sc, g, dur, fmt, captions_on, caption_size, hook_overlay, tmp_seg)
+            except Exception as e:
+                raise RuntimeError(f'Scene {g+1} render failed: {safe_msg(e)[:500]}')
+            storage_path = f"{cfg['userId']}/{cfg['projectId']}/story_scenes/scene_{g+1}_{key[:10]}.mp4"
+            try:
+                url = _story_upload_video_file(tmp_seg, storage_path)
+            except Exception as e:
+                raise RuntimeError(f'Scene {g+1} upload failed: {safe_msg(e)[:300]}')
+            try:
+                os.replace(tmp_seg, local_seg)
+            except Exception:
+                shutil.copyfile(tmp_seg, local_seg)
+            sc['render_path'] = storage_path
+            sc['render_url'] = url
+            sc['render_key'] = key
+            sc['rendered_at'] = int(time.time())
+        local_scene_files[g] = local_seg
+        storyboard['scenes'] = scenes
+        story_save_project({'storyboard': storyboard, 'status': 'rendering'})
+        story_step(36 + int(48 * (g + 1) / total_scenes), f'Rendered scene {g+1}/{len(scenes)}', 'rendering')
+
+    # Join scenes per chapter (concat, no overlap -> every scene keeps its full narration).
     chapter_files = []
-    total_groups = len(groups)
+    total_groups = max(1, len(groups))
     for gi_order, group in enumerate(groups):
         ch_idx = int(group['index'])
         ch_meta = group['meta']
         items = group['items']
-        chapter_scenes = [sc for _, sc in items]
-        ch_local = f'story_chapter_{ch_idx+1}.mp4'
+        item_keys = [scene_keys.get(g) or '' for g, _ in items]
+        chapter_key = story_hash(
+            'v2', str(fmt), 'cap' if captions_on else 'nocap', str(caption_size or ''),
+            'hook' if hook_overlay else '', '|'.join(item_keys),
+        )
+        ch_local = f'story_chapter_{ch_idx+1}_{chapter_key[:10]}.mp4'
+        if isinstance(ch_meta, dict):
+            checkpoint = ch_meta
+        elif not multi_chapter:
+            checkpoint = storyboard.get('single_render') if isinstance(storyboard.get('single_render'), dict) else {}
+        else:
+            checkpoint = {}
         reused = False
-        if multi_chapter and isinstance(ch_meta, dict) and ch_meta.get('render_path'):
-            if _story_download_clip(ch_meta.get('render_path'), ch_local):
+        if checkpoint.get('render_key') == chapter_key and checkpoint.get('render_path'):
+            if _story_download_clip(checkpoint.get('render_path') or checkpoint.get('render_url'), ch_local):
                 reused = True
                 log(f'chapter {ch_idx+1}: reused saved render')
-        if reused:
-            chapter_files.append(ch_local)
-            continue
 
-        story_step(62 + int((gi_order / max(1, total_groups)) * 22), f'Rendering chapter {gi_order+1}/{total_groups}', 'rendering')
-        scene_videos = []
-        for g, sc in items:
-            dur = max(1.0, float(sc.get('duration_actual') or sc.get('duration_est') or 4.0))
-            _story_ensure_image(sc, g)
-            out_seg = f'story_seg_{g+1}.mp4'
-            story_make_kenburns(sc['_img_local'], out_seg, dur, fmt, g)
-            final_seg = f'story_seg_{g+1}_av.mp4'
-            if sc.get('audio_path') and os.path.exists(sc['audio_path']):
-                run_cmd([ffmpeg_bin(), '-y', '-i', out_seg, '-i', sc['audio_path'], '-map', '0:v:0', '-map', '1:a:0', '-c:v', 'copy', '-c:a', 'aac', '-b:a', '128k', '-t', f'{dur:.3f}', '-movflags', '+faststart', final_seg], capture=True, check=True)
+        if not reused:
+            story_step(86 + int(5 * gi_order / total_groups), f'Joining chapter {gi_order+1}/{total_groups}', 'rendering')
+            files = [local_scene_files[g] for g, _ in items if g in local_scene_files]
+            if not files:
+                raise RuntimeError(f'Chapter {ch_idx+1} has no rendered scenes')
+            if len(files) == 1:
+                shutil.copyfile(files[0], ch_local)
             else:
-                run_cmd([ffmpeg_bin(), '-y', '-i', out_seg, '-f', 'lavfi', '-i', 'anullsrc=r=44100:cl=stereo', '-map', '0:v:0', '-map', '1:a:0', '-c:v', 'copy', '-c:a', 'aac', '-b:a', '96k', '-t', f'{dur:.3f}', '-shortest', '-movflags', '+faststart', final_seg], capture=True, check=True)
-            scene_videos.append({'path': final_seg, 'duration': dur})
-
-        chapter_video = _story_join_xfade(scene_videos, f'story_chapter_{ch_idx+1}_joined.mp4')
-
-        if captions_on:
-            ass_path = f'story_chapter_{ch_idx+1}.ass'
-            with open(ass_path, 'w', encoding='utf-8') as f:
-                f.write(story_build_ass(chapter_scenes, fmt, caption_size))
-            captioned = f'story_chapter_{ch_idx+1}_cap.mp4'
-            code, out, err = run_cmd([ffmpeg_bin(), '-y', '-i', chapter_video, '-vf', f"ass={ass_path}", '-c:v', 'libx264', '-preset', 'veryfast', '-crf', '23', '-c:a', 'copy', '-pix_fmt', 'yuv420p', '-movflags', '+faststart', captioned], capture=True)
-            if code == 0 and os.path.exists(captioned) and os.path.getsize(captioned) > 0:
-                chapter_video = captioned
-            else:
-                log('caption burn failed, continuing without burned captions: ' + safe_msg((err or out)[-300:]))
-
-        if hook_overlay and gi_order == 0:
-            hook = str(scenes[0].get('narration') or project.get('title') or 'Story').strip()[:60]
-            hook = hook.replace("'", '').replace(':', ' ').replace('\\', ' ')
-            overlay_out = f'story_chapter_{ch_idx+1}_hook.mp4'
-            cmd = [ffmpeg_bin(), '-y', '-i', chapter_video, '-vf', f"drawtext=text='{hook}':fontcolor=white:fontsize=56:borderw=3:bordercolor=black:x=(w-text_w)/2:y=h*0.12:enable='between(t,0,3)'", '-c:v', 'libx264', '-preset', 'veryfast', '-crf', '23', '-c:a', 'copy', '-pix_fmt', 'yuv420p', '-movflags', '+faststart', overlay_out]
-            code, out, err = run_cmd(cmd, capture=True)
-            if code == 0 and os.path.exists(overlay_out) and os.path.getsize(overlay_out) > 0:
-                chapter_video = overlay_out
-
-        os.replace(chapter_video, ch_local)
-        if multi_chapter:
+                _story_join_chapters(files, ch_local)
+            storage_path_ch = f"{cfg['userId']}/{cfg['projectId']}/story_chapters/chapter_{ch_idx+1}_{chapter_key[:10]}.mp4"
             try:
-                storage_path_ch = f"{cfg['userId']}/{cfg['projectId']}/story_chapters/chapter_{ch_idx+1}.mp4"
                 pub = _story_upload_video_file(ch_local, storage_path_ch)
-                if not isinstance(ch_meta, dict):
-                    ch_meta = {'index': ch_idx}
-                    if not isinstance(storyboard.get('chapters'), list):
-                        storyboard['chapters'] = []
-                    storyboard['chapters'].append(ch_meta)
-                    group['meta'] = ch_meta
-                ch_meta['render_path'] = storage_path_ch
-                ch_meta['render_url'] = pub
-                ch_meta['status'] = 'rendered'
+                if isinstance(ch_meta, dict):
+                    ch_meta['render_path'] = storage_path_ch
+                    ch_meta['render_url'] = pub
+                    ch_meta['render_key'] = chapter_key
+                    ch_meta['status'] = 'rendered'
+                else:
+                    storyboard['single_render'] = {
+                        'render_path': storage_path_ch,
+                        'render_url': pub,
+                        'render_key': chapter_key,
+                    }
                 storyboard['scenes'] = scenes
                 story_save_project({'storyboard': storyboard, 'status': 'rendering'})
             except Exception as e:
                 log('chapter upload failed (will still try final): ' + safe_msg(e))
         chapter_files.append(ch_local)
 
-    story_step(84, 'Joining chapters', 'rendering')
+    story_step(91, 'Joining chapters', 'rendering')
     storyboard['scenes'] = scenes
     storyboard['render_progress'] = {'chapters': len(chapter_files), 'total': total_groups}
     story_save_project({'storyboard': storyboard, 'status': 'rendering'})
-    final_video = _story_join_chapters(chapter_files, 'story_joined.mp4')
+    if len(chapter_files) == 1:
+        final_video = chapter_files[0]
+    else:
+        final_video = _story_join_chapters(chapter_files, 'story_joined.mp4')
 
     story_step(94, 'Saving result', 'rendering')
-    # upload final video
     size = os.path.getsize(final_video)
     try:
         import uuid as _uuid
         clip_id = str(_uuid.uuid4())
     except Exception:
         clip_id = story_hash(cfg.get('projectId'), time.time())[:24]
-    storage_path = f"{cfg['userId']}/{cfg['projectId']}/{clip_id}_{fmt.replace(':','x')}.mp4"
+    storage_path = f"{cfg['userId']}/{cfg['projectId']}/{clip_id}_{fmt.replace(':', 'x')}.mp4"
     public_url = None
     blob_url = None
 
@@ -6589,7 +6715,6 @@ def story_render_main():
             public_url = cfg['supabaseUrl'] + '/storage/v1/object/public/clips/' + storage_path
 
     out_url = blob_url or public_url
-    # thumbnail from first scene image
     thumb_path = None
     thumb_url = None
     try:
@@ -6598,13 +6723,18 @@ def story_render_main():
         run_cmd([ffmpeg_bin(), '-y', '-i', scenes[0]['_img_local'], '-vf', 'scale=640:-2', thumb_local], capture=True)
         if os.path.exists(thumb_local):
             thumb_path = f"{cfg['userId']}/{cfg['projectId']}/story_thumb_{clip_id[:8]}.jpg"
-            with open(thumb_local, 'rb') as f: td = f.read()
+            with open(thumb_local, 'rb') as f:
+                td = f.read()
             requests.post(cfg['supabaseUrl'] + '/storage/v1/object/clips/' + thumb_path, headers={'apikey': cfg['supabaseKey'], 'Authorization': 'Bearer ' + cfg['jwt'], 'Content-Type': 'image/jpeg', 'x-upsert': 'true'}, data=td, timeout=60)
             thumb_url = cfg['supabaseUrl'] + '/storage/v1/object/public/clips/' + thumb_path
     except Exception:
         pass
 
-    duration_total = sum(float(sc.get('duration_actual') or sc.get('duration_est') or 0) for sc in scenes)
+    duration_sum = sum(float(sc.get('duration_actual') or sc.get('duration_est') or 0) for sc in scenes if isinstance(sc, dict))
+    final_dur = get_duration(final_video)
+    duration_total = final_dur if final_dur > 0.1 else duration_sum
+    if final_dur > 0.1 and abs(final_dur - duration_sum) > 0.35:
+        log(f'warning: final duration {final_dur:.2f}s differs from scene total {duration_sum:.2f}s')
     clip_row = {
         'project_id': cfg['projectId'],
         'title': (storyboard.get('title') or project.get('title') or 'Story video')[:200],
@@ -6680,6 +6810,16 @@ def story_main():
 def main():
     job_type = cfg.get('jobType') or 'process_video'
     stage = str(cfg.get('stage') or '')
+    # Any older running job for this project is stale (Retry/restart supersedes it).
+    try:
+        if cfg.get('jobId'):
+            patch(
+                'jobs',
+                'project_id=eq.' + cfg['projectId'] + '&status=eq.running&id=neq.' + str(cfg['jobId']),
+                {'status': 'failed', 'error': 'Superseded by a newer run.'},
+            )
+    except Exception:
+        pass
     if job_type == 'fetch':
         fetch_main()
     elif job_type == 'story' or stage.startswith('story_'):
@@ -6687,7 +6827,47 @@ def main():
     else:
         generate_main()
 
+def _fail_run(full):
+    """Mark the job/project/clips failed so a crashed run never appears stuck."""
+    try:
+        patch('jobs', 'id=eq.' + cfg['jobId'], {'status': 'failed', 'error': full})
+    except Exception:
+        pass
+    try:
+        patch('projects', 'id=eq.' + cfg['projectId'], {'status': 'failed', 'error': full})
+    except Exception:
+        pass
+    # Never leave clips stuck in "rendering" after a failed run.
+    try:
+        patch(
+            'clips',
+            'project_id=eq.' + cfg['projectId'] + '&status=eq.rendering',
+            {'status': 'failed', 'error': full[:500]},
+        )
+    except Exception:
+        try:
+            patch(
+                'clips',
+                'project_id=eq.' + cfg['projectId'] + '&status=eq.rendering',
+                {'status': 'failed'},
+            )
+        except Exception as clip_err:
+            log('failed to mark stuck clips as failed: ' + safe_msg(clip_err))
+
+
+def _handle_signal(signum, _frame):
+    full = f'Run stopped by signal {signum}'
+    log('FATAL: ' + full)
+    _fail_run(full)
+    os._exit(1)
+
+
 if __name__ == '__main__':
+    try:
+        signal.signal(signal.SIGTERM, _handle_signal)
+        signal.signal(signal.SIGINT, _handle_signal)
+    except Exception:
+        pass
     try:
         log('pipeline start')
         log('project=' + str(cfg.get('projectId')) + ' job=' + str(cfg.get('jobId')) + ' type=' + str(cfg.get('jobType')))
@@ -6698,31 +6878,7 @@ if __name__ == '__main__':
         detail = safe_msg(getattr(e, 'detail', '') or '')[:500]
         full = msg + ((' | detail: ' + detail) if detail else '')
         log('FATAL: ' + full)
-        try:
-            patch('jobs', 'id=eq.' + cfg['jobId'], {'status': 'failed', 'error': full})
-        except Exception:
-            pass
-        try:
-            patch('projects', 'id=eq.' + cfg['projectId'], {'status': 'failed', 'error': full})
-        except Exception:
-            pass
-        # Never leave clips stuck in "rendering" after a failed run.
-        # Keep raw error text out of the user-facing clip description.
-        try:
-            patch(
-                'clips',
-                'project_id=eq.' + cfg['projectId'] + '&status=eq.rendering',
-                {'status': 'failed', 'error': full[:500]},
-            )
-        except Exception:
-            try:
-                patch(
-                    'clips',
-                    'project_id=eq.' + cfg['projectId'] + '&status=eq.rendering',
-                    {'status': 'failed'},
-                )
-            except Exception as clip_err:
-                log('failed to mark stuck clips as failed: ' + safe_msg(clip_err))
+        _fail_run(full)
     finally:
         stop_sandbox()
         time.sleep(0.5)

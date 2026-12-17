@@ -45,11 +45,25 @@ export async function POST(req) {
   // Only one running job per user at a time
   const { data: runningJobs } = await sb
     .from('jobs')
-    .select('id,project_id,status,stage,type')
+    .select('id,project_id,status,stage,type,updated_at')
     .eq('user_id', user.id)
     .eq('status', 'running')
-    .limit(5);
-  const otherRunning = (runningJobs || []).find((j) => j.id !== jobId);
+    .limit(10);
+  // A retry/restart for the same project supersedes any older running job for
+  // that project (e.g. one left running after a worker was killed).
+  for (const j of (runningJobs || [])) {
+    if (j.id === jobId) continue;
+    if (j.project_id === projectId) {
+      await sb.from('jobs').update({ status: 'failed', error: 'Superseded by a newer run.' }).eq('id', j.id);
+      continue;
+    }
+    // Also clear stale jobs left running for other projects after an hour.
+    const updated = new Date(j.updated_at || 0).getTime();
+    if (Number.isFinite(updated) && Date.now() - updated > 60 * 60 * 1000) {
+      await sb.from('jobs').update({ status: 'failed', error: 'Run timed out.' }).eq('id', j.id);
+    }
+  }
+  const otherRunning = (runningJobs || []).find((j) => j.id !== jobId && j.project_id !== projectId && !(Number.isFinite(new Date(j.updated_at || 0).getTime()) && Date.now() - new Date(j.updated_at || 0).getTime() > 60 * 60 * 1000));
   if (otherRunning) {
     return Response.json({ error: 'Another job is already running. Wait for it to finish, then try again.' }, { status: 409 });
   }
