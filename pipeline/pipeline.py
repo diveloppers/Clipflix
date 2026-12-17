@@ -24,6 +24,8 @@ def _load_cfg():
 cfg = _load_cfg()
 BS = chr(92)
 NL = chr(10)
+PROCESS_START = time.time()
+SHUTTING_DOWN = False
 
 H = {
     'apikey': cfg.get('supabaseKey', ''),
@@ -45,6 +47,42 @@ def safe_msg(s):
     if cookies:
         out = out.replace(cookies, '[cookies]')
     return out
+
+def _num(v, default=0.0):
+    try:
+        return float(v)
+    except Exception:
+        return float(default)
+
+def sandbox_diagnostics():
+    created = _num(cfg.get('sandboxCreatedAt'), 0) or PROCESS_START
+    started = _num(cfg.get('sandboxStartedAt'), PROCESS_START)
+    timeout_ms = _num(cfg.get('sandboxTimeoutMs'), 0)
+    if timeout_ms and timeout_ms < 1000:
+        timeout_ms *= 1000.0
+    now = time.time()
+    elapsed = max(0.0, now - started)
+    sandbox_elapsed = max(0.0, now - created)
+    return {
+        'sandbox_id': str(cfg.get('sandboxId') or ''),
+        'timeout_ms': int(timeout_ms) if timeout_ms else None,
+        'timeout_s': round(timeout_ms / 1000.0, 1) if timeout_ms else None,
+        'sdk_timeout_ms': cfg.get('sdkSandboxTimeoutMs'),
+        'elapsed_s': round(elapsed, 1),
+        'sandbox_elapsed_s': round(sandbox_elapsed, 1),
+        'created_at_s': round(created, 3),
+        'started_at_s': round(started, 3),
+        'job_id': str(cfg.get('jobId') or ''),
+        'project_id': str(cfg.get('projectId') or ''),
+        'stage': str(cfg.get('stage') or ''),
+        'job_type': str(cfg.get('jobType') or ''),
+    }
+
+def log_sandbox(event, extra=''):
+    d = sandbox_diagnostics()
+    parts = ' '.join(f'{k}={v}' for k, v in d.items())
+    log(f'sandbox {event}: {parts}' + ((' ' + extra) if extra else ''))
+    return d
 
 def sleep(s):
     time.sleep(s)
@@ -6144,12 +6182,29 @@ def finalize_run(ready_count, failed_count, final_warning=None, failed_errors=No
     patch('jobs', 'id=eq.' + cfg['jobId'], {'status': 'done', 'progress': 100, 'stage': 'Done'})
     patch('projects', 'id=eq.' + cfg['projectId'], {'status': 'done', 'error': final_warning})
 
-def stop_sandbox():
+def stop_sandbox(reason='finished'):
+    # We are voluntarily stopping our own sandbox. Stop the SIGTERM handler
+    # from treating the resulting signal as an external crash and overwriting
+    # the real job result/error with "Run stopped by signal 15".
+    global SHUTTING_DOWN
+    SHUTTING_DOWN = True
+    try:
+        info = log_sandbox('stop_requested', f'who=self_stop_api reason={reason}')
+        with TIMINGS_LOCK:
+            TIMINGS['sandbox_stop'] = {**info, 'stopped_by': 'self_stop_api', 'reason': reason, 'signal': 'SIGTERM-expected'}
+        push_timings()
+    except Exception:
+        pass
     try:
         requests.post(
             cfg.get('appUrl', '') + '/api/stop',
             headers={'Content-Type': 'application/json', 'Authorization': 'Bearer ' + cfg['jwt']},
-            json={'sandboxId': cfg.get('sandboxId')},
+            json={
+                'sandboxId': cfg.get('sandboxId'),
+                'reason': reason,
+                'projectId': cfg.get('projectId'),
+                'jobId': cfg.get('jobId'),
+            },
             timeout=15,
         )
     except Exception:
@@ -7897,13 +7952,17 @@ def main():
     # Any older running job for this project is stale (Retry/restart supersedes it).
     try:
         if cfg.get('jobId'):
+            log_sandbox('start', f'python_pid={os.getpid()}')
+            older = rest('jobs?project_id=eq.' + cfg['projectId'] + '&status=eq.running&id=neq.' + str(cfg['jobId']) + '&select=id,type,stage,updated_at', 'GET')
+            if isinstance(older, list) and older:
+                log(f'superseding older running job(s) for project {cfg["projectId"]}: {[str(x.get("id")) for x in older]}')
             patch(
                 'jobs',
                 'project_id=eq.' + cfg['projectId'] + '&status=eq.running&id=neq.' + str(cfg['jobId']),
                 {'status': 'failed', 'error': 'Superseded by a newer run.'},
             )
-    except Exception:
-        pass
+    except Exception as e:
+        log('startup cleanup failed: ' + safe_msg(e))
     if job_type == 'fetch':
         fetch_main()
     elif job_type == 'story' or stage.startswith('story_'):
@@ -7940,9 +7999,31 @@ def _fail_run(full):
 
 
 def _handle_signal(signum, _frame):
+    global SHUTTING_DOWN
+    if SHUTTING_DOWN:
+        log(f'sandbox signal {signum} ignored: expected during self-stop, not writing failure')
+        os._exit(0)
+    info = log_sandbox('signal_received', f'signal={signum} stopped_by=external_or_platform')
+    timeout_s = info.get('timeout_s') or 0
+    sandbox_elapsed = info.get('sandbox_elapsed_s') or 0
+    if timeout_s and sandbox_elapsed >= timeout_s - 15:
+        who = 'sandbox_timeout'
+    else:
+        who = 'external_signal'
     full = f'Run stopped by signal {signum}'
-    log('FATAL: ' + full)
-    _fail_run(full)
+    diag = (
+        f'who={who} signal={signum} sandbox_id={info.get("sandbox_id")} '
+        f'timeout_ms={info.get("timeout_ms")} elapsed_s={info.get("elapsed_s")} '
+        f'sandbox_elapsed_s={info.get("sandbox_elapsed_s")}'
+    )
+    try:
+        with TIMINGS_LOCK:
+            TIMINGS['sandbox_stop'] = {**info, 'stopped_by': who, 'reason': 'signal', 'signal': signum}
+        patch('jobs', 'id=eq.' + cfg['jobId'], {'timings': {**TIMINGS}})
+    except Exception:
+        pass
+    log('FATAL: ' + full + ' | detail: ' + diag)
+    _fail_run(full + ' | detail: ' + diag)
     os._exit(1)
 
 
@@ -7952,17 +8033,19 @@ if __name__ == '__main__':
         signal.signal(signal.SIGINT, _handle_signal)
     except Exception:
         pass
+    log('pipeline start')
+    log('project=' + str(cfg.get('projectId')) + ' job=' + str(cfg.get('jobId')) + ' type=' + str(cfg.get('jobType')))
+    exit_reason = 'finished'
     try:
-        log('pipeline start')
-        log('project=' + str(cfg.get('projectId')) + ' job=' + str(cfg.get('jobId')) + ' type=' + str(cfg.get('jobType')))
         main()
         log('pipeline done')
     except Exception as e:
+        exit_reason = 'error'
         msg = safe_msg(str(e) or repr(e))[:800]
         detail = safe_msg(getattr(e, 'detail', '') or '')[:500]
         full = msg + ((' | detail: ' + detail) if detail else '')
         log('FATAL: ' + full)
         _fail_run(full)
     finally:
-        stop_sandbox()
+        stop_sandbox(exit_reason)
         time.sleep(0.5)

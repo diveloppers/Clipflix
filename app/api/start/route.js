@@ -33,6 +33,7 @@ export async function POST(req) {
   const body = await req.json().catch(() => ({}));
   const { projectId, jobId, stage } = body || {};
   if (!projectId) return Response.json({ error: 'Missing projectId' }, { status: 400 });
+  console.log('[start] request', JSON.stringify({ projectId, jobId: jobId || null, stage: stage || null, at: new Date().toISOString() }));
 
   const sb = userClient(token);
   const { data: ud, error: ue } = await sb.auth.getUser(token);
@@ -58,12 +59,14 @@ export async function POST(req) {
   for (const j of (runningJobs || [])) {
     if (j.id === jobId) continue;
     if (j.project_id === projectId) {
+      console.log('[start] marking earlier running job failed for same project (DB only, no sandbox stop)', JSON.stringify({ oldJobId: j.id, newJobId: jobId || null, projectId, stage: j.stage || null }));
       await sb.from('jobs').update({ status: 'failed', error: 'Superseded by a newer run.' }).eq('id', j.id);
       continue;
     }
     // Also clear stale jobs left running for other projects after an hour.
     const updated = new Date(j.updated_at || 0).getTime();
     if (Number.isFinite(updated) && Date.now() - updated > 60 * 60 * 1000) {
+      console.log('[start] clearing stale running job for other project', JSON.stringify({ oldJobId: j.id, projectId: j.project_id, updatedAt: j.updated_at }));
       await sb.from('jobs').update({ status: 'failed', error: 'Run timed out.' }).eq('id', j.id);
     }
   }
@@ -187,7 +190,19 @@ export async function POST(req) {
       sandboxConfig.source = { type: 'snapshot', snapshotId };
     }
 
+    console.log('[start] creating sandbox', JSON.stringify({ projectId, jobId: jobRowId, stage: requestedStage, requestedTimeoutMs: sandboxConfig.timeout, snapshot: snapshotId || null }));
     const sandbox = await Sandbox.create(sandboxConfig);
+    const createdAt = sandbox.createdAt ? new Date(sandbox.createdAt).getTime() : Date.now();
+    const sandboxStartedAt = Date.now();
+    console.log('[start] sandbox created', JSON.stringify({
+      sandboxId: sandbox.sandboxId,
+      requestedTimeoutMs: sandboxConfig.timeout,
+      sdkTimeoutMs: sandbox.timeout,
+      createdAt: new Date(createdAt).toISOString(),
+      jobId: jobRowId,
+      projectId,
+      stage: requestedStage,
+    }));
     const cfg = {
       supabaseUrl: process.env.NEXT_PUBLIC_SUPABASE_URL,
       supabaseKey: process.env.NEXT_PUBLIC_SUPABASE_PUBLISHABLE_KEY,
@@ -211,6 +226,10 @@ export async function POST(req) {
       models,
       appUrl: new URL(req.url).origin,
       sandboxId: sandbox.sandboxId,
+      sandboxTimeoutMs: sandboxConfig.timeout,
+      sdkSandboxTimeoutMs: sandbox.timeout,
+      sandboxCreatedAt: Math.floor(createdAt / 1000),
+      sandboxStartedAt: Math.floor(sandboxStartedAt / 1000),
       ytCookies: process.env.YT_COOKIES || '',
       ytdlpProxy: process.env.YTDLP_PROXY || '',
       blobToken: process.env.BLOB_READ_WRITE_TOKEN || '',
