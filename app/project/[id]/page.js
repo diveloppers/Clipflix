@@ -7,6 +7,7 @@ import { supabase } from '../../../lib/supabase';
 import { parsePronunciationLines, pronunciationLines } from '../../../lib/narration';
 import { VoicePickerList, GenderFilter } from '../../components/VoicePicker';
 import { mergeVoices, getCachedVoiceList, fetchVoicesWithRetry, normalizeGender } from '../../../lib/voices';
+import { useBackLayer } from '../../../lib/back';
 
 const STORY_CF_MODELS = ['cloudflare-flux-2-klein-4b', 'cloudflare-flux-1-schnell'];
 const STORY_CF_MODEL = 'cloudflare-flux-2-klein-4b';
@@ -201,6 +202,8 @@ export default function ProjectPage() {
   const [dubVoices, setDubVoices] = useState({});
   const [dubOriginalAudio, setDubOriginalAudio] = useState('keep');
   const [dubBurnCaptions, setDubBurnCaptions] = useState(false);
+
+  useBackLayer(!!confirmAction, () => { if (!busy) setConfirmAction(null); });
 
   const showToast = (msg) => { setToast(msg); setTimeout(() => setToast(''), 2200); };
 
@@ -553,7 +556,7 @@ export default function ProjectPage() {
       </div>
       <main className='wrap'>
         {toast && <div className='toast-wrap'><div className='toast success'>{toast}</div></div>}
-        <Link href='/' className='back-link'>← Back</Link>
+        <Link href='/' className='back-btn' style={{ textDecoration: 'none' }}>← Back</Link>
 
         {loading && <div className='card'><div className='skel' style={{ height: 120 }} /></div>}
         {!loading && !project && <div className='empty'><h3>Project not found</h3><p>This project may have been deleted.</p></div>}
@@ -1232,6 +1235,7 @@ export default function ProjectPage() {
         {confirmAction === 'delete' && (
           <div style={{ position: 'fixed', inset: 0, background: 'rgba(0,0,0,.55)', display: 'flex', alignItems: 'flex-end', justifyContent: 'center', zIndex: 1000 }} onClick={() => !busy && setConfirmAction(null)}>
             <div style={{ width: 'min(680px, 100%)', background: '#141416', border: '1px solid #2a2a2f', borderRadius: '16px 16px 0 0', padding: 20 }} onClick={(e) => e.stopPropagation()}>
+              <button type='button' className='back-btn' style={{ marginTop: 0 }} onClick={() => !busy && setConfirmAction(null)} disabled={busy}>← Back</button>
               <div style={{ fontSize: 18, fontWeight: 800, marginBottom: 8 }}>Delete project?</div>
               <div className='muted' style={{ marginBottom: 16, lineHeight: 1.5 }}>This will delete this project, its clips, transcript, and stored source video.</div>
               <div style={{ display: 'flex', gap: 10, justifyContent: 'flex-end', flexWrap: 'wrap' }}>
@@ -1244,6 +1248,7 @@ export default function ProjectPage() {
         {confirmAction === 'free_space' && (
           <div style={{ position: 'fixed', inset: 0, background: 'rgba(0,0,0,.55)', display: 'flex', alignItems: 'flex-end', justifyContent: 'center', zIndex: 1000 }} onClick={() => !busy && setConfirmAction(null)}>
             <div style={{ width: 'min(680px, 100%)', background: '#141416', border: '1px solid #2a2a2f', borderRadius: '16px 16px 0 0', padding: 20 }} onClick={(e) => e.stopPropagation()}>
+              <button type='button' className='back-btn' style={{ marginTop: 0 }} onClick={() => !busy && setConfirmAction(null)} disabled={busy}>← Back</button>
               <div style={{ fontSize: 18, fontWeight: 800, marginBottom: 8 }}>Free stored source video?</div>
               <div className='muted' style={{ marginBottom: 16, lineHeight: 1.5 }}>This deletes the stored source video from Blob to save space. Generated clips stay. You will need to fetch/upload again before generating new clips.</div>
               <div style={{ display: 'flex', gap: 10, justifyContent: 'flex-end', flexWrap: 'wrap' }}>
@@ -1624,6 +1629,8 @@ function DownloadFormatLink({ clip, fmt }) {
 
 function StoryboardPanel({ project, storyboard, busy, onStart, onReload, showToast }) {
   const scenes = Array.isArray(storyboard?.scenes) ? storyboard.scenes : [];
+  const [expanded, setExpanded] = useState(true);
+  useBackLayer(expanded, () => setExpanded(false), { meta: { cfStoryboard: true } });
   const [localScenes, setLocalScenes] = useState(scenes);
   const [saving, setSaving] = useState(false);
   const [regenBusy, setRegenBusy] = useState('');
@@ -1798,8 +1805,23 @@ function StoryboardPanel({ project, storyboard, busy, onStart, onReload, showToa
   const canContinue = project?.status === 'storyboard_ready';
   const isBusyStatus = ['scripting','imaging','voicing','rendering','queued','downloading','transcribing','analyzing'].includes(project?.status);
 
+  if (!expanded) {
+    return (
+      <div className='card'>
+        <div style={{ display: 'flex', justifyContent: 'space-between', gap: 12, alignItems: 'center', flexWrap: 'wrap' }}>
+          <div>
+            <h2 className='section-title' style={{ marginBottom: 4 }}>Storyboard</h2>
+            <p className='muted' style={{ margin: '0' }}>{localScenes.length} scene{localScenes.length === 1 ? '' : 's'} ready for review.</p>
+          </div>
+          <button className='btn ghost small' onClick={() => setExpanded(true)}>Open storyboard</button>
+        </div>
+      </div>
+    );
+  }
+
   return (
     <div className='card'>
+      <button type='button' className='back-btn' onClick={() => setExpanded(false)}>← Back</button>
       <div style={{ display: 'flex', justifyContent: 'space-between', gap: 12, alignItems: 'flex-start', flexWrap: 'wrap' }}>
         <div>
           <h2 className='section-title' style={{ marginBottom: 4 }}>Storyboard</h2>

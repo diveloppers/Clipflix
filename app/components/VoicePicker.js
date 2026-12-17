@@ -3,6 +3,7 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
 import { supabase } from '../../lib/supabase';
 import { filterVoices, VOICE_GENDER_OPTIONS } from '../../lib/voices';
+import { useBackLayer } from '../../lib/back';
 
 const SAMPLE_BLOB_CACHE = new Map();
 
@@ -175,12 +176,14 @@ export function VoicePickerSheet({
   autoLabel = 'Auto (AI picks)',
   onToast,
 }) {
+  useBackLayer(!!open, () => { if (onClose) onClose(); });
   if (!open) return null;
   return (
     <div className='sheet-overlay' onClick={onClose}>
       <div className='sheet' onClick={(e) => e.stopPropagation()} role='dialog' aria-modal='true' aria-label={title}>
         <div className='sheet-head'>
-          <div className='sheet-title'>{title}</div>
+          <button type='button' className='back-btn' style={{ marginTop: 0, marginBottom: 0 }} onClick={onClose}>← Back</button>
+          <div className='sheet-title' style={{ flex: 1 }}>{title}</div>
           <button type='button' className='sheet-close' onClick={onClose} aria-label='Close'>×</button>
         </div>
         <VoicePickerList

@@ -7,6 +7,7 @@ import { supabase } from '../lib/supabase';
 import { THEMES, DEFAULT_THEME, getStoredTheme, applyTheme, THEME_KEY } from '../lib/theme';
 import { VoicePickerSheet } from './components/VoicePicker';
 import { PREMADE_VOICES, mergeVoices, getCachedVoiceList, fetchVoicesWithRetry, normalizeGender } from '../lib/voices';
+import { useBackLayer, backOne, pushSameLayerState } from '../lib/back';
 
 function fmtDur(s) {
   const n = Math.max(0, Math.round(Number(s) || 0));
@@ -226,6 +227,21 @@ function Dashboard() {
   const [busyAction, setBusyAction] = useState(false);
   const { items: toasts, push: toast } = useToasts();
 
+  useBackLayer(tab !== 'home', (state) => {
+    setTab((state && state.cfTab) || 'home');
+  }, {
+    meta: { cfTab: tab },
+    onState: (state) => { if (state && state.cfTab) setTab(state.cfTab); },
+  });
+
+  function goTab(next) {
+    if (!next || next === tab) return;
+    if (tab === 'home') { setTab(next); return; }
+    if (next === 'home') { setTab('home'); return; }
+    pushSameLayerState({ cfTab: next });
+    setTab(next);
+  }
+
   const load = useCallback(async () => {
     const { data, error } = await supabase
       .from('projects')
@@ -318,8 +334,8 @@ function Dashboard() {
           <div className='logo-sub'>Turn long videos into viral shorts</div>
         </div>
         <div className='top-actions'>
-          <button className='btn ghost small hidden-mobile' onClick={() => setTab('new')}>+ New project</button>
-          <button className='btn ghost small' aria-label='Account' title='Account' onClick={() => setTab('account')} style={{ minWidth: 44, padding: '9px 10px' }}>
+          <button className='btn ghost small hidden-mobile' onClick={() => goTab('new')}>+ New project</button>
+          <button className='btn ghost small' aria-label='Account' title='Account' onClick={() => goTab('account')} style={{ minWidth: 44, padding: '9px 10px' }}>
             <svg width='20' height='20' viewBox='0 0 24 24' fill='none' aria-hidden='true'><path d='M20 21a8 8 0 0 0-16 0' stroke='currentColor' strokeWidth='1.8' strokeLinecap='round'/><circle cx='12' cy='8' r='4' stroke='currentColor' strokeWidth='1.8'/></svg>
           </button>
         </div>
@@ -337,10 +353,10 @@ function Dashboard() {
           </div>
         )}
 
-        {tab === 'home' && <HomeTab projects={recent} all={projects} loading={loading} onNew={() => setTab('new')} onSeeAll={() => setTab('library')} onDelete={(p) => setConfirm({ type: 'delete_project', project: p })} onRetry={retryProject} />}
-        {tab === 'new' && <NewProjectTab toast={toast} onCreated={() => { setTab('library'); load(); }} onGoLibrary={() => setTab('library')} />}
-        {tab === 'library' && <LibraryTab projects={projects} loading={loading} onNew={() => setTab('new')} onDelete={(p) => setConfirm({ type: 'delete_project', project: p })} onDeleteFailed={() => setConfirm({ type: 'delete_failed' })} onFreeSpace={() => setConfirm({ type: 'free_space' })} storageBytes={storageBytes} onRetry={retryProject} />}
-        {tab === 'account' && <AccountTab projects={projects} storageBytes={storageBytes} onSignOut={() => setConfirm({ type: 'sign_out' })} />}
+        {tab === 'home' && <HomeTab projects={recent} all={projects} loading={loading} onNew={() => goTab('new')} onSeeAll={() => goTab('library')} onDelete={(p) => setConfirm({ type: 'delete_project', project: p })} onRetry={retryProject} />}
+        {tab === 'new' && <NewProjectTab toast={toast} onBack={() => backOne(() => setTab('home'))} onCreated={() => { goTab('library'); load(); }} onGoLibrary={() => goTab('library')} />}
+        {tab === 'library' && <LibraryTab projects={projects} loading={loading} onBack={() => backOne(() => setTab('home'))} onNew={() => goTab('new')} onDelete={(p) => setConfirm({ type: 'delete_project', project: p })} onDeleteFailed={() => setConfirm({ type: 'delete_failed' })} onFreeSpace={() => setConfirm({ type: 'free_space' })} storageBytes={storageBytes} onRetry={retryProject} />}
+        {tab === 'account' && <AccountTab projects={projects} storageBytes={storageBytes} onBack={() => backOne(() => setTab('home'))} onSignOut={() => setConfirm({ type: 'sign_out' })} />}
 
       </main>
 
@@ -358,13 +374,13 @@ function Dashboard() {
       )}
 
       <nav className='bottom-nav'>
-        <button className={'nav-btn' + (tab === 'home' ? ' active' : '')} onClick={() => setTab('home')}>
+        <button className={'nav-btn' + (tab === 'home' ? ' active' : '')} onClick={() => goTab('home')}>
           <span className='ico'>⌂</span><span>Home</span>
         </button>
-        <button className={'nav-btn' + (tab === 'new' ? ' active' : '')} onClick={() => setTab('new')}>
+        <button className={'nav-btn' + (tab === 'new' ? ' active' : '')} onClick={() => goTab('new')}>
           <span className='ico'>＋</span><span>New</span>
         </button>
-        <button className={'nav-btn' + (tab === 'library' ? ' active' : '')} onClick={() => setTab('library')}>
+        <button className={'nav-btn' + (tab === 'library' ? ' active' : '')} onClick={() => goTab('library')}>
           <span className='ico'>▦</span><span>Library{activeCount ? ` (${activeCount})` : ''}</span>
         </button>
       </nav>
@@ -373,9 +389,11 @@ function Dashboard() {
 }
 
 function ConfirmSheet({ title, body, confirmLabel, danger, onConfirm, onCancel, busy }) {
+  useBackLayer(true, onCancel);
   return (
     <div style={{ position: 'fixed', inset: 0, background: 'rgba(0,0,0,.55)', display: 'flex', alignItems: 'flex-end', justifyContent: 'center', zIndex: 1000 }} onClick={onCancel}>
       <div style={{ width: 'min(680px, 100%)', background: '#141416', border: '1px solid #2a2a2f', borderRadius: '16px 16px 0 0', padding: 20 }} onClick={(e) => e.stopPropagation()}>
+        <button type='button' className='back-btn' style={{ marginTop: 0 }} onClick={onCancel} disabled={busy}>← Back</button>
         <div style={{ fontSize: 18, fontWeight: 800, marginBottom: 8 }}>{title}</div>
         <div className='muted' style={{ marginBottom: 16, lineHeight: 1.5 }}>{body}</div>
         <div style={{ display: 'flex', gap: 10, justifyContent: 'flex-end', flexWrap: 'wrap' }}>
@@ -501,12 +519,13 @@ function HomeTab({ projects, all, loading, onNew, onSeeAll, onDelete, onRetry })
   );
 }
 
-function LibraryTab({ projects, loading, onNew, onDelete, onDeleteFailed, onFreeSpace, storageBytes, onRetry }) {
+function LibraryTab({ projects, loading, onBack, onNew, onDelete, onDeleteFailed, onFreeSpace, storageBytes, onRetry }) {
   const failed = projects.filter((p) => p.status === 'failed').length;
   const used = Number(storageBytes || 0);
   const warn = used > 800 * 1024 * 1024;
   return (
     <>
+      <button type='button' className='back-btn' onClick={onBack}>← Back</button>
       <div className='row' style={{ marginBottom: 12 }}>
         <div>
           <h2 className='section-title' style={{ margin: 0 }}>Library</h2>
@@ -535,7 +554,7 @@ function LibraryTab({ projects, loading, onNew, onDelete, onDeleteFailed, onFree
     </>
   );
 }
-function AccountTab({ projects, storageBytes, onSignOut }) {
+function AccountTab({ projects, storageBytes, onBack, onSignOut }) {
   const [email, setEmail] = useState('');
   const [theme, setTheme] = useState(DEFAULT_THEME);
   const [health, setHealth] = useState(null);
@@ -556,6 +575,7 @@ function AccountTab({ projects, storageBytes, onSignOut }) {
   const failed = projects.filter((p) => p.status === 'failed').length;
   return (
     <>
+      <button type='button' className='back-btn' onClick={onBack}>← Back</button>
       <div className='card'>
         <div style={{ color: 'var(--muted)', fontSize: 13, fontWeight: 700, marginBottom: 6 }}>ACCOUNT</div>
         <h2 className='section-title' style={{ marginBottom: 4 }}>Your account</h2>
@@ -653,13 +673,15 @@ function OptionRow({ label, value, onClick, disabled }) {
 }
 
 function PickerSheet({ sheet, onClose }) {
+  useBackLayer(!!sheet, () => { if (onClose) onClose(); });
   if (!sheet) return null;
   const { title, options, value, onSelect } = sheet;
   return (
     <div className='sheet-overlay' onClick={onClose}>
       <div className='sheet' onClick={(e) => e.stopPropagation()} role='dialog' aria-modal='true' aria-label={title}>
         <div className='sheet-head'>
-          <div className='sheet-title'>{title}</div>
+          <button type='button' className='back-btn' style={{ marginTop: 0, marginBottom: 0 }} onClick={onClose}>← Back</button>
+          <div className='sheet-title' style={{ flex: 1 }}>{title}</div>
           <button type='button' className='sheet-close' onClick={onClose} aria-label='Close'>×</button>
         </div>
         <div className='sheet-list'>
@@ -1182,7 +1204,7 @@ function IdeaVideoCard({ toast, usage, voices, voicesLoading, voicesError, onRet
   );
 }
 
-function NewProjectTab({ toast, onCreated, onGoLibrary }) {
+function NewProjectTab({ toast, onCreated, onGoLibrary, onBack }) {
   const [voices, setVoices] = useState(() => getCachedVoiceList() || mergeVoices([]));
   const [voicesLoading, setVoicesLoading] = useState(false);
   const [voicesError, setVoicesError] = useState('');
@@ -1229,14 +1251,19 @@ function NewProjectTab({ toast, onCreated, onGoLibrary }) {
 
   const closeScreen = () => setSelectedMode(null);
 
+  useBackLayer(selectedMode !== null, closeScreen, { meta: { cfMode: selectedMode || '' } });
+
   return (
-    <div className={selectedMode === null ? 'mode-grid' : ''}>
+    <>
+      {selectedMode === null && <button type='button' className='back-btn' onClick={onBack}>← Back</button>}
+      <div className={selectedMode === null ? 'mode-grid' : ''}>
       <VideoModeCard mode='captions' toast={toast} voices={voices} voicesLoading={voicesLoading} voicesError={voicesError} onRetryVoices={() => loadVoices(true)} onDone={onCreated} selectedMode={selectedMode} onOpen={() => setSelectedMode('captions')} onBack={closeScreen} />
       <VideoModeCard mode='post' toast={toast} voices={voices} voicesLoading={voicesLoading} voicesError={voicesError} onRetryVoices={() => loadVoices(true)} onDone={onCreated} selectedMode={selectedMode} onOpen={() => setSelectedMode('post')} onBack={closeScreen} />
       <VideoModeCard mode='voiceover' toast={toast} voices={voices} voicesLoading={voicesLoading} voicesError={voicesError} onRetryVoices={() => loadVoices(true)} onDone={onCreated} selectedMode={selectedMode} onOpen={() => setSelectedMode('voiceover')} onBack={closeScreen} />
       <VideoModeCard mode='long' toast={toast} voices={voices} voicesLoading={voicesLoading} voicesError={voicesError} onRetryVoices={() => loadVoices(true)} onDone={onCreated} selectedMode={selectedMode} onOpen={() => setSelectedMode('long')} onBack={closeScreen} />
       <VideoModeCard mode='story' toast={toast} voices={voices} voicesLoading={voicesLoading} voicesError={voicesError} onRetryVoices={() => loadVoices(true)} onDone={onCreated} selectedMode={selectedMode} onOpen={() => setSelectedMode('story')} onBack={closeScreen} />
       <IdeaVideoCard toast={toast} usage={usage} voices={voices} voicesLoading={voicesLoading} voicesError={voicesError} onRetryVoices={() => loadVoices(true)} onDone={onCreated} selectedMode={selectedMode} onOpen={() => setSelectedMode('idea')} onBack={closeScreen} />
-    </div>
+      </div>
+    </>
   );
 }
