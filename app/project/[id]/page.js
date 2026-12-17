@@ -800,7 +800,7 @@ export default function ProjectPage() {
                     <div>
                       <label>Clips per video</label>
                       <select value={genMax} onChange={(e) => setGenMax(Number(e.target.value))}>
-                        {[3,5,8,10].map((n) => <option key={n} value={n}>{n} clips</option>)}
+                        {[1,3,5,8,10].map((n) => <option key={n} value={n}>{n + (n === 1 ? ' clip' : ' clips')}</option>)}
                       </select>
                     </div>
                   </div>
