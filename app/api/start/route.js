@@ -38,8 +38,9 @@ export async function POST(req) {
   let { data: project } = await sb.from('projects').select('*').eq('id', projectId).maybeSingle();
   if (!project) return Response.json({ error: 'Project not found' }, { status: 404 });
 
-  const requestedStage = stage === 'generate' ? 'generate' : (stage === 'fetch' ? 'fetch' : (project.source_blob_url ? 'generate' : 'fetch'));
-  const jobType = requestedStage === 'fetch' ? 'fetch' : 'process_video';
+  const storyStages = new Set(['story_script','story_images','story_voice','story_render','story_full']);
+  const requestedStage = storyStages.has(stage) ? stage : (stage === 'generate' ? 'generate' : (stage === 'fetch' ? 'fetch' : (project.source_blob_url ? 'generate' : 'fetch')));
+  const jobType = requestedStage === 'fetch' ? 'fetch' : (storyStages.has(requestedStage) ? 'story' : 'process_video');
 
   // Only one running job per user at a time
   const { data: runningJobs } = await sb
@@ -93,15 +94,44 @@ export async function POST(req) {
     if (!groqKey) return fail('Missing GROQ_API_KEY in Vercel environment variables.');
     if (!openrouterKey && !deepseekKey) return fail('Missing OPENROUTER_API_KEY or DEEPSEEK_API_KEY in Vercel environment variables.');
   }
+  // Story stages need AI keys. Scripting needs LLM; imaging needs Cloudflare (checked in pipeline/UI too); voicing needs ElevenLabs (optional fallback).
+  if (String(requestedStage).startsWith('story_')) {
+    if (!openrouterKey && !deepseekKey) return fail('Missing OPENROUTER_API_KEY or DEEPSEEK_API_KEY in Vercel environment variables.');
+    // Groq only required when we'll need to transcribe a source video with no transcript (checked loosely here)
+    const hasTranscript = false; // project-level check below
+    if ((project.source_type === 'youtube' || project.source_type === 'upload' || project.source_type === 'url') && !groqKey) {
+      // only block if no transcript exists
+      const { data: trow } = await sb.from('transcripts').select('id').eq('project_id', projectId).maybeSingle();
+      if (!trow) return fail('Missing GROQ_API_KEY in Vercel environment variables (needed to transcribe the video).');
+    }
+    // Cloudflare keys are required for image generation steps
+    if (requestedStage === 'story_images' || requestedStage === 'story_render' || requestedStage === 'story_full') {
+      const cfId = (process.env.CLOUDFLARE_ACCOUNT_ID || '').trim();
+      const cfTok = (process.env.CLOUDFLARE_API_TOKEN || '').trim();
+      if (!cfId || !cfTok) return fail('Missing CLOUDFLARE_ACCOUNT_ID or CLOUDFLARE_API_TOKEN in Vercel environment variables.');
+    }
+  }
   // For YouTube fetch we don't need AI keys either.
 
   // Ensure job exists / is marked running
   const jobRowId = jobId || null;
+  const initialStatus = requestedStage === 'fetch' ? 'fetching'
+    : requestedStage === 'story_script' ? 'scripting'
+    : requestedStage === 'story_images' ? 'imaging'
+    : requestedStage === 'story_voice' ? 'voicing'
+    : (requestedStage === 'story_render' || requestedStage === 'story_full') ? 'rendering'
+    : 'downloading';
+  const initialStage = requestedStage === 'fetch' ? 'Fetching source'
+    : requestedStage === 'story_script' ? 'Writing script'
+    : requestedStage === 'story_images' ? 'Generating images'
+    : requestedStage === 'story_voice' ? 'Creating voiceover'
+    : (requestedStage === 'story_render' || requestedStage === 'story_full') ? 'Rendering story video'
+    : 'Starting cloud worker';
   if (jobRowId) {
-    await sb.from('jobs').update({ status: 'running', stage: requestedStage === 'fetch' ? 'Fetching source' : 'Starting cloud worker', progress: 1, type: jobType, error: null }).eq('id', jobRowId);
+    await sb.from('jobs').update({ status: 'running', stage: initialStage, progress: 1, type: jobType, error: null }).eq('id', jobRowId);
   }
   await sb.from('projects').update({
-    status: requestedStage === 'fetch' ? 'fetching' : 'downloading',
+    status: initialStatus,
     error: null,
   }).eq('id', projectId);
 
@@ -166,6 +196,8 @@ export async function POST(req) {
       ytCookies: process.env.YT_COOKIES || '',
       ytdlpProxy: process.env.YTDLP_PROXY || '',
       blobToken: process.env.BLOB_READ_WRITE_TOKEN || '',
+      cloudflareAccountId: process.env.CLOUDFLARE_ACCOUNT_ID || '',
+      cloudflareApiToken: process.env.CLOUDFLARE_API_TOKEN || '',
       fontSha256,
       jobType,
       stage: requestedStage,

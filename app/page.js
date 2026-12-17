@@ -621,6 +621,8 @@ function NewProjectTab({ toast, onCreated, onGoLibrary }) {
   const [file, setFile] = useState(null);
   const [yt, setYt] = useState('');
   const [link, setLink] = useState('');
+  const [ideaText, setIdeaText] = useState('');
+  const [ideaTitle, setIdeaTitle] = useState('');
   const [quality, setQuality] = useState('1080');
   const [busy, setBusy] = useState(false);
   const [pct, setPct] = useState(0);
@@ -655,6 +657,29 @@ function NewProjectTab({ toast, onCreated, onGoLibrary }) {
       let src = '';
       let title = '';
       let type = 'url';
+
+      if (sourceTab === 'idea') {
+        const idea = ideaText.trim();
+        if (!idea) throw new Error('Type a topic or paste a script first.');
+        const { data: { user } } = await supabase.auth.getUser();
+        const t = (ideaTitle || '').trim() || idea.slice(0, 80).replace(/\s+/g, ' ').trim() || 'Story idea';
+        const { data: p, error } = await supabase.from('projects').insert({
+          source_type: 'idea',
+          source_url: null,
+          title: t,
+          clip_length: '30-60',
+          quality: '1080',
+          options: { ideaText: idea, outputType: 'story' },
+          output_formats: ['9:16'],
+          status: 'fetched',
+        }).select().single();
+        if (error) throw error;
+        setIdeaText(''); setIdeaTitle('');
+        toast('Idea project created. Choose your story options next.', 'success');
+        if (onCreated) onCreated(p);
+        window.location.href = '/project/' + p.id;
+        return;
+      }
 
       if (sourceTab === 'upload') {
         if (!file) throw new Error('Pick a video file first.');
@@ -744,24 +769,32 @@ function NewProjectTab({ toast, onCreated, onGoLibrary }) {
   const canGo = !busy && (
     (sourceTab === 'upload' && !!file) ||
     (sourceTab === 'youtube' && ytMode === 'cloud' && /^https?:\/\/(www\.)?(youtube\.com\/(watch\?v=|shorts\/|embed\/)|youtu\.be\/)/i.test(yt.trim())) ||
-    (sourceTab === 'link' && /^https?:\/\//i.test(link.trim()))
+    (sourceTab === 'link' && /^https?:\/\//i.test(link.trim())) ||
+    (sourceTab === 'idea' && !!ideaText.trim())
   );
 
   return (
     <div className='card'>
       <h2 className='section-title' style={{ marginBottom: 4 }}>New project</h2>
-      <p className='muted' style={{ marginTop: 0, marginBottom: 14 }}>Add a video source. We’ll fetch it first, then you’ll choose how to generate clips.</p>
+      <p className='muted' style={{ marginTop: 0, marginBottom: 14 }}>{sourceTab === 'idea' ? 'Start from a topic or script. We’ll turn it into an illustrated story video with AI pictures, voice, and captions.' : 'Add a video source. We’ll fetch it first, then you’ll choose how to generate clips.'}</p>
 
       <div className='stepper' style={{ marginBottom: 14 }}>
-        <span className='step-pill active'>1. Fetch</span>
-        <span className='step-pill'>2. Choose options</span>
-        <span className='step-pill'>3. Generate</span>
+        {sourceTab === 'idea' ? (<>
+          <span className='step-pill active'>1. Idea</span>
+          <span className='step-pill'>2. Storyboard</span>
+          <span className='step-pill'>3. Generate video</span>
+        </>) : (<>
+          <span className='step-pill active'>1. Fetch</span>
+          <span className='step-pill'>2. Choose options</span>
+          <span className='step-pill'>3. Generate</span>
+        </>)}
       </div>
 
       <div className='seg'>
         <button className={sourceTab === 'youtube' ? 'active' : ''} onClick={() => setSourceTab('youtube')}>YouTube</button>
         <button className={sourceTab === 'upload' ? 'active' : ''} onClick={() => setSourceTab('upload')}>Upload</button>
         <button className={sourceTab === 'link' ? 'active' : ''} onClick={() => setSourceTab('link')}>Link</button>
+        <button className={sourceTab === 'idea' ? 'active' : ''} onClick={() => setSourceTab('idea')}>Idea</button>
       </div>
 
       {sourceTab === 'youtube' && (
@@ -825,12 +858,25 @@ function NewProjectTab({ toast, onCreated, onGoLibrary }) {
         </div>
       )}
 
+      {sourceTab === 'idea' && (
+        <div>
+          <label>Project title (optional)</label>
+          <input placeholder='e.g. 5 facts about coffee' value={ideaTitle} onChange={(e) => setIdeaTitle(e.target.value)} />
+          <label style={{ marginTop: 10 }}>Topic or script</label>
+          <div className='input-wrap textarea'>
+            <textarea value={ideaText} onChange={(e) => setIdeaText(e.target.value)} placeholder='Type a topic (e.g. "Why cats purr") or paste a full script...' rows={6} style={{ width: '100%', resize: 'vertical', minHeight: 140 }} />
+            {ideaText ? <button type='button' className='clear-btn' aria-label='Clear' onClick={() => setIdeaText('')}>×</button> : null}
+          </div>
+          <p className='tiny' style={{ marginTop: 6 }}>No video needed. ClipFlix will write a storyboard from your topic/script and turn it into an illustrated story video.</p>
+        </div>
+      )}
+
       <div style={{ height: 14 }} />
       {sourceTab === 'youtube' && ytMode === 'phone' ? (
         <p className='muted' style={{ margin: 0 }}>Copy the command above and run it on your phone. No cloud fetch needed.</p>
       ) : (
         <button className='btn block' onClick={create} disabled={!canGo}>
-          {busy ? (pct > 0 && pct < 100 ? `Uploading ${pct}%${uploadInfo ? ' · ' + uploadInfo : ''}` : 'Fetching video...') : 'Fetch video'}
+          {busy ? (pct > 0 && pct < 100 ? `Uploading ${pct}%${uploadInfo ? ' · ' + uploadInfo : ''}` : (sourceTab === 'idea' ? 'Creating...' : 'Fetching video...')) : (sourceTab === 'idea' ? 'Create idea project' : 'Fetch video')}
         </button>
       )}
       {busy && pct > 0 && pct < 100 && <div className='bar'><div style={{ width: pct + '%' }} /></div>}

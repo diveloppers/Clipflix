@@ -150,6 +150,17 @@ export default function ProjectPage() {
   const [genLongMode, setGenLongMode] = useState('best_segment');
   const [genCaptionSize, setGenCaptionSize] = useState('large');
   const [genVoiceover, setGenVoiceover] = useState({ enabled: false, mode: 'auto', voiceId: '', voiceName: '', mix: 'duck', volume: 0.9, language: 'same' });
+  const [storyAngle, setStoryAngle] = useState('60s_story');
+  const [storyAngleText, setStoryAngleText] = useState('');
+  const [storyLength, setStoryLength] = useState('60');
+  const [storyArtStyle, setStoryArtStyle] = useState('bold_cartoon');
+  const [storyArtText, setStoryArtText] = useState('');
+  const [storyFormat, setStoryFormat] = useState('9:16');
+  const [storyCaptions, setStoryCaptions] = useState(true);
+  const [storyVoiceId, setStoryVoiceId] = useState('');
+  const [storyVoiceMode, setStoryVoiceMode] = useState('auto');
+  const [storyRightsOk, setStoryRightsOk] = useState(false);
+  const [storyIdeaText, setStoryIdeaText] = useState('');
   const [voices, setVoices] = useState([]);
   const [voicesLoading, setVoicesLoading] = useState(false);
   const [voicesError, setVoicesError] = useState('');
@@ -217,6 +228,20 @@ export default function ProjectPage() {
         if (typeof o.dub.burnCaptions === 'boolean') setDubBurnCaptions(o.dub.burnCaptions);
         if (typeof o.dub.testMode === 'boolean') setDubTestMode(o.dub.testMode);
       }
+      if (o.ideaText) setStoryIdeaText(String(o.ideaText));
+      if (o.story && typeof o.story === 'object') {
+        if (o.story.angle) setStoryAngle(o.story.angle);
+        if (o.story.angleText) setStoryAngleText(o.story.angleText);
+        if (o.story.lengthSec) setStoryLength(String(o.story.lengthSec));
+        if (o.story.artStyle) setStoryArtStyle(o.story.artStyle);
+        if (o.story.artStyleText) setStoryArtText(o.story.artStyleText);
+        if (o.story.format) setStoryFormat(o.story.format);
+        if (typeof o.story.captions === 'boolean') setStoryCaptions(o.story.captions);
+        if (o.story.voiceMode) setStoryVoiceMode(o.story.voiceMode);
+        if (o.story.voiceId) setStoryVoiceId(o.story.voiceId);
+        if (o.story.ideaText) setStoryIdeaText(o.story.ideaText);
+      }
+      if (data.source_type === 'idea' && !o.outputType) setGenOutputType('story');
     }
     setLoading(false);
   }, [id]);
@@ -266,11 +291,12 @@ export default function ProjectPage() {
     try {
       const { data: { session } } = await supabase.auth.getSession();
       // create a fresh job
-      const { data: j, error: je } = await supabase.from('jobs').insert({ project_id: project.id, type: stage === 'fetch' ? 'fetch' : 'process_video' }).select().single();
+      const jobType = stage === 'fetch' ? 'fetch' : (String(stage).startsWith('story_') ? 'story' : 'process_video');
+      const { data: j, error: je } = await supabase.from('jobs').insert({ project_id: project.id, type: jobType }).select().single();
       if (je) throw je;
       const voiceoverOnly = !!extra.voiceoverOnly;
       if (stage === 'generate') {
-        const formatsToSave = genOutputType === 'long_cut' ? ['16:9'] : genFormats;
+        const formatsToSave = genOutputType === 'long_cut' ? ['16:9'] : (genOutputType === 'story' ? [storyFormat || '9:16'] : genFormats);
         if (genOutputType === 'long_cut') setGenFormats(['16:9']);
         const dubCfg = {
           testMode: typeof extra.dubTestMode === 'boolean' ? extra.dubTestMode : !!dubTestMode,
@@ -287,6 +313,33 @@ export default function ProjectPage() {
           options: { jumpCuts: genJumpCuts, hookOverlay: genHookOverlay, smartReframe: genSmartReframe, captionStyle: genCaptionStyle, language: genLanguage, captionLanguage: genCaptionLang, copyLanguage: genCopyLang, outputType: genOutputType, longLength: genLongLength, longMode: genLongMode, maxClips: Number(genMax) || 5, captionSize: genCaptionSize, voiceover: { ...genVoiceover, selectedVoiceId: undefined, selectedVoiceName: undefined, reason: undefined }, voiceoverOnly, dub: { ...(project?.options?.dub || {}), ...dubCfg } },
           error: null,
         }).eq('id', project.id);
+      } else if (stage === 'story_script') {
+        if (project.source_type !== 'idea' && !storyRightsOk) throw new Error('Please confirm you own this content or have the rights before generating.');
+        if (project.source_type === 'idea' && !storyIdeaText.trim()) throw new Error('Please type a topic or paste a script.');
+        const storyOpts = {
+          angle: storyAngle,
+          angleText: storyAngleText || '',
+          lengthSec: Number(storyLength) || 60,
+          artStyle: storyArtStyle,
+          artStyleText: storyArtText || '',
+          format: storyFormat || '9:16',
+          captions: !!storyCaptions,
+          voiceMode: storyVoiceMode || 'auto',
+          voiceId: storyVoiceMode === 'manual' ? (storyVoiceId || '') : '',
+          ideaText: storyIdeaText || '',
+          captionSize: genCaptionSize || 'large',
+          language: genLanguage || 'auto',
+        };
+        await supabase.from('projects').update({
+          quality: String(genQuality),
+          ai_query: genQuery.trim() || null,
+          output_formats: [storyFormat || '9:16'],
+          options: { ...(project?.options || {}), outputType: 'story', language: genLanguage, captionSize: genCaptionSize, captionStyle: genCaptionStyle, hookOverlay: genHookOverlay, voiceover: { enabled: true, mode: storyVoiceMode || 'auto', voiceId: storyVoiceMode === 'manual' ? (storyVoiceId || '') : '', voiceName: '', mix: 'replace', volume: 1.0, language: 'same' }, story: storyOpts },
+          error: null,
+        }).eq('id', project.id);
+      } else if (String(stage).startsWith('story_')) {
+        // story_images / story_render / story_full / story_voice
+        await supabase.from('projects').update({ error: null }).eq('id', project.id);
       } else {
         await supabase.from('projects').update({ status: 'queued', error: null }).eq('id', project.id);
       }
@@ -298,7 +351,12 @@ export default function ProjectPage() {
       const jj = await r.json().catch(() => ({}));
       if (!r.ok) throw new Error(jj.error || 'Start failed');
       const isDub = genOutputType === 'dub' && stage === 'generate';
-      showToast(stage === 'fetch' ? 'Fetch started' : (voiceoverOnly ? 'Voiceover rerun started' : (isDub ? ((typeof extra.dubTestMode === 'boolean' ? extra.dubTestMode : dubTestMode) ? 'Test dub started' : 'Dub started') : 'Generation started')));
+      const msg = stage === 'fetch' ? 'Fetch started'
+        : stage === 'story_script' ? 'Storyboard writing started'
+        : stage === 'story_images' ? 'Image generation started'
+        : stage === 'story_render' || stage === 'story_full' ? 'Story render started'
+        : (voiceoverOnly ? 'Voiceover rerun started' : (isDub ? ((typeof extra.dubTestMode === 'boolean' ? extra.dubTestMode : dubTestMode) ? 'Test dub started' : 'Dub started') : 'Generation started'));
+      showToast(msg);
       await load();
     } catch (e) {
       setErr((e && e.message) || String(e));
@@ -309,8 +367,27 @@ export default function ProjectPage() {
   async function retry() {
     if (!project) return;
     const lastJob = [...(project.jobs || [])].sort((a,b)=> (a.created_at < b.created_at ? 1 : -1))[0];
+    const isStory = (lastJob && lastJob.type === 'story') || ['scripting','storyboard_ready','imaging','voicing'].includes(project.status) || (project?.options?.outputType === 'story');
+    if (isStory) {
+      const st = project.status;
+      let stage = 'story_script';
+      if (st === 'storyboard_ready') stage = 'story_images';
+      else if (st === 'imaging') stage = 'story_images';
+      else if (st === 'voicing') stage = 'story_render';
+      else if (st === 'rendering') stage = 'story_render';
+      else if (st === 'failed') {
+        // infer from last job stage
+        const jstage = String(lastJob?.stage || '').toLowerCase();
+        if (jstage.includes('image')) stage = 'story_images';
+        else if (jstage.includes('voice')) stage = 'story_render';
+        else if (jstage.includes('render')) stage = 'story_render';
+        else if (project.storyboard && Array.isArray(project.storyboard.scenes)) stage = 'story_images';
+        else stage = 'story_script';
+      }
+      return startStage(stage);
+    }
     const stage = (lastJob && lastJob.type === 'fetch') ? 'fetch' : (!project.source_blob_url ? 'fetch' : 'generate');
-    if (stage === 'generate' && !project.source_blob_url) {
+    if (stage === 'generate' && !project.source_blob_url && project.source_type !== 'idea') {
       return startStage('fetch');
     }
     return startStage(stage);
@@ -443,7 +520,11 @@ export default function ProjectPage() {
               </div>
             </div>
 
-                        {(isFetched || (project.status === 'done' && project.source_blob_url)) && (
+                        {project?.storyboard?.scenes?.length > 0 && (project?.options?.outputType === 'story' || project?.source_type === 'idea') && (
+              <StoryboardPanel project={project} storyboard={project.storyboard} busy={busy} onStart={startStage} onReload={load} showToast={showToast} />
+            )}
+
+            {(isFetched || (project.status === 'done' && project.source_blob_url)) && (
               <div className='card'>
                 <div className='stepper' style={{ marginBottom: 12 }}>
                   <span className={'step-pill ' + (project.source_blob_url ? 'done' : 'active')}>1. Fetch</span>
@@ -468,14 +549,16 @@ export default function ProjectPage() {
                   </div>
                 </div>
 
-                <label>AI query (optional)</label>
-                <div className='input-wrap textarea'>
-                  <textarea value={genQuery} onChange={(e) => setGenQuery(e.target.value)} placeholder='Example: Find funny moments about AI mistakes' rows={3} style={{ width: '100%', resize: 'vertical', minHeight: 96 }} />
-                  {genQuery ? <button type='button' className='clear-btn' aria-label='Clear query' onClick={() => setGenQuery('')}>×</button> : null}
-                </div>
-                <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap', marginTop: 8 }}>
-                  {chips.map((c) => <button key={c} type='button' className='btn ghost small' onClick={() => setGenQuery(c)}>{c}</button>)}
-                </div>
+                {genOutputType !== 'story' && (<>
+                  <label>AI query (optional)</label>
+                  <div className='input-wrap textarea'>
+                    <textarea value={genQuery} onChange={(e) => setGenQuery(e.target.value)} placeholder='Example: Find funny moments about AI mistakes' rows={3} style={{ width: '100%', resize: 'vertical', minHeight: 96 }} />
+                    {genQuery ? <button type='button' className='clear-btn' aria-label='Clear query' onClick={() => setGenQuery('')}>×</button> : null}
+                  </div>
+                  <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap', marginTop: 8 }}>
+                    {chips.map((c) => <button key={c} type='button' className='btn ghost small' onClick={() => setGenQuery(c)}>{c}</button>)}
+                  </div>
+                </>)}
 
                 <div className='field-grid'>
                   <div>
@@ -483,12 +566,14 @@ export default function ProjectPage() {
                     <select value={genOutputType} onChange={(e) => {
                       const v = e.target.value;
                       const onLong = v === 'long_cut';
-                      setGenOutputType(onLong ? 'long_cut' : (v === 'dub' ? 'dub' : 'shorts'));
+                      setGenOutputType(v === 'story' ? 'story' : (onLong ? 'long_cut' : (v === 'dub' ? 'dub' : 'shorts')));
                       if (onLong) { setGenLongLength('10-15'); setGenFormats(['16:9']); }
+                      if (v === 'story') setGenFormats([storyFormat || '9:16']);
                     }}>
                       <option value='shorts'>Shorts (clips)</option>
                       <option value='long_cut'>Long form (10–15 min)</option>
                       <option value='dub'>Dub full video</option>
+                      <option value='story'>Story video (AI pictures)</option>
                     </select>
                   </div>
                   <div>
@@ -503,7 +588,149 @@ export default function ProjectPage() {
                   </div>
                 </div>
 
-                {genOutputType === 'long_cut' ? (
+                {genOutputType === 'story' ? (
+                  <div style={{ marginTop: 10 }}>
+                    {project?.source_type === 'idea' ? (
+                      <div style={{ marginBottom: 12, padding: 12, background: '#101014', border: '1px solid #2a2a2f', borderRadius: 12 }}>
+                        <div className='tiny' style={{ marginBottom: 6 }}>Topic / script (from your idea)</div>
+                        <textarea value={storyIdeaText} onChange={(e) => setStoryIdeaText(e.target.value)} rows={4} style={{ width: '100%', resize: 'vertical', minHeight: 96 }} placeholder='Type a topic or paste a script...' />
+                        <p className='tiny' style={{ marginTop: 6, marginBottom: 0 }}>You can edit this before generating the storyboard.</p>
+                      </div>
+                    ) : (
+                      <div className='card soft' style={{ padding: 12, marginBottom: 12 }}>
+                        <div className='tlabel'>Uses this project's transcript</div>
+                        <div className='tdesc'>Story video will be written from the saved transcript. If there is no transcript yet, ClipFlix will transcribe the video first.</div>
+                      </div>
+                    )}
+
+                    <div className='field-grid'>
+                      <div>
+                        <label>Story angle</label>
+                        <select value={storyAngle} onChange={(e) => setStoryAngle(e.target.value)}>
+                          <option value='60s_story'>60 second story</option>
+                          <option value='5_facts'>5 facts</option>
+                          <option value='cliffhanger'>Cliffhanger version</option>
+                          <option value='simple'>Explain it simply</option>
+                          <option value='custom'>Custom instruction</option>
+                        </select>
+                      </div>
+                      <div>
+                        <label>Target length</label>
+                        <select value={storyLength} onChange={(e) => setStoryLength(e.target.value)}>
+                          <option value='30'>30 seconds</option>
+                          <option value='60'>60 seconds</option>
+                          <option value='90'>90 seconds</option>
+                          <option value='180'>180 seconds</option>
+                        </select>
+                      </div>
+                    </div>
+                    {storyAngle === 'custom' && (
+                      <div style={{ marginTop: 10 }}>
+                        <label>Custom instruction</label>
+                        <input value={storyAngleText} onChange={(e) => setStoryAngleText(e.target.value)} placeholder='e.g. Make it dramatic and mysterious, end with a question' />
+                      </div>
+                    )}
+
+                    <div className='field-grid' style={{ marginTop: 10 }}>
+                      <div>
+                        <label>Spoken language</label>
+                        <select value={genLanguage} onChange={(e) => setGenLanguage(e.target.value)}>
+                          <option value='auto'>Auto</option>
+                          <option value='en'>English</option>
+                          <option value='ar'>Arabic</option>
+                          <option value='sw'>Swahili</option>
+                          <option value='fr'>French</option>
+                          <option value='es'>Spanish</option>
+                          <option value='pt'>Portuguese</option>
+                          <option value='hi'>Hindi</option>
+                          <option value='tr'>Turkish</option>
+                          <option value='ru'>Russian</option>
+                          <option value='de'>German</option>
+                          <option value='id'>Indonesian</option>
+                          <option value='ja'>Japanese</option>
+                          <option value='ko'>Korean</option>
+                          <option value='zh'>Chinese</option>
+                        </select>
+                      </div>
+                      <div>
+                        <label>Art style</label>
+                        <select value={storyArtStyle} onChange={(e) => setStoryArtStyle(e.target.value)}>
+                          <option value='bold_cartoon'>Bold cartoon</option>
+                          <option value='anime'>Anime</option>
+                          <option value='comic'>Comic book</option>
+                          <option value='watercolor'>Watercolor</option>
+                          <option value='flat_vector'>Flat vector</option>
+                          <option value='custom'>Custom</option>
+                        </select>
+                      </div>
+                    </div>
+                    {storyArtStyle === 'custom' && (
+                      <div style={{ marginTop: 10 }}>
+                        <label>Custom art style</label>
+                        <input value={storyArtText} onChange={(e) => setStoryArtText(e.target.value)} placeholder='e.g. cinematic 3D, soft lighting, pastel colors' />
+                      </div>
+                    )}
+
+                    <div className='field-grid' style={{ marginTop: 10 }}>
+                      <div>
+                        <label>Format</label>
+                        <select value={storyFormat} onChange={(e) => { setStoryFormat(e.target.value); setGenFormats([e.target.value]); }}>
+                          <option value='9:16'>9:16 Vertical</option>
+                          <option value='16:9'>16:9 Landscape</option>
+                          <option value='1:1'>1:1 Square</option>
+                          <option value='4:5'>4:5 Portrait</option>
+                        </select>
+                      </div>
+                      <div>
+                        <label>Captions</label>
+                        <select value={storyCaptions ? 'on' : 'off'} onChange={(e) => setStoryCaptions(e.target.value === 'on')}>
+                          <option value='on'>On</option>
+                          <option value='off'>Off</option>
+                        </select>
+                      </div>
+                    </div>
+
+                    <div className='card soft' style={{ marginTop: 14, padding: 14, marginBottom: 0 }}>
+                      <div className='tlabel' style={{ marginBottom: 6 }}>Voice</div>
+                      <div className='choice-grid' style={{ marginBottom: 10 }}>
+                        <label className={'choice-card' + (storyVoiceMode !== 'manual' ? ' active' : '')}>
+                          <input type='radio' name='storyvoicemode' checked={storyVoiceMode !== 'manual'} onChange={() => setStoryVoiceMode('auto')} />
+                          <div className='choice-body'>
+                            <div className='choice-title'>Auto (recommended)</div>
+                            <div className='choice-desc'>Pick a good ElevenLabs voice automatically.</div>
+                          </div>
+                        </label>
+                        <label className={'choice-card' + (storyVoiceMode === 'manual' ? ' active' : '')}>
+                          <input type='radio' name='storyvoicemode' checked={storyVoiceMode === 'manual'} onChange={() => { setStoryVoiceMode('manual'); if (!voices.length && !voicesLoading) { /* loaded by effect */ } }} />
+                          <div className='choice-body'>
+                            <div className='choice-title'>Choose a voice</div>
+                            <div className='choice-desc'>Use a specific ElevenLabs voice.</div>
+                          </div>
+                        </label>
+                      </div>
+                      {storyVoiceMode === 'manual' && (
+                        <div style={{ marginBottom: 8 }}>
+                          {voicesLoading && <p className='muted'>Loading voices...</p>}
+                          {voicesError && <p className='warn'>{voicesError}</p>}
+                          <select value={storyVoiceId} onChange={(e) => setStoryVoiceId(e.target.value)}>
+                            <option value=''>Select a voice...</option>
+                            {voices.map(v => <option key={v.id} value={v.id}>{v.name}{v.accent ? ` (${v.accent})` : ''}</option>)}
+                          </select>
+                        </div>
+                      )}
+                      <p className='tiny' style={{ marginTop: 6, marginBottom: 0 }}>Voice is generated with ElevenLabs. If voiceover is unavailable, captions-only timing is used.</p>
+                    </div>
+
+                    <div style={{ marginTop: 12, padding: 12, background: '#101014', border: '1px solid #2a2a2f', borderRadius: 12 }}>
+                      <div className='tlabel' style={{ marginBottom: 6 }}>Before you generate</div>
+                      <label style={{ display: 'flex', gap: 10, alignItems: 'flex-start', marginTop: 0, cursor: 'pointer' }}>
+                        <input type='checkbox' checked={storyRightsOk} onChange={(e) => setStoryRightsOk(e.target.checked)} style={{ marginTop: 3 }} />
+                        <span className='tiny' style={{ color: '#ddd' }}>This is my own content or I have the rights to use it.</span>
+                      </label>
+                      <p className='tiny' style={{ marginTop: 8, marginBottom: 0, color: '#f6c36a' }}>Story video makes an illustrated slideshow-style video with motion (not full animation). Mass-produced repetitive videos may not be monetized by YouTube — add a real new angle or value for each remix.</p>
+                    </div>
+                  </div>
+                ) : genOutputType === 'long_cut' ? (
                   <div className='field-grid' style={{ marginTop: 10 }}>
                     <div>
                       <label>Long form length</label>
@@ -558,6 +785,7 @@ export default function ProjectPage() {
                 {genOutputType === 'long_cut' && project?.duration_seconds && project.duration_seconds < 600 && <p className='warn' style={{ marginTop: 10 }}>Source is shorter than 10 minutes, so long form is unavailable.</p>}
                 {genOutputType === 'long_cut' && <p className='warn' style={{ marginTop: 10 }}>Long form can take longer to render. Keep formats to 1–2 for best results.</p>}
 
+                {genOutputType !== 'story' && (<>
                 {genOutputType !== 'dub' && <div style={{ marginTop: 10 }}>
                   <label>Output formats</label>
                   <div className='format-grid'>
@@ -780,6 +1008,7 @@ export default function ProjectPage() {
                     </div>
                   </div>
                 </details>
+                </>)}
                 <div className='sticky-actions'>
                   {genOutputType === 'dub' ? (
                     <div style={{ display: 'flex', gap: 10, flexWrap: 'wrap' }}>
@@ -789,6 +1018,11 @@ export default function ProjectPage() {
                       <button className='btn ghost' style={{ flex: 1, minWidth: 220 }} onClick={() => { if (window.confirm('Dub the full video? This can use many ElevenLabs characters.')) startStage('generate', { dubTestMode: false }); }} disabled={busy || (dubLangs || []).length === 0}>
                         {busy ? 'Starting...' : 'Dub full video'}
                       </button>
+                    </div>
+                  ) : genOutputType === 'story' ? (
+                    <div>
+                      <button className='btn block' onClick={() => startStage('story_script')} disabled={busy || (project?.source_type !== 'idea' && !storyRightsOk) || (project?.source_type === 'idea' && !storyIdeaText.trim())}>{busy ? 'Starting...' : 'Create storyboard'}</button>
+                      <p className='tiny' style={{ marginTop: 8 }}>Creates the script and scene plan first. You’ll review and edit scenes before images, voice, and final render.</p>
                     </div>
                   ) : (
                     <button className='btn block' onClick={() => startStage('generate')} disabled={busy || (genOutputType === 'long_cut' && !!(project?.duration_seconds && project.duration_seconds < 600))}>{busy ? 'Starting...' : (isFetched ? (genOutputType === 'long_cut' ? 'Generate long form' : 'Generate clips') : 'Re-run with new options')}</button>
@@ -1209,6 +1443,158 @@ function DownloadFormatLink({ clip, fmt }) {
   }, [clip.id, fmt, ref, clip.title]);
   if (!href) return null;
   return <a className='btn ghost small' href={href} style={{ textDecoration: 'none' }} target='_blank' rel='noreferrer'>Download {fmt}</a>;
+}
+
+function StoryboardPanel({ project, storyboard, busy, onStart, onReload, showToast }) {
+  const scenes = Array.isArray(storyboard?.scenes) ? storyboard.scenes : [];
+  const [localScenes, setLocalScenes] = useState(scenes);
+  const [saving, setSaving] = useState(false);
+  const [regenBusy, setRegenBusy] = useState('');
+
+  useEffect(() => { setLocalScenes(Array.isArray(storyboard?.scenes) ? storyboard.scenes : []); }, [storyboard]);
+
+  async function saveScenes(nextScenes, msg) {
+    setSaving(true);
+    try {
+      const sbDoc = { ...(storyboard || {}), scenes: nextScenes };
+      const { error } = await supabase.from('projects').update({ storyboard: sbDoc }).eq('id', project.id);
+      if (error) throw error;
+      setLocalScenes(nextScenes);
+      if (msg) showToast(msg);
+      await onReload();
+    } catch (e) {
+      showToast((e && e.message) || String(e));
+    }
+    setSaving(false);
+  }
+
+  function updateScene(i, patch) {
+    const next = localScenes.map((s, idx) => idx === i ? { ...s, ...patch } : s);
+    setLocalScenes(next);
+  }
+
+  async function persistScene(i) {
+    await saveScenes(localScenes, 'Scene saved');
+  }
+
+  async function deleteScene(i) {
+    if (!window.confirm('Delete this scene?')) return;
+    const next = localScenes.filter((_, idx) => idx !== i);
+    await saveScenes(next, 'Scene deleted');
+  }
+
+  async function addScene() {
+    const next = [...localScenes, { id: 's' + (Date.now()), narration: 'New scene narration...', image_prompt: (storyboard?.style_bible ? (storyboard.style_bible.art_style + '. ' + storyboard.style_bible.characters + '. ') : '') + 'Describe the scene here.', duration_est: 4, image_path: null, image_url: null }];
+    await saveScenes(next, 'Scene added');
+  }
+
+  async function regenImage(i) {
+    const scene = localScenes[i];
+    if (!scene) return;
+    setRegenBusy('img-' + i);
+    try {
+      await saveScenes(localScenes); // save edits first
+      const { data: { session } } = await supabase.auth.getSession();
+      const r = await fetch('/api/story/image', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Authorization: 'Bearer ' + (session?.access_token || '') },
+        body: JSON.stringify({ projectId: project.id, sceneIndex: i }),
+      });
+      const j = await r.json().catch(() => ({}));
+      if (!r.ok) throw new Error(j.error || 'Image regeneration failed');
+      showToast('Image regenerated');
+      await onReload();
+    } catch (e) {
+      showToast((e && e.message) || String(e));
+    }
+    setRegenBusy('');
+  }
+
+  async function regenNarration(i) {
+    const scene = localScenes[i];
+    if (!scene) return;
+    setRegenBusy('txt-' + i);
+    try {
+      const { data: { session } } = await supabase.auth.getSession();
+      const r = await fetch('/api/story/image', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Authorization: 'Bearer ' + (session?.access_token || '') },
+        body: JSON.stringify({ projectId: project.id, sceneIndex: i, action: 'regen_narration' }),
+      });
+      const j = await r.json().catch(() => ({}));
+      if (!r.ok) throw new Error(j.error || 'Narration regeneration failed');
+      showToast('Narration regenerated');
+      await onReload();
+    } catch (e) {
+      showToast((e && e.message) || String(e));
+    }
+    setRegenBusy('');
+  }
+
+  const canContinue = project?.status === 'storyboard_ready';
+  const isBusyStatus = ['scripting','imaging','voicing','rendering','queued','downloading','transcribing','analyzing'].includes(project?.status);
+
+  return (
+    <div className='card'>
+      <div style={{ display: 'flex', justifyContent: 'space-between', gap: 12, alignItems: 'flex-start', flexWrap: 'wrap' }}>
+        <div>
+          <h2 className='section-title' style={{ marginBottom: 4 }}>Storyboard</h2>
+          <p className='muted' style={{ marginTop: 0 }}>Review and edit scenes. Nothing expensive (voice, final render) starts until you tap Continue.</p>
+        </div>
+        <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
+          <button className='btn ghost small' onClick={addScene} disabled={saving || isBusyStatus}>+ Add scene</button>
+        </div>
+      </div>
+
+      {storyboard?.style_bible && (
+        <div style={{ padding: 12, background: '#101014', border: '1px solid #2a2a2f', borderRadius: 12, marginBottom: 12 }}>
+          <div className='tiny' style={{ marginBottom: 4 }}>Style bible (used for consistency)</div>
+          <div className='tiny' style={{ color: '#ddd', lineHeight: 1.5 }}>
+            <b>Style:</b> {storyboard.style_bible.art_style || '—'} · <b>Mood:</b> {storyboard.style_bible.mood || '—'} · <b>Palette:</b> {storyboard.style_bible.color_palette || '—'}
+            {storyboard.style_bible.characters ? <><br /><b>Characters:</b> {storyboard.style_bible.characters}</> : null}
+          </div>
+        </div>
+      )}
+
+      <div style={{ display: 'flex', flexDirection: 'column', gap: 12 }}>
+        {localScenes.map((scene, i) => {
+          const imgUrl = scene.image_url || (scene.image_path ? publicClipUrl(scene.image_path) : '');
+          return (
+            <div key={scene.id || i} style={{ border: '1px solid #2a2a2f', borderRadius: 12, overflow: 'hidden', background: '#101014' }}>
+              <div style={{ display: 'flex', gap: 12, padding: 12, flexWrap: 'wrap' }}>
+                <div style={{ width: 140, minWidth: 140, aspectRatio: project?.options?.story?.format === '16:9' ? '16/9' : (project?.options?.story?.format === '1:1' ? '1/1' : (project?.options?.story?.format === '4:5' ? '4/5' : '9/16')), background: '#1a1a20', borderRadius: 10, overflow: 'hidden', position: 'relative', flexShrink: 0 }}>
+                  {imgUrl ? <img src={imgUrl} alt={'Scene ' + (i+1)} style={{ width: '100%', height: '100%', objectFit: 'cover', display: 'block' }} /> : <div className='thumb-fallback' style={{ minHeight: 120 }}>{isBusyStatus && project.status === 'imaging' ? '...' : 'No image'}</div>}
+                </div>
+                <div style={{ flex: 1, minWidth: 0 }}>
+                  <div style={{ display: 'flex', justifyContent: 'space-between', gap: 8, alignItems: 'center', marginBottom: 8, flexWrap: 'wrap' }}>
+                    <div style={{ fontWeight: 800 }}>Scene {i + 1}</div>
+                    <div className='tiny'>{scene.duration_est ? `~${Math.round(scene.duration_est)}s` : ''}</div>
+                  </div>
+                  <label style={{ marginTop: 0 }}>Narration</label>
+                  <textarea value={scene.narration || ''} onChange={(e) => updateScene(i, { narration: e.target.value })} rows={3} style={{ width: '100%', resize: 'vertical', minHeight: 72 }} />
+                  <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap', marginTop: 8 }}>
+                    <button className='btn ghost small' onClick={() => persistScene(i)} disabled={saving || busy}>{saving ? 'Saving...' : 'Save text'}</button>
+                    <button className='btn ghost small' onClick={() => regenNarration(i)} disabled={!!regenBusy || busy || isBusyStatus}>{regenBusy === 'txt-'+i ? 'Working...' : 'Regenerate narration'}</button>
+                    <button className='btn ghost small' onClick={() => regenImage(i)} disabled={!!regenBusy || busy || isBusyStatus}>{regenBusy === 'img-'+i ? 'Working...' : (imgUrl ? 'Regenerate image' : 'Generate image')}</button>
+                    <button className='btn ghost small' onClick={() => deleteScene(i)} disabled={saving || busy || isBusyStatus || localScenes.length <= 1}>Delete</button>
+                  </div>
+                </div>
+              </div>
+            </div>
+          );
+        })}
+      </div>
+
+      <div style={{ marginTop: 14, display: 'flex', gap: 10, flexWrap: 'wrap', alignItems: 'center' }}>
+        {canContinue && !localScenes.some(sc => sc.image_path || sc.image_url) && <button className='btn' onClick={async () => { await saveScenes(localScenes); await onStart('story_images'); }} disabled={busy || saving}>Continue: generate preview images</button>}
+        {canContinue && localScenes.some(sc => sc.image_path || sc.image_url) && <button className='btn' onClick={async () => { await saveScenes(localScenes); await onStart('story_render'); }} disabled={busy || saving}>Continue: create voice & final video</button>}
+        {canContinue && localScenes.some(sc => sc.image_path || sc.image_url) && <button className='btn ghost' onClick={async () => { await saveScenes(localScenes); await onStart('story_images'); }} disabled={busy || saving}>Regenerate all images</button>}
+        {project?.status === 'failed' && storyboard?.scenes?.length > 0 && <button className='btn' onClick={async () => { await saveScenes(localScenes); await onStart(localScenes.some(sc=>sc.image_path||sc.image_url) ? 'story_render' : 'story_images'); }} disabled={busy || saving}>Resume / retry</button>}
+        {isBusyStatus && <span className='muted'>Working... {project?.status}</span>}
+      </div>
+      <p className='tiny' style={{ marginTop: 10 }}>Preview images are generated at low step count first. Voice and final render only start when you press "Create voice & final video". If generation stops, retry resumes from saved scenes.</p>
+    </div>
+  );
 }
 
 function ClipsTab({ clips, onToast }) {
