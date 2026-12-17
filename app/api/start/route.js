@@ -7,6 +7,13 @@ import { userClient, bearer } from '../../../lib/server';
 export const runtime = 'nodejs';
 export const maxDuration = 300;
 
+// Installed @vercel/sandbox docs: Hobby maximum session duration is 45 minutes
+// (Pro/Enterprise: 5 hours in the installed SDK README; this project is Hobby).
+const MAX_SANDBOX_TIMEOUT_MS = 45 * 60 * 1000;
+// Running jobs heartbeat every minute (pipeline heartbeat thread). Only mark a
+// job stale after a long silence so a healthy fetch is never killed.
+const STALE_JOB_MS = 15 * 60 * 1000;
+
 // Bundled caption fonts must be real font binaries. A downloaded HTML page or
 // a truncated file would make libass report "no usable font" in the pipeline.
 const BUNDLED_FONT_SHA256 = {
@@ -47,31 +54,47 @@ export async function POST(req) {
   const requestedStage = storyStages.has(stage) ? stage : (stage === 'generate' ? 'generate' : (stage === 'fetch' ? 'fetch' : (project.source_blob_url ? 'generate' : 'fetch')));
   const jobType = requestedStage === 'fetch' ? 'fetch' : (storyStages.has(requestedStage) ? 'story' : 'process_video');
 
-  // Only one running job per user at a time
+  // Only one healthy running job per user at a time. Never stop/kill a healthy
+  // job just because a request is repeated, a page refreshed, or a double start
+  // happened. Repeated starts for the same running job are idempotent.
   const { data: runningJobs } = await sb
     .from('jobs')
     .select('id,project_id,status,stage,type,updated_at')
     .eq('user_id', user.id)
     .eq('status', 'running')
     .limit(10);
-  // A retry/restart for the same project supersedes any older running job for
-  // that project (e.g. one left running after a worker was killed).
-  for (const j of (runningJobs || [])) {
-    if (j.id === jobId) continue;
-    if (j.project_id === projectId) {
-      console.log('[start] marking earlier running job failed for same project (DB only, no sandbox stop)', JSON.stringify({ oldJobId: j.id, newJobId: jobId || null, projectId, stage: j.stage || null }));
-      await sb.from('jobs').update({ status: 'failed', error: 'Superseded by a newer run.' }).eq('id', j.id);
-      continue;
-    }
-    // Also clear stale jobs left running for other projects after an hour.
+  const nowMs = Date.now();
+  const isFresh = (j) => {
     const updated = new Date(j.updated_at || 0).getTime();
-    if (Number.isFinite(updated) && Date.now() - updated > 60 * 60 * 1000) {
-      console.log('[start] clearing stale running job for other project', JSON.stringify({ oldJobId: j.id, projectId: j.project_id, updatedAt: j.updated_at }));
-      await sb.from('jobs').update({ status: 'failed', error: 'Run timed out.' }).eq('id', j.id);
+    return Number.isFinite(updated) && (nowMs - updated) <= STALE_JOB_MS;
+  };
+  if (jobId) {
+    const repeated = (runningJobs || []).find((j) => j.id === jobId);
+    if (repeated) {
+      console.log('[start] duplicate start ignored: job already running', JSON.stringify({ jobId, projectId, stage: repeated.stage || null }));
+      return Response.json({ ok: true, alreadyRunning: true, jobId, projectId, stage: requestedStage });
     }
   }
-  const otherRunning = (runningJobs || []).find((j) => j.id !== jobId && j.project_id !== projectId && !(Number.isFinite(new Date(j.updated_at || 0).getTime()) && Date.now() - new Date(j.updated_at || 0).getTime() > 60 * 60 * 1000));
+  const sameProject = (runningJobs || []).filter((j) => j.project_id === projectId);
+  const healthySameProject = sameProject.find(isFresh);
+  if (healthySameProject) {
+    console.log('[start] refusing duplicate start: project already has a healthy running job', JSON.stringify({ projectId, runningJobId: healthySameProject.id, newJobId: jobId || null, runningStage: healthySameProject.stage || null }));
+    if (jobId) await sb.from('jobs').update({ status: 'failed', error: 'Another job is already running for this project. Wait for it to finish.' }).eq('id', jobId);
+    return Response.json({ error: 'A job is already running for this project. Wait for it to finish, then try again.', code: 'job_running', jobId: healthySameProject.id }, { status: 409 });
+  }
+  for (const j of sameProject) {
+    console.log('[start] clearing stale running job for same project', JSON.stringify({ staleJobId: j.id, updatedAt: j.updated_at, projectId }));
+    await sb.from('jobs').update({ status: 'failed', error: 'Run timed out (no progress updates).' }).eq('id', j.id);
+  }
+  for (const j of (runningJobs || [])) {
+    if (j.project_id === projectId) continue;
+    if (isFresh(j)) continue;
+    console.log('[start] clearing stale running job for other project', JSON.stringify({ staleJobId: j.id, projectId: j.project_id, updatedAt: j.updated_at }));
+    await sb.from('jobs').update({ status: 'failed', error: 'Run timed out (no progress updates).' }).eq('id', j.id);
+  }
+  const otherRunning = (runningJobs || []).find((j) => j.id !== jobId && j.project_id !== projectId && isFresh(j));
   if (otherRunning) {
+    if (jobId) await sb.from('jobs').update({ status: 'failed', error: 'Another job is already running. Wait for it to finish, then try again.' }).eq('id', jobId);
     return Response.json({ error: 'Another job is already running. Wait for it to finish, then try again.' }, { status: 409 });
   }
 
@@ -183,7 +206,7 @@ export async function POST(req) {
 
     const sandboxConfig = {
       runtime: 'python3.13',
-      timeout: 45 * 60 * 1000,
+      timeout: MAX_SANDBOX_TIMEOUT_MS,
       resources: { vcpus: 4 },
     };
     if (snapshotId) {
@@ -192,12 +215,20 @@ export async function POST(req) {
 
     console.log('[start] creating sandbox', JSON.stringify({ projectId, jobId: jobRowId, stage: requestedStage, requestedTimeoutMs: sandboxConfig.timeout, snapshot: snapshotId || null }));
     const sandbox = await Sandbox.create(sandboxConfig);
+    if (Number(sandbox.timeout || 0) > 0 && Number(sandbox.timeout) < sandboxConfig.timeout) {
+      const extra = Math.min(sandboxConfig.timeout - Number(sandbox.timeout), MAX_SANDBOX_TIMEOUT_MS);
+      if (extra > 0) {
+        console.log('[start] extending sandbox timeout to maximum', JSON.stringify({ sandboxId: sandbox.sandboxId, currentMs: sandbox.timeout, extraMs: extra, targetMs: sandboxConfig.timeout }));
+        await sandbox.extendTimeout(extra);
+      }
+    }
     const createdAt = sandbox.createdAt ? new Date(sandbox.createdAt).getTime() : Date.now();
     const sandboxStartedAt = Date.now();
     console.log('[start] sandbox created', JSON.stringify({
       sandboxId: sandbox.sandboxId,
       requestedTimeoutMs: sandboxConfig.timeout,
       sdkTimeoutMs: sandbox.timeout,
+      maxAllowedTimeoutMs: MAX_SANDBOX_TIMEOUT_MS,
       createdAt: new Date(createdAt).toISOString(),
       jobId: jobRowId,
       projectId,

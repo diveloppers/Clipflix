@@ -7,6 +7,7 @@ import subprocess
 import sys
 import time
 import math
+from datetime import datetime
 import hashlib
 import base64
 import signal
@@ -83,6 +84,21 @@ def log_sandbox(event, extra=''):
     parts = ' '.join(f'{k}={v}' for k, v in d.items())
     log(f'sandbox {event}: {parts}' + ((' ' + extra) if extra else ''))
     return d
+
+HEARTBEAT_STOP = threading.Event()
+def start_heartbeat():
+    def loop():
+        while not HEARTBEAT_STOP.wait(60):
+            if SHUTTING_DOWN:
+                break
+            try:
+                if cfg.get('jobId'):
+                    patch('jobs', 'id=eq.' + cfg['jobId'], {'status': 'running'})
+            except Exception:
+                pass
+    t = threading.Thread(target=loop, name='job-heartbeat', daemon=True)
+    t.start()
+    return t
 
 def sleep(s):
     time.sleep(s)
@@ -7955,12 +7971,24 @@ def main():
             log_sandbox('start', f'python_pid={os.getpid()}')
             older = rest('jobs?project_id=eq.' + cfg['projectId'] + '&status=eq.running&id=neq.' + str(cfg['jobId']) + '&select=id,type,stage,updated_at', 'GET')
             if isinstance(older, list) and older:
-                log(f'superseding older running job(s) for project {cfg["projectId"]}: {[str(x.get("id")) for x in older]}')
-            patch(
-                'jobs',
-                'project_id=eq.' + cfg['projectId'] + '&status=eq.running&id=neq.' + str(cfg['jobId']),
-                {'status': 'failed', 'error': 'Superseded by a newer run.'},
-            )
+                # Never kill a healthy concurrent job. Only clear rows that have
+                # had no heartbeat/progress update for 15+ minutes.
+                cutoff = time.time() - 15 * 60
+                stale_ids = []
+                for row in older:
+                    raw = str(row.get('updated_at') or '')
+                    try:
+                        ts = datetime.fromisoformat(raw.replace('Z', '+00:00')).timestamp()
+                    except Exception:
+                        ts = 0
+                    if ts < cutoff:
+                        stale_ids.append(str(row.get('id')))
+                if stale_ids:
+                    log(f'clearing stale older job(s) for project {cfg["projectId"]}: {stale_ids}')
+                    for oid in stale_ids:
+                        patch('jobs', 'id=eq.' + oid, {'status': 'failed', 'error': 'Run timed out (no progress updates).'})
+                else:
+                    log(f'leaving healthy older running job(s) untouched: {[str(x.get("id")) for x in older]}')
     except Exception as e:
         log('startup cleanup failed: ' + safe_msg(e))
     if job_type == 'fetch':
@@ -8035,6 +8063,7 @@ if __name__ == '__main__':
         pass
     log('pipeline start')
     log('project=' + str(cfg.get('projectId')) + ' job=' + str(cfg.get('jobId')) + ' type=' + str(cfg.get('jobType')))
+    start_heartbeat()
     exit_reason = 'finished'
     try:
         main()
@@ -8047,5 +8076,6 @@ if __name__ == '__main__':
         log('FATAL: ' + full)
         _fail_run(full)
     finally:
+        HEARTBEAT_STOP.set()
         stop_sandbox(exit_reason)
         time.sleep(0.5)
