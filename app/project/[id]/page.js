@@ -156,6 +156,11 @@ export default function ProjectPage() {
   const [voiceQuery, setVoiceQuery] = useState('');
   const [voicePreviewing, setVoicePreviewing] = useState('');
   const voiceAudioRef = useRef(null);
+  const [dubTestMode, setDubTestMode] = useState(true);
+  const [dubLangs, setDubLangs] = useState(['es']);
+  const [dubVoices, setDubVoices] = useState({});
+  const [dubOriginalAudio, setDubOriginalAudio] = useState('keep');
+  const [dubBurnCaptions, setDubBurnCaptions] = useState(false);
 
   const showToast = (msg) => { setToast(msg); setTimeout(() => setToast(''), 2200); };
 
@@ -205,6 +210,13 @@ export default function ProjectPage() {
       if (o.maxClips) setGenMax(Number(o.maxClips));
       if (o.captionSize) setGenCaptionSize(o.captionSize);
       if (o.voiceover && typeof o.voiceover === 'object') setGenVoiceover((prev) => ({ ...prev, ...o.voiceover }));
+      if (o.dub && typeof o.dub === 'object') {
+        if (Array.isArray(o.dub.targetLangs) && o.dub.targetLangs.length) setDubLangs(o.dub.targetLangs.slice(0, 3));
+        if (o.dub.voices && typeof o.dub.voices === 'object') setDubVoices(o.dub.voices);
+        if (o.dub.originalAudio) setDubOriginalAudio(o.dub.originalAudio);
+        if (typeof o.dub.burnCaptions === 'boolean') setDubBurnCaptions(o.dub.burnCaptions);
+        if (typeof o.dub.testMode === 'boolean') setDubTestMode(o.dub.testMode);
+      }
     }
     setLoading(false);
   }, [id]);
@@ -212,7 +224,8 @@ export default function ProjectPage() {
   useEffect(() => { load(); }, [load]);
 
   useEffect(() => {
-    if (!genVoiceover.enabled) return;
+    const needVoices = genVoiceover.enabled || genOutputType === 'dub';
+    if (!needVoices) return;
     if (voices.length > 0 || voicesLoading) return;
     let cancelled = false;
     (async () => {
@@ -233,7 +246,7 @@ export default function ProjectPage() {
       if (!cancelled) setVoicesLoading(false);
     })();
     return () => { cancelled = true; };
-  }, [genVoiceover.enabled]);
+  }, [genVoiceover.enabled, genOutputType, voices.length, voicesLoading]);
 
   useEffect(() => {
     const ch = supabase
@@ -259,12 +272,19 @@ export default function ProjectPage() {
       if (stage === 'generate') {
         const formatsToSave = genOutputType === 'long_cut' ? ['16:9'] : genFormats;
         if (genOutputType === 'long_cut') setGenFormats(['16:9']);
+        const dubCfg = {
+          testMode: typeof extra.dubTestMode === 'boolean' ? extra.dubTestMode : !!dubTestMode,
+          targetLangs: (dubLangs || []).slice(0, 3),
+          voices: dubVoices || {},
+          originalAudio: dubOriginalAudio || 'keep',
+          burnCaptions: !!dubBurnCaptions,
+        };
         await supabase.from('projects').update({
           clip_length: genLen,
           quality: String(genQuality),
           ai_query: genQuery.trim() || null,
           output_formats: formatsToSave,
-          options: { jumpCuts: genJumpCuts, hookOverlay: genHookOverlay, smartReframe: genSmartReframe, captionStyle: genCaptionStyle, language: genLanguage, captionLanguage: genCaptionLang, copyLanguage: genCopyLang, outputType: genOutputType, longLength: genLongLength, longMode: genLongMode, maxClips: Number(genMax) || 5, captionSize: genCaptionSize, voiceover: { ...genVoiceover, selectedVoiceId: undefined, selectedVoiceName: undefined, reason: undefined }, voiceoverOnly },
+          options: { jumpCuts: genJumpCuts, hookOverlay: genHookOverlay, smartReframe: genSmartReframe, captionStyle: genCaptionStyle, language: genLanguage, captionLanguage: genCaptionLang, copyLanguage: genCopyLang, outputType: genOutputType, longLength: genLongLength, longMode: genLongMode, maxClips: Number(genMax) || 5, captionSize: genCaptionSize, voiceover: { ...genVoiceover, selectedVoiceId: undefined, selectedVoiceName: undefined, reason: undefined }, voiceoverOnly, dub: { ...(project?.options?.dub || {}), ...dubCfg } },
           error: null,
         }).eq('id', project.id);
       } else {
@@ -277,7 +297,8 @@ export default function ProjectPage() {
       });
       const jj = await r.json().catch(() => ({}));
       if (!r.ok) throw new Error(jj.error || 'Start failed');
-      showToast(stage === 'fetch' ? 'Fetch started' : (voiceoverOnly ? 'Voiceover rerun started' : 'Generation started'));
+      const isDub = genOutputType === 'dub' && stage === 'generate';
+      showToast(stage === 'fetch' ? 'Fetch started' : (voiceoverOnly ? 'Voiceover rerun started' : (isDub ? ((typeof extra.dubTestMode === 'boolean' ? extra.dubTestMode : dubTestMode) ? 'Test dub started' : 'Dub started') : 'Generation started')));
       await load();
     } catch (e) {
       setErr((e && e.message) || String(e));
@@ -345,6 +366,8 @@ export default function ProjectPage() {
   const resolution = (project?.source_width && project?.source_height) ? `${project.source_width}x${project.source_height}` : '';
   const chips = ['Funny moments', 'Key lessons', 'Emotional stories', 'Controversial takes', 'Best quotes', 'Beginner tips'];
   const formatOptions = [['9:16','9:16 Vertical'],['1:1','1:1 Square'],['4:5','4:5 Portrait'],['16:9','16:9 Landscape']];
+  const dubResults = (project?.options?.dub?.results && typeof project.options.dub.results === 'object') ? project.options.dub.results : {};
+  const dubEntries = Object.entries(dubResults).filter(([,v]) => v && typeof v === 'object');
 
   return (
     <>
@@ -458,22 +481,25 @@ export default function ProjectPage() {
                   <div>
                     <label>Output type</label>
                     <select value={genOutputType} onChange={(e) => {
-                      const on = e.target.value === 'long_cut';
-                      setGenOutputType(on ? 'long_cut' : 'shorts');
-                      if (on) { setGenLongLength('10-15'); setGenFormats(['16:9']); }
+                      const v = e.target.value;
+                      const onLong = v === 'long_cut';
+                      setGenOutputType(onLong ? 'long_cut' : (v === 'dub' ? 'dub' : 'shorts'));
+                      if (onLong) { setGenLongLength('10-15'); setGenFormats(['16:9']); }
                     }}>
                       <option value='shorts'>Shorts (clips)</option>
                       <option value='long_cut'>Long form (10–15 min)</option>
+                      <option value='dub'>Dub full video</option>
                     </select>
                   </div>
                   <div>
                     <label>Quality</label>
-                    <select value={genQuality} onChange={(e) => setGenQuality(e.target.value)}>
+                    <select value={genQuality} onChange={(e) => setGenQuality(e.target.value)} disabled={genOutputType === 'dub'}>
                       <option value='720'>720p</option>
                       <option value='1080'>1080p</option>
                       <option value='1440'>1440p</option>
                       <option value='2160'>4K</option>
                     </select>
+                    {genOutputType === 'dub' && <p className='tiny' style={{ marginTop: 6 }}>Dub keeps the original video quality (video stream is copied).</p>}
                   </div>
                 </div>
 
@@ -494,6 +520,21 @@ export default function ProjectPage() {
                     </div>
                     <p className='tiny' style={{ gridColumn: '1 / -1', margin: 0 }}>Long form is 16:9 only, limited to 3 outputs per run, and lasts 10–15 min.</p>
                   </div>
+                ) : genOutputType === 'dub' ? (
+                  <DubOptionsPanel
+                    dubLangs={dubLangs} setDubLangs={setDubLangs}
+                    dubVoices={dubVoices} setDubVoices={setDubVoices}
+                    dubOriginalAudio={dubOriginalAudio} setDubOriginalAudio={setDubOriginalAudio}
+                    dubBurnCaptions={dubBurnCaptions} setDubBurnCaptions={setDubBurnCaptions}
+                    voices={voices} voicesLoading={voicesLoading} voicesError={voicesError}
+                    project={project} onPlayPreview={(v) => {
+                      if (!v?.preview_url) return;
+                      try {
+                        if (voiceAudioRef.current) { voiceAudioRef.current.pause(); voiceAudioRef.current = null; }
+                        const a = new Audio(v.preview_url); voiceAudioRef.current = a; a.play().catch(()=>{});
+                      } catch {}
+                    }}
+                  />
                 ) : (
                   <div className='field-grid'>
                     <div>
@@ -517,7 +558,7 @@ export default function ProjectPage() {
                 {genOutputType === 'long_cut' && project?.duration_seconds && project.duration_seconds < 600 && <p className='warn' style={{ marginTop: 10 }}>Source is shorter than 10 minutes, so long form is unavailable.</p>}
                 {genOutputType === 'long_cut' && <p className='warn' style={{ marginTop: 10 }}>Long form can take longer to render. Keep formats to 1–2 for best results.</p>}
 
-                <div style={{ marginTop: 10 }}>
+                {genOutputType !== 'dub' && <div style={{ marginTop: 10 }}>
                   <label>Output formats</label>
                   <div className='format-grid'>
                     {formatOptions.map(([val, label]) => (
@@ -528,7 +569,7 @@ export default function ProjectPage() {
                     ))}
                   </div>
                   <p className='tiny' style={{ marginTop: 6 }}>Pick at least one format. More formats take longer to render.</p>
-                </div>
+                </div>}
                 <div className='field-grid'>
                   <div>
                     <label>Video language (spoken)</label>
@@ -582,7 +623,7 @@ export default function ProjectPage() {
                     <CaptionPreview size={genCaptionSize} styleName={genCaptionStyle} format={(genFormats && genFormats[0]) || '9:16'} />
                   </div>
                 </div>
-                <div className='card soft' style={{ marginTop: 14, padding: 14, marginBottom: 0 }}>
+                {genOutputType !== 'dub' && <div className='card soft' style={{ marginTop: 14, padding: 14, marginBottom: 0 }}>
                   <div className='toggle-row' style={{ paddingTop: 0, borderTop: 0 }}>
                     <div>
                       <div className='tlabel'>Add voiceover</div>
@@ -721,7 +762,7 @@ export default function ProjectPage() {
                       </div>
                     );
                   })()}
-                </div>
+                </div>}
 
                 <details className='advanced' style={{ marginTop: 10 }}>
                   <summary>Advanced options</summary>
@@ -740,18 +781,42 @@ export default function ProjectPage() {
                   </div>
                 </details>
                 <div className='sticky-actions'>
-                  <button className='btn block' onClick={() => startStage('generate')} disabled={busy || (genOutputType === 'long_cut' && !!(project?.duration_seconds && project.duration_seconds < 600))}>{busy ? 'Starting...' : (isFetched ? 'Generate clips' : 'Re-run with new options')}</button>
+                  {genOutputType === 'dub' ? (
+                    <div style={{ display: 'flex', gap: 10, flexWrap: 'wrap' }}>
+                      <button className='btn' style={{ flex: 1, minWidth: 220 }} onClick={() => startStage('generate', { dubTestMode: true })} disabled={busy || (dubLangs || []).length === 0}>
+                        {busy ? 'Starting...' : 'Test dub (first 60 seconds)'}
+                      </button>
+                      <button className='btn ghost' style={{ flex: 1, minWidth: 220 }} onClick={() => { if (window.confirm('Dub the full video? This can use many ElevenLabs characters.')) startStage('generate', { dubTestMode: false }); }} disabled={busy || (dubLangs || []).length === 0}>
+                        {busy ? 'Starting...' : 'Dub full video'}
+                      </button>
+                    </div>
+                  ) : (
+                    <button className='btn block' onClick={() => startStage('generate')} disabled={busy || (genOutputType === 'long_cut' && !!(project?.duration_seconds && project.duration_seconds < 600))}>{busy ? 'Starting...' : (isFetched ? (genOutputType === 'long_cut' ? 'Generate long form' : 'Generate clips') : 'Re-run with new options')}</button>
+                  )}
+                  {genOutputType === 'dub' && <p className='tiny' style={{ marginTop: 8 }}>Test mode renders only the first 60 seconds so you can check voice and translation before spending more characters.</p>}
                 </div>
               </div>
             )}
 
             <div className='seg'>
-              {['clips','transcript','insights','activity'].map((t) => (
+              {['clips','dubs','transcript','insights','activity'].filter((t) => t !== 'dubs' || dubEntries.length > 0 || genOutputType === 'dub').map((t) => (
                 <button key={t} className={tab === t ? 'active' : ''} onClick={() => setTab(t)}>{t[0].toUpperCase() + t.slice(1)}</button>
               ))}
             </div>
 
             {tab === 'clips' && <ClipsTab clips={clips} onToast={showToast} />}
+            {tab === 'dubs' && <DubsTab dubEntries={dubEntries} project={project} onToast={showToast} onDeleteLang={async (lang) => {
+              if (!project) return;
+              if (!window.confirm(`Delete the ${lang} dub files?`)) return;
+              try {
+                const { data: { session } } = await supabase.auth.getSession();
+                const r = await fetch('/api/delete', { method: 'POST', headers: { 'Content-Type': 'application/json', Authorization: 'Bearer ' + (session?.access_token || '') }, body: JSON.stringify({ projectId: project.id, action: 'delete_dub_lang', lang }) });
+                const j = await r.json().catch(() => ({}));
+                if (!r.ok) throw new Error(j.error || 'Delete failed');
+                showToast('Dub deleted');
+                await load();
+              } catch (e) { showToast(e?.message || String(e)); }
+            }} />}
             {tab === 'transcript' && <TranscriptTab transcript={transcript} project={project} />}
             {tab === 'insights' && <InsightsTab project={project} />}
             {tab === 'activity' && <ActivityTab project={project} job={job} />}
@@ -783,6 +848,138 @@ export default function ProjectPage() {
         )}
       </main>
     </>
+  );
+}
+
+const DUB_LANG_OPTIONS = [
+  ['en','English'],['es','Spanish'],['fr','French'],['de','German'],['pt','Portuguese'],
+  ['ar','Arabic'],['hi','Hindi'],['ru','Russian'],['ja','Japanese'],['ko','Korean'],
+  ['zh','Chinese'],['tr','Turkish'],['id','Indonesian'],['it','Italian'],['nl','Dutch'],
+  ['pl','Polish'],['sv','Swedish'],['uk','Ukrainian'],['vi','Vietnamese'],['th','Thai'],
+  ['sw','Swahili'],['ro','Romanian'],['el','Greek'],['cs','Czech'],['hu','Hungarian'],
+];
+
+function DubOptionsPanel({ dubLangs, setDubLangs, dubVoices, setDubVoices, dubOriginalAudio, setDubOriginalAudio, dubBurnCaptions, setDubBurnCaptions, voices, voicesLoading, voicesError, project, onPlayPreview }) {
+  const [voiceQueryLocal, setVoiceQueryLocal] = useState({});
+  const transcript = project ? (project.transcript || (Array.isArray(project.transcripts) ? project.transcripts[0] : null)) : null;
+  const segs = Array.isArray(transcript?.segments) ? transcript.segments : [];
+  const sourceChars = segs.reduce((sum, s) => sum + String((s?.t ?? s?.text) || '').trim().length, 0);
+  const fallbackChars = Math.round((Number(project?.duration_seconds) || 0) * 12);
+  const perLangChars = Math.round((sourceChars > 0 ? sourceChars : fallbackChars) * 1.15);
+  const totalChars = perLangChars * Math.max(1, (dubLangs || []).length);
+  const overPlan = totalChars > 10000;
+
+  function toggleLang(code) {
+    setDubLangs((cur) => {
+      if (cur.includes(code)) {
+        const next = cur.filter((x) => x !== code);
+        return next.length ? next : cur;
+      }
+      if (cur.length >= 3) return cur;
+      return [...cur, code];
+    });
+  }
+  function setVoiceCfg(lang, patch) {
+    setDubVoices((cur) => ({ ...(cur || {}), [lang]: { mode: 'auto', voiceId: '', voiceName: '', ...(cur || {})[lang], ...patch } }));
+  }
+
+  return (
+    <div style={{ marginTop: 12, padding: 14, background: '#101014', border: '1px solid #2a2a2f', borderRadius: 12 }}>
+      <div style={{ fontWeight: 800, marginBottom: 6 }}>Dub studio</div>
+      <p className='muted' style={{ marginTop: 0 }}>Dub the full video into other languages. Your original video is kept; a new dubbed video and audio track are created.</p>
+
+      <label>Target languages (up to 3)</label>
+      <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap', marginBottom: 10 }}>
+        {DUB_LANG_OPTIONS.map(([code, name]) => (
+          <button key={code} type='button' className={'btn ghost small' + (dubLangs.includes(code) ? ' active' : '')} style={dubLangs.includes(code) ? { borderColor: '#fff', background: '#1a1a20' } : undefined} onClick={() => toggleLang(code)}>
+            {name}
+          </button>
+        ))}
+      </div>
+      <p className='tiny' style={{ marginTop: -4 }}>Selected: {dubLangs.length ? dubLangs.join(', ') : 'none'}</p>
+
+      {dubLangs.map((lang) => {
+        const cfg = (dubVoices || {})[lang] || { mode: 'auto', voiceId: '', voiceName: '' };
+        const q = String(voiceQueryLocal[lang] || '').trim().toLowerCase();
+        const filtered = !q ? voices : voices.filter((v) => [v.name, v.gender, v.age, v.accent, v.description, v.use_case].join(' ').toLowerCase().includes(q));
+        const selected = voices.find((v) => v.id === cfg.voiceId);
+        return (
+          <div key={lang} style={{ marginTop: 10, padding: 12, background: '#0d0d10', border: '1px solid #24242a', borderRadius: 10 }}>
+            <div style={{ fontWeight: 700, marginBottom: 8 }}>{DUB_LANG_OPTIONS.find(([c]) => c === lang)?.[1] || lang} voice</div>
+            <div className='choice-grid' style={{ marginBottom: 8 }}>
+              <label className={'choice-card' + (cfg.mode !== 'manual' ? ' active' : '')}>
+                <input type='radio' name={`dub-voice-mode-${lang}`} checked={cfg.mode !== 'manual'} onChange={() => setVoiceCfg(lang, { mode: 'auto' })} />
+                <div className='choice-body'>
+                  <div className='choice-title'>Auto (recommended)</div>
+                  <div className='choice-desc'>ClipFlix picks a suitable ElevenLabs voice for this language.</div>
+                </div>
+              </label>
+              <label className={'choice-card' + (cfg.mode === 'manual' ? ' active' : '')}>
+                <input type='radio' name={`dub-voice-mode-${lang}`} checked={cfg.mode === 'manual'} onChange={() => setVoiceCfg(lang, { mode: 'manual' })} />
+                <div className='choice-body'>
+                  <div className='choice-title'>Choose a voice</div>
+                  <div className='choice-desc'>Pick a specific premade/account voice.</div>
+                </div>
+              </label>
+            </div>
+            {cfg.mode === 'manual' && (
+              <div>
+                <div className='input-wrap'>
+                  <input placeholder='Search voices...' value={voiceQueryLocal[lang] || ''} onChange={(e) => setVoiceQueryLocal((m) => ({ ...m, [lang]: e.target.value }))} />
+                  {(voiceQueryLocal[lang] || '') ? <button type='button' className='clear-btn' onClick={() => setVoiceQueryLocal((m) => ({ ...m, [lang]: '' }))}>×</button> : null}
+                </div>
+                {voicesLoading && <p className='muted' style={{ marginTop: 8 }}>Loading voices...</p>}
+                {voicesError && <p className='warn' style={{ marginTop: 8 }}>{voicesError}</p>}
+                <div style={{ maxHeight: 220, overflow: 'auto', marginTop: 8, display: 'flex', flexDirection: 'column', gap: 8 }}>
+                  {filtered.slice(0, 50).map((v) => (
+                    <div key={v.id} className={'choice-card' + (cfg.voiceId === v.id ? ' active' : '')} style={{ alignItems: 'center' }} onClick={() => setVoiceCfg(lang, { voiceId: v.id, voiceName: v.name })}>
+                      <input type='radio' name={`dub-voice-${lang}`} checked={cfg.voiceId === v.id} onChange={() => setVoiceCfg(lang, { voiceId: v.id, voiceName: v.name })} />
+                      <div className='choice-body' style={{ minWidth: 0 }}>
+                        <div className='choice-title'>{v.name}</div>
+                        <div className='choice-desc'>{[v.gender, v.age, v.accent].filter(Boolean).join(' · ') || v.description || 'Voice'}</div>
+                      </div>
+                      {v.preview_url ? <button type='button' className='btn ghost small' onClick={(e) => { e.stopPropagation(); onPlayPreview(v); }}>Preview</button> : null}
+                    </div>
+                  ))}
+                </div>
+                {selected && <p className='tiny' style={{ marginTop: 8 }}>Selected: <b>{selected.name}</b></p>}
+              </div>
+            )}
+          </div>
+        );
+      })}
+
+      <div className='field-grid' style={{ marginTop: 12 }}>
+        <div>
+          <label>Original audio</label>
+          <select value={dubOriginalAudio} onChange={(e) => setDubOriginalAudio(e.target.value)}>
+            <option value='keep'>Keep quietly in background (~12%)</option>
+            <option value='replace'>Replace original audio</option>
+          </select>
+        </div>
+        <div>
+          <label>Burn-in captions (target language)</label>
+          <select value={dubBurnCaptions ? 'yes' : 'no'} onChange={(e) => setDubBurnCaptions(e.target.value === 'yes')}>
+            <option value='no'>Off (default)</option>
+            <option value='yes'>On (burn subtitles into video)</option>
+          </select>
+        </div>
+      </div>
+
+      <div style={{ marginTop: 12, padding: 10, background: '#0b0b0d', border: '1px solid #2a2a2f', borderRadius: 10 }}>
+        <div className='tiny'>Estimated characters (all selected languages): <b style={{ color: overPlan ? '#f6c36a' : '#ddd' }}>{totalChars.toLocaleString()}</b></div>
+        <div className='tiny' style={{ marginTop: 4 }}>Estimate is approximate (translation may be slightly longer). Caching avoids re-spending for identical segments.</div>
+        {overPlan && <div className='warn' style={{ marginTop: 8, marginBottom: 0 }}>This may exceed the ElevenLabs free plan limit (about 10,000 chars/month). Use a test dub or reduce languages.</div>}
+      </div>
+
+      <div style={{ marginTop: 12, padding: 10, background: '#111114', border: '1px solid #2a2a2f', borderRadius: 10 }}>
+        <div className='tiny' style={{ fontWeight: 700, marginBottom: 6 }}>Limitations</div>
+        <div className='tiny'>• One voice per language.</div>
+        <div className='tiny'>• No lip sync.</div>
+        <div className='tiny'>• Background sounds/music are kept only if “Keep original audio” is selected (at low volume).</div>
+        <div className='tiny'>• Long videos are processed in chunks and may take several minutes.</div>
+      </div>
+    </div>
   );
 }
 
@@ -1033,6 +1230,68 @@ function downloadBlob(name, content, type) {
   const a = document.createElement('a');
   a.href = url; a.download = name; document.body.appendChild(a); a.click(); a.remove();
   setTimeout(() => URL.revokeObjectURL(url), 1000);
+}
+
+function DubsTab({ dubEntries, project, onToast, onDeleteLang }) {
+  if (!dubEntries || dubEntries.length === 0) {
+    return <div className='empty'><div className='big'>🌍</div><h3>No dubs yet</h3><p>Choose <b>Dub full video</b> on the Ready screen, then run a test dub.</p></div>;
+  }
+  return (
+    <div style={{ display: 'flex', flexDirection: 'column', gap: 12 }}>
+      {dubEntries.map(([lang, r]) => <DubCard key={lang} lang={lang} r={r} onToast={onToast} onDeleteLang={onDeleteLang} />)}
+    </div>
+  );
+}
+
+function DubCard({ lang, r, onToast, onDeleteLang }) {
+  const [videoUrl, setVideoUrl] = useState('');
+  const [audioUrl, setAudioUrl] = useState('');
+  const [srtUrl, setSrtUrl] = useState('');
+  const [vttUrl, setVttUrl] = useState('');
+  useEffect(() => {
+    let off = false;
+    (async () => {
+      if (r?.video) { const u = await resolveOutputUrl(r.video); if (!off) setVideoUrl(u || ''); }
+      if (r?.audio) { const u = await resolveOutputUrl(r.audio, `dub_${lang}.m4a`); if (!off) setAudioUrl(u || ''); }
+      if (r?.srt) { const u = await resolveOutputUrl(r.srt, `dub_${lang}.srt`); if (!off) setSrtUrl(u || ''); }
+      if (r?.vtt) { const u = await resolveOutputUrl(r.vtt, `dub_${lang}.vtt`); if (!off) setVttUrl(u || ''); }
+    })();
+    return () => { off = true; };
+  }, [lang, r?.video, r?.audio, r?.srt, r?.vtt]);
+
+  const name = r?.languageName || DUB_LANG_OPTIONS.find(([c]) => c === lang)?.[1] || lang;
+  const status = r?.status || 'unknown';
+  return (
+    <div className='card' style={{ marginBottom: 0 }}>
+      <div style={{ display: 'flex', justifyContent: 'space-between', gap: 12, alignItems: 'flex-start', flexWrap: 'wrap' }}>
+        <div>
+          <div style={{ display: 'flex', gap: 8, alignItems: 'center', flexWrap: 'wrap' }}>
+            <h3 style={{ margin: 0, fontSize: 18 }}>{name} dub</h3>
+            <span className={'badge ' + (status === 'ready' ? 'done' : status)}>{status}</span>
+            {r?.testMode && <span className='pill'>Test (60s)</span>}
+            {r?.keptOriginalAudio ? <span className='pill'>Original audio kept</span> : <span className='pill'>Audio replaced</span>}
+          </div>
+          <div className='muted' style={{ marginTop: 6, display: 'flex', gap: 10, flexWrap: 'wrap' }}>
+            {r?.voiceName && <span>Voice: {r.voiceName}</span>}
+            {typeof r?.charsUsed === 'number' && <span>{Number(r.charsUsed).toLocaleString()} chars</span>}
+            {typeof r?.segments === 'number' && <span>{r.segments} segments</span>}
+            {r?.durationSeconds ? <span>{fmtDur(r.durationSeconds)}</span> : null}
+          </div>
+          {r?.voiceReason && <div className='tiny' style={{ marginTop: 6 }}>Voice pick: {r.voiceReason}</div>}
+        </div>
+        <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
+          {status === 'ready' && videoUrl && <a className='btn small' href={videoUrl} target='_blank' rel='noreferrer' style={{ textDecoration: 'none' }}>Download video</a>}
+          {status === 'ready' && audioUrl && <a className='btn ghost small' href={audioUrl} target='_blank' rel='noreferrer' style={{ textDecoration: 'none' }}>Download audio</a>}
+          {status === 'ready' && srtUrl && <a className='btn ghost small' href={srtUrl} target='_blank' rel='noreferrer' style={{ textDecoration: 'none' }}>Download SRT</a>}
+          {status === 'ready' && vttUrl && <a className='btn ghost small' href={vttUrl} target='_blank' rel='noreferrer' style={{ textDecoration: 'none' }}>Download VTT</a>}
+          <button className='btn ghost small' onClick={() => onDeleteLang(lang)}>Delete</button>
+        </div>
+      </div>
+      {r?.error && <div className='err' style={{ marginTop: 10 }}>{r.error}</div>}
+      {Array.isArray(r?.warnings) && r.warnings.length > 0 && <div className='warn' style={{ marginTop: 10 }}>{r.warnings.slice(0,3).join(' ')}</div>}
+      {status === 'ready' && videoUrl && <video className='clip-video' style={{ marginTop: 12 }} src={videoUrl} controls playsInline preload='metadata' />}
+    </div>
+  );
 }
 
 function TranscriptTab({ transcript, project }) {

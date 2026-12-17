@@ -3340,6 +3340,966 @@ def run_voiceover_only_main():
     patch('projects', 'id=eq.' + cfg['projectId'], {'status': 'done', 'error': warn})
 
 
+# ----------------------
+# Dub full video helpers
+# ----------------------
+
+DUB_LANG_NAMES = {
+    'en': 'English', 'ar': 'Arabic', 'es': 'Spanish', 'fr': 'French', 'pt': 'Portuguese',
+    'de': 'German', 'it': 'Italian', 'ru': 'Russian', 'hi': 'Hindi', 'tr': 'Turkish',
+    'id': 'Indonesian', 'ja': 'Japanese', 'ko': 'Korean', 'zh': 'Chinese', 'nl': 'Dutch',
+    'pl': 'Polish', 'sv': 'Swedish', 'uk': 'Ukrainian', 'vi': 'Vietnamese', 'th': 'Thai',
+    'sw': 'Swahili', 'ro': 'Romanian', 'el': 'Greek', 'cs': 'Czech', 'hu': 'Hungarian',
+    'he': 'Hebrew', 'fa': 'Persian', 'bn': 'Bengali', 'ta': 'Tamil', 'te': 'Telugu',
+    'ms': 'Malay', 'ur': 'Urdu', 'no': 'Norwegian', 'da': 'Danish', 'fi': 'Finnish',
+}
+DUB_ELEVEN_MODEL = 'eleven_multilingual_v2'
+
+
+def dub_lang_name(code):
+    c = normalize_lang_code(code) or str(code or '').lower().strip()
+    return DUB_LANG_NAMES.get(c, c.upper() or 'Unknown')
+
+
+def _srt_ts(seconds):
+    t = max(0.0, float(seconds or 0.0))
+    h = int(t // 3600); m = int((t % 3600) // 60); s = int(t % 60)
+    ms = int(round((t - int(t)) * 1000))
+    if ms >= 1000: ms = 999
+    return f"{h:02d}:{m:02d}:{s:02d},{ms:03d}"
+
+
+def _vtt_ts(seconds):
+    t = max(0.0, float(seconds or 0.0))
+    h = int(t // 3600); m = int((t % 3600) // 60); s = int(t % 60)
+    ms = int(round((t - int(t)) * 1000))
+    if ms >= 1000: ms = 999
+    return f"{h:02d}:{m:02d}:{s:02d}.{ms:03d}"
+
+
+def build_srt(segs):
+    lines = []
+    n = 0
+    for seg in (segs or []):
+        txt = str((seg or {}).get('t') or '').strip()
+        if not txt: continue
+        n += 1
+        st = float(seg.get('s') or 0); en = float(seg.get('e') or st + 1)
+        if en <= st: en = st + 0.5
+        lines.append(str(n))
+        lines.append(f"{_srt_ts(st)} --> {_srt_ts(en)}")
+        lines.append(txt)
+        lines.append('')
+    return '\n'.join(lines).strip() + '\n'
+
+
+def build_vtt(segs):
+    lines = ['WEBVTT', '']
+    for seg in (segs or []):
+        txt = str((seg or {}).get('t') or '').strip()
+        if not txt: continue
+        st = float(seg.get('s') or 0); en = float(seg.get('e') or st + 1)
+        if en <= st: en = st + 0.5
+        lines.append(f"{_vtt_ts(st)} --> {_vtt_ts(en)}")
+        lines.append(txt)
+        lines.append('')
+    return '\n'.join(lines).strip() + '\n'
+
+
+def merge_short_dub_segments(segs, min_dur=1.2, max_chars=220):
+    """Merge very short segments into natural sentences while preserving timing bounds."""
+    out = []
+    buf = None
+    for seg in (segs or []):
+        txt = str((seg or {}).get('t') or '').strip()
+        if not txt: continue
+        st = float(seg.get('s') or 0); en = float(seg.get('e') or st)
+        if en <= st: en = st + 0.4
+        cur = {'s': st, 'e': en, 't': txt}
+        if buf is None:
+            buf = cur
+            continue
+        buf_dur = float(buf['e']) - float(buf['s'])
+        buf_txt = str(buf['t'])
+        ends_sentence = bool(re.search(r'[\.!\?…]["\')\]]?\s*$', buf_txt))
+        too_short = buf_dur < min_dur or len(buf_txt) < 18
+        can_merge = (len(buf_txt) + 1 + len(txt) <= max_chars) and ((buf['e'] - buf['s']) + (en - st) <= 14.0)
+        if (too_short or not ends_sentence) and can_merge:
+            # merge if close enough or short
+            gap = st - float(buf['e'])
+            if too_short or gap < 1.5 or (not ends_sentence and gap < 3.0):
+                buf = {'s': float(buf['s']), 'e': max(float(buf['e']), en), 't': (buf_txt.rstrip() + ' ' + txt.lstrip()).strip()}
+                continue
+        out.append(buf)
+        buf = cur
+    if buf: out.append(buf)
+    # second pass: merge tiny leftovers
+    merged = []
+    i = 0
+    while i < len(out):
+        cur = dict(out[i])
+        while (float(cur['e']) - float(cur['s']) < 0.9 or len(cur['t']) < 10) and i + 1 < len(out):
+            nxt = out[i+1]
+            if len(cur['t']) + 1 + len(nxt['t']) > max_chars: break
+            cur = {'s': float(cur['s']), 'e': float(nxt['e']), 't': (cur['t'].rstrip() + ' ' + str(nxt['t']).lstrip()).strip()}
+            i += 1
+        merged.append(cur)
+        i += 1
+    return merged
+
+
+def estimate_dub_chars(segs):
+    # rough estimate: translated text length is often similar/slightly longer
+    total = 0
+    for seg in (segs or []):
+        txt = str((seg or {}).get('t') or '').strip()
+        if not txt: continue
+        # add 15% expansion margin for translation
+        total += int(math.ceil(len(txt) * 1.15))
+    return total
+
+
+def translate_dub_segments(segs, target_lang_code, source_lang=None):
+    """Translate segments to target language in batches. Returns list of {s,e,t}."""
+    target_name = dub_lang_name(target_lang_code)
+    src_name = dub_lang_name(source_lang) if source_lang else 'the source language'
+    out = []
+    items = []
+    for i, seg in enumerate(segs or []):
+        txt = str((seg or {}).get('t') or '').strip()
+        if not txt:
+            continue
+        items.append({'i': i, 's': float(seg.get('s') or 0), 'e': float(seg.get('e') or 0), 't': txt})
+
+    batch = []
+    batch_chars = 0
+    def flush(batch_items):
+        if not batch_items:
+            return []
+        src_lines = NL.join([f"[{it['i']}] {it['t']}" for it in batch_items])
+        prompt = (
+            f"Translate these subtitle lines from {src_name} to {target_name}. "
+            f"Keep the same meaning, names, numbers, and tone. Keep each line natural spoken language for voiceover. "
+            f"Do not add explanations. Return JSON {{\"lines\":[{{\"i\":<number>,\"t\":\"<translation>\"}}]}} with the same i values."
+            + NL + src_lines
+        )
+        res = llm(
+            prompt,
+            system='You translate video subtitles for dubbing. Preserve meaning and names. Reply with ONLY valid JSON.',
+            tag='dub-translate',
+            temperature=0.1,
+            json_mode=True,
+        )
+        got = {}
+        for ln in (((res or {}).get('lines') or []) if isinstance(res, dict) else []):
+            if isinstance(ln, dict):
+                try:
+                    got[int(ln.get('i'))] = str(ln.get('t') or '').strip()
+                except Exception:
+                    pass
+        translated = []
+        for it in batch_items:
+            txt = got.get(it['i']) or it['t']
+            translated.append({'s': it['s'], 'e': it['e'], 't': txt, '_src': it['t']})
+        return translated
+
+    for it in items:
+        batch.append(it)
+        batch_chars += len(it['t'])
+        if len(batch) >= 30 or batch_chars >= 3500:
+            out.extend(flush(batch))
+            batch = []
+            batch_chars = 0
+    if batch:
+        out.extend(flush(batch))
+    return out
+
+
+def shorten_for_dub(text, target_lang_code, max_chars):
+    target_name = dub_lang_name(target_lang_code)
+    prompt = (
+        f"Shorten this {target_name} voiceover line to at most {max_chars} characters while keeping the same meaning and names. "
+        f"Return JSON {{\"t\":\"...\"}} only." + NL + str(text or '')
+    )
+    try:
+        res = llm(prompt, system='You shorten dubbing lines. Reply with ONLY valid JSON.', tag='dub-shorten', temperature=0.2, json_mode=True)
+        t = str((res or {}).get('t') or '').strip()
+        if t:
+            return t[:max_chars].strip()
+    except Exception as e:
+        log('dub shorten failed: ' + safe_msg(e))
+    # fallback naive shorten
+    t = str(text or '').strip()
+    if len(t) <= max_chars:
+        return t
+    cut = t[:max(1, max_chars - 1)].rstrip()
+    sp = cut.rfind(' ')
+    if sp > 20:
+        cut = cut[:sp]
+    return cut.rstrip(' ,.;:') + '…'
+
+
+def _dub_cache_key(voice_id, text, model_id, settings):
+    raw = json.dumps({'v': voice_id, 't': text, 'm': model_id, 's': settings}, ensure_ascii=False, sort_keys=True)
+    return hashlib.sha256(raw.encode('utf-8')).hexdigest()
+
+
+def _dub_cache_path(key):
+    d = Path('.dub_cache')
+    d.mkdir(parents=True, exist_ok=True)
+    return d / f'{key}.mp3'
+
+
+def _cached_tts_get(key):
+    p = _dub_cache_path(key)
+    if p.exists() and p.stat().st_size > 1000:
+        try:
+            return p.read_bytes()
+        except Exception:
+            return None
+    return None
+
+
+def _cached_tts_put(key, data):
+    try:
+        p = _dub_cache_path(key)
+        p.write_bytes(data)
+    except Exception:
+        pass
+
+
+def elevenlabs_tts_bytes(text, voice_id, model_id=DUB_ELEVEN_MODEL, timeout=120):
+    key = elevenlabs_key()
+    if not key:
+        raise RuntimeError('Missing ELEVENLABS_API_KEY')
+    url = f"https://api.elevenlabs.io/v1/text-to-speech/{voice_id}"
+    headers = {
+        'xi-api-key': key,
+        'Accept': 'audio/mpeg',
+        'Content-Type': 'application/json',
+    }
+    payload = {
+        'text': text,
+        'model_id': model_id,
+    }
+    r = requests.post(url, headers=headers, json=payload, timeout=timeout)
+    if r.status_code in (401, 402, 403):
+        err = RuntimeError(f'ElevenLabs TTS {r.status_code}: {r.text[:300]}')
+        err.status = r.status_code
+        raise err
+    if r.status_code == 429:
+        err = RuntimeError('ElevenLabs rate limited (429)')
+        err.status = 429
+        raise err
+    if not r.ok:
+        raise RuntimeError(f'ElevenLabs TTS {r.status_code}: {r.text[:300]}')
+    return r.content
+
+
+def synthesize_dub_segment(text, voice_id, model_id=DUB_ELEVEN_MODEL, max_retries=5):
+    settings = {'model': model_id}
+    key = _dub_cache_key(voice_id, text, model_id, settings)
+    cached = _cached_tts_get(key)
+    if cached:
+        return cached, True
+    delay = 2.0
+    last = None
+    for attempt in range(max_retries):
+        try:
+            audio = elevenlabs_tts_bytes(text, voice_id, model_id=model_id)
+            if audio and len(audio) > 1000:
+                _cached_tts_put(key, audio)
+                return audio, False
+            last = RuntimeError('Empty TTS audio')
+        except Exception as e:
+            last = e
+            status = getattr(e, 'status', None)
+            msg = safe_msg(e).lower()
+            if status in (401, 402, 403):
+                raise
+            if status == 429 or '429' in msg or 'rate' in msg:
+                log(f'dub tts rate limited, waiting {delay:.1f}s')
+                sleep(delay)
+                delay = min(30.0, delay * 1.8)
+                continue
+            sleep(min(8.0, delay))
+            delay = min(20.0, delay * 1.5)
+    raise RuntimeError('TTS failed after retries: ' + safe_msg(last))
+
+
+def _audio_duration_seconds(path):
+    try:
+        code, out, err = run_cmd([ffprobe_bin(), '-v', 'error', '-show_entries', 'format=duration', '-of', 'default=noprint_wrappers=1:nokey=1', path])
+        if code == 0:
+            v = (out or '').strip().splitlines()[-1].strip()
+            if v:
+                d = float(v)
+                if d > 0: return d
+    except Exception:
+        pass
+    return 0.0
+
+
+def fit_audio_to_duration_dub(src_path, dst_path, target_seconds, allow_stretch=True):
+    """Time-stretch audio to target duration if needed. Returns (ok, final_duration, stretched)."""
+    dur = _audio_duration_seconds(src_path)
+    target = max(0.2, float(target_seconds or 0.2))
+    if dur <= 0:
+        shutil.copyfile(src_path, dst_path)
+        return False, 0.0, False
+    ratio = dur / target  # >1 means audio is longer than slot
+    # if close enough, just pad/trim
+    if 0.95 <= ratio <= 1.08:
+        code, _, err = run_cmd([ffmpeg_bin(), '-y', '-i', src_path, '-t', f'{target:.3f}', '-af', 'apad', '-ar', '44100', '-ac', '2', dst_path], capture=True)
+        return code == 0, min(dur, target), False
+    if allow_stretch and 0.85 <= ratio <= 1.25:
+        # atempo supports 0.5-2.0
+        tempo = ratio
+        tempo = max(0.5, min(2.0, tempo))
+        code, _, err = run_cmd([ffmpeg_bin(), '-y', '-i', src_path, '-filter:a', f'atempo={tempo:.5f},apad', '-t', f'{target:.3f}', '-ar', '44100', '-ac', '2', dst_path], capture=True)
+        if code == 0 and os.path.exists(dst_path):
+            return True, target, True
+    # too far off: trim or pad without ugly stretch
+    if ratio < 0.85:
+        # shorter than slot: just pad
+        code, _, _ = run_cmd([ffmpeg_bin(), '-y', '-i', src_path, '-af', 'apad', '-t', f'{target:.3f}', '-ar', '44100', '-ac', '2', dst_path], capture=True)
+        return code == 0, dur, False
+    # longer than slot and outside stretch range: trim (caller may decide to shorten text)
+    code, _, _ = run_cmd([ffmpeg_bin(), '-y', '-i', src_path, '-t', f'{target:.3f}', '-ar', '44100', '-ac', '2', dst_path], capture=True)
+    return code == 0, target, False
+
+
+
+def _read_audio_mono(path, sr=44100):
+    import numpy as np
+    import soundfile as sf
+    data, file_sr = sf.read(path, dtype='float32', always_2d=True)
+    if data.size == 0:
+        return np.zeros((0,), dtype=np.float32)
+    mono = data.mean(axis=1).astype(np.float32)
+    if int(file_sr) != int(sr):
+        n_out = int(round(len(mono) * (float(sr) / float(file_sr))))
+        if n_out <= 0:
+            return np.zeros((0,), dtype=np.float32)
+        x_old = np.linspace(0.0, 1.0, num=len(mono), endpoint=False)
+        x_new = np.linspace(0.0, 1.0, num=n_out, endpoint=False)
+        mono = np.interp(x_new, x_old, mono).astype(np.float32)
+    return mono
+
+
+def build_dub_track(pieces, total_duration, sr=44100):
+    """Build one mono WAV track by placing pieces at start times."""
+    import numpy as np
+    import soundfile as sf
+    total_samples = max(1, int(math.ceil(float(total_duration) * sr)))
+    out = np.zeros((total_samples,), dtype=np.float32)
+    for p in (pieces or []):
+        pathp = p.get('path')
+        start = float(p.get('start') or 0.0)
+        if not pathp or not os.path.exists(pathp):
+            continue
+        try:
+            audio = _read_audio_mono(pathp, sr=sr)
+        except Exception as e:
+            log('dub: failed reading piece ' + safe_msg(e))
+            continue
+        if audio.size == 0:
+            continue
+        start_i = max(0, int(round(start * sr)))
+        end_i = start_i + len(audio)
+        if start_i >= total_samples:
+            continue
+        if end_i > total_samples:
+            audio = audio[:total_samples - start_i]
+            end_i = total_samples
+        out[start_i:end_i] = np.clip(out[start_i:end_i] + audio, -1.0, 1.0)
+    out_path = 'dub_track.wav'
+    sf.write(out_path, out, sr, subtype='PCM_16')
+    return out_path
+
+
+def _resolve_dub_voice(target_lang_code, dub_cfg, source_lang=None):
+    voices_cfg = (dub_cfg.get('voices') or {}) if isinstance(dub_cfg, dict) else {}
+    vcfg = voices_cfg.get(target_lang_code) or {}
+    mode = str(vcfg.get('mode') or 'auto').strip().lower()
+    requested_id = str(vcfg.get('voiceId') or '').strip()
+    requested_name = str(vcfg.get('voiceName') or '').strip()
+    if mode == 'manual' and requested_id:
+        return requested_id, requested_name or requested_id, 'Manual voice selection.', []
+
+    try:
+        voices = elevenlabs_fetch_voices()
+    except Exception as e:
+        return '', '', 'Could not load voices: ' + safe_msg(e), []
+    if not voices:
+        return '', '', 'No ElevenLabs voices available.', []
+
+    allowed = []
+    for v in voices:
+        if not _voice_allowed_for_app(v):
+            continue
+        vid = str(v.get('voice_id') or '').strip()
+        if not vid:
+            continue
+        labels = v.get('labels') or {}
+        allowed.append({
+            'id': vid,
+            'name': str(v.get('name') or ''),
+            'category': str(v.get('category') or ''),
+            'labels': {k: str(labels.get(k) or '') for k in ['accent', 'gender', 'age', 'use_case', 'language'] if labels.get(k)},
+        })
+        if len(allowed) >= 60:
+            break
+    lang_name = dub_lang_name(target_lang_code).lower()
+    lang_code = normalize_lang_code(target_lang_code) or target_lang_code
+    def score_voice(v):
+        s = 0
+        blob = json.dumps(v, ensure_ascii=False).lower()
+        if lang_name and lang_name in blob: s += 5
+        if lang_code and (lang_code.lower() in blob): s += 4
+        if v.get('category') == 'premade': s += 1
+        return -s
+    allowed_sorted = sorted(allowed, key=score_voice)
+    pick = allowed_sorted[0] if allowed_sorted else None
+    try:
+        prompt = (
+            f"Choose the best ElevenLabs voice for a full-video dub in {lang_name} ({lang_code}). "
+            f"The source language is {dub_lang_name(source_lang) if source_lang else 'unknown'}. "
+            f"Pick one voice id from this JSON list. Prefer a natural voice that fits general narration and the target language/accent when possible. "
+            f"Return JSON {{\"voice_id\":\"...\",\"reason\":\"short reason\"}}.\n" + json.dumps(allowed_sorted[:40], ensure_ascii=False)
+        )
+        res = llm(prompt, system='You select a TTS voice. Reply with ONLY valid JSON.', tag='dub-voice-pick', temperature=0.2, json_mode=True)
+        vid = str((res or {}).get('voice_id') or '').strip()
+        reason = str((res or {}).get('reason') or '').strip()
+        by_id = {v['id']: v for v in allowed_sorted}
+        if vid and vid in by_id:
+            return vid, by_id[vid].get('name') or vid, reason or 'Auto-selected for target language.', []
+        if pick:
+            return pick['id'], pick.get('name') or pick['id'], 'Auto-selected default voice (LLM pick unavailable).', []
+    except Exception as e:
+        if pick:
+            return pick['id'], pick.get('name') or pick['id'], 'Auto-selected default voice (AI pick failed).', []
+    if pick:
+        return pick['id'], pick.get('name') or pick['id'], 'Auto-selected default voice.', []
+    return '', '', 'No suitable voice found.', []
+
+
+def _make_dub_output_ref(local_path, storage_path):
+    size = os.path.getsize(local_path) if os.path.exists(local_path) else 0
+    ext = Path(local_path).suffix.lower().lstrip('.')
+    if ext == 'mp4':
+        content_type = 'video/mp4'
+    elif ext == 'm4a':
+        content_type = 'audio/mp4'
+    elif ext == 'srt':
+        content_type = 'application/x-subrip'
+    elif ext == 'vtt':
+        content_type = 'text/vtt'
+    else:
+        content_type = 'application/octet-stream'
+    if size > 45 * 1024 * 1024:
+        blob = upload_to_blob(local_path, storage_path, content_type=content_type)
+        return {'storage': 'blob', 'url': blob.get('url'), 'pathname': blob.get('pathname') or storage_path, 'size': size, 'contentType': content_type}
+    with open(local_path, 'rb') as f:
+        up = requests.post(
+            cfg['supabaseUrl'] + '/storage/v1/object/clips/' + storage_path,
+            headers={
+                'apikey': cfg['supabaseKey'],
+                'Authorization': 'Bearer ' + cfg['jwt'],
+                'Content-Type': content_type,
+                'x-upsert': 'true',
+            },
+            data=f,
+            timeout=300,
+        )
+    if not up.ok:
+        if up.status_code in (400, 413) or 'too large' in (up.text or '').lower() or 'payload' in (up.text or '').lower():
+            blob = upload_to_blob(local_path, storage_path, content_type=content_type)
+            return {'storage': 'blob', 'url': blob.get('url'), 'pathname': blob.get('pathname') or storage_path, 'size': size, 'contentType': content_type}
+        raise RuntimeError('Upload ' + str(up.status_code) + ': ' + (up.text or '')[:200])
+    return {'storage': 'supabase', 'path': storage_path, 'size': size, 'contentType': content_type}
+
+
+def _persist_dub_results(dub_results, dub_cfg=None):
+    try:
+        proj_rows = rest('projects?id=eq.' + cfg['projectId'] + '&select=options&limit=1', 'GET')
+        cur_opts = {}
+        if isinstance(proj_rows, list) and proj_rows and isinstance(proj_rows[0].get('options'), dict):
+            cur_opts = dict(proj_rows[0].get('options') or {})
+        d = dict(cur_opts.get('dub') or {})
+        if isinstance(dub_cfg, dict):
+            d.update({k: v for k, v in dub_cfg.items() if k != 'results'})
+        d['results'] = dub_results
+        d['updatedAt'] = int(time.time())
+        cur_opts['dub'] = d
+        patch('projects', 'id=eq.' + cfg['projectId'], {'options': cur_opts})
+    except Exception as e:
+        log('failed to persist dub results: ' + safe_msg(e))
+
+
+def _dub_collect_source_segments():
+    # reuse transcript from DB or source
+    existing_transcript = None
+    try:
+        rows = rest('transcripts?project_id=eq.' + cfg['projectId'] + '&select=id,language,words,segments,full_text&limit=1', 'GET')
+        if rows and isinstance(rows, list) and rows:
+            existing_transcript = rows[0]
+    except Exception as e:
+        log('dub transcript lookup failed: ' + safe_msg(e))
+
+    source_blob_url = cfg.get('sourceBlobUrl') or cfg.get('sourceUrl') or ''
+    step(2, 'Downloading stored source', 'downloading')
+    source_file = download_source_to_local(source_blob_url, 'source.mp4') if source_blob_url else None
+    if not source_file or not os.path.exists(source_file):
+        picked = pick_source_file()
+        if not picked:
+            raise RuntimeError('Downloaded file missing')
+        source_file = picked
+    dur = get_duration(source_file)
+    if not dur:
+        raise RuntimeError('Could not read this video file')
+    try:
+        patch('projects', 'id=eq.' + cfg['projectId'], {'duration_seconds': dur})
+    except Exception:
+        pass
+
+    # handle 60 min trim (same rule as generate_main)
+    trimmed_note = None
+    if dur > 3600:
+        step(8, 'Trimming to first 60 minutes', 'downloading')
+        ext = Path(source_file).suffix.lstrip('.') or 'mp4'
+        trimmed = 'trimmed.' + ext
+        trimmed_ok = False
+        try:
+            ff(['-y', '-i', source_file, '-t', '3600', '-c', 'copy', trimmed], check=True)
+            trimmed_ok = os.path.exists(trimmed) and os.path.getsize(trimmed) > 0
+        except Exception:
+            trimmed_ok = False
+        if not trimmed_ok:
+            try:
+                if os.path.exists(trimmed): os.remove(trimmed)
+            except Exception:
+                pass
+            ff(['-y', '-i', source_file, '-t', '3600', '-c:v', 'libx264', '-preset', 'superfast', '-crf', '23', '-c:a', 'aac', '-b:a', '128k', trimmed], check=True)
+            trimmed_ok = os.path.exists(trimmed) and os.path.getsize(trimmed) > 0
+        if not trimmed_ok:
+            raise RuntimeError('Could not trim video to 60 minutes')
+        try: os.remove(source_file)
+        except Exception: pass
+        os.rename(trimmed, 'source.' + ext)
+        source_file = pick_source_file() or ('source.' + ext)
+        dur = get_duration(source_file) or 3600.0
+        trimmed_note = 'Only the first 60 minutes were processed.'
+
+    words = []
+    segs = []
+    language = None
+    full_text = ''
+    if existing_transcript:
+        step(12, 'Reusing saved transcript', 'transcribing')
+        language = existing_transcript.get('language')
+        seg_rows_existing = existing_transcript.get('segments') or []
+        for s in seg_rows_existing:
+            segs.append({'s': float(s.get('s', s.get('start', 0)) or 0), 'e': float(s.get('e', s.get('end', 0)) or 0), 't': str(s.get('t', s.get('text', '')) or '').strip()})
+        words = existing_transcript.get('words') or []
+        full_text = existing_transcript.get('full_text') or ' '.join(s['t'] for s in segs)
+        norm_words = []
+        for w in words:
+            norm_words.append({'w': w.get('w', w.get('word', '')), 's': float(w.get('s', w.get('start', 0)) or 0), 'e': float(w.get('e', w.get('end', 0)) or 0)})
+        words = norm_words
+        if not segs:
+            raise RuntimeError('Saved transcript is empty. Please retry fetch/generate.')
+    else:
+        step(10, 'Extracting audio', 'transcribing')
+        ff(['-y', '-i', source_file, '-vn', '-ac', '1', '-ar', '16000', '-b:a', '32k', '-f', 'segment', '-segment_time', '1200', '-reset_timestamps', '1', 'aud_%03d.mp3'], check=True)
+        parts = sorted([p.name for p in Path('.').iterdir() if p.name.startswith('aud_') and p.suffix == '.mp3'])
+        if not parts:
+            raise RuntimeError('This video has no audio track')
+        from concurrent.futures import ThreadPoolExecutor, as_completed
+        results_by_i = {}
+        def transcribe_one(i_part):
+            i, part = i_part
+            step(12 + int(20 * i / max(1, len(parts))), f'Transcribing ({i+1}/{len(parts)})', 'transcribing')
+            return i, groq_transcribe(part, i * 1200, language=None)
+        with ThreadPoolExecutor(max_workers=2) as ex:
+            futures = {ex.submit(transcribe_one, (i, part)): i for i, part in enumerate(parts)}
+            for fut in as_completed(futures):
+                i, t_res = fut.result(); results_by_i[i] = t_res
+        for i in sorted(results_by_i.keys()):
+            t_res = results_by_i[i]
+            for w in (t_res.get('words') or []): words.append(w)
+            for sg in (t_res.get('segs') or []): segs.append(sg)
+            if not language: language = normalize_lang_code(t_res.get('language')) or t_res.get('language')
+        if not segs:
+            raise RuntimeError('No speech found in this video')
+        full_text = ' '.join(s['t'] for s in segs)
+        seg_rows = [{'start': s['s'], 'end': s['e'], 'text': s['t'], 's': s['s'], 'e': s['e'], 't': s['t']} for s in segs]
+        delete_rows('transcripts', 'project_id=eq.' + cfg['projectId'])
+        insert('transcripts', {'project_id': cfg['projectId'], 'language': language, 'words': words, 'segments': seg_rows, 'full_text': full_text})
+
+    # normalize segs
+    norm = []
+    for s in segs:
+        txt = str(s.get('t') or '').strip()
+        if not txt: continue
+        st = float(s.get('s') or 0); en = float(s.get('e') or 0)
+        if en <= st: en = st + 0.3
+        norm.append({'s': st, 'e': en, 't': txt})
+    norm.sort(key=lambda x: x['s'])
+    return source_file, dur, norm, (normalize_lang_code(language) or language), trimmed_note
+
+
+def run_dub_main():
+    options = cfg.get('options') if isinstance(cfg.get('options'), dict) else {}
+    dub_cfg = options.get('dub') if isinstance(options.get('dub'), dict) else {}
+    target_langs = []
+    seen = set()
+    for x in (dub_cfg.get('targetLangs') or []):
+        c = normalize_lang_code(x) or str(x or '').strip().lower()
+        if c and c not in seen:
+            seen.add(c); target_langs.append(c)
+        if len(target_langs) >= 3:
+            break
+    if not target_langs:
+        raise RuntimeError('Choose at least one target language for dubbing.')
+
+    test_mode = bool(dub_cfg.get('testMode', True))
+    max_seconds = 60.0 if test_mode else None
+    original_audio = str(dub_cfg.get('originalAudio') or 'keep').strip().lower()  # keep|replace
+    keep_original = original_audio != 'replace'
+    burn_captions = bool(dub_cfg.get('burnCaptions'))
+    out_formats = (dub_cfg.get('outputFormats') or ['16:9'])
+    if not isinstance(out_formats, list) or not out_formats: out_formats = ['16:9']
+    # dub uses source aspect; we don't reframe. But keep format field for UI consistency.
+
+    if not elevenlabs_key():
+        raise RuntimeError('Missing ELEVENLABS_API_KEY in Vercel environment variables.')
+
+    source_file, dur, segs, source_lang, trimmed_note = _dub_collect_source_segments()
+    if not segs:
+        raise RuntimeError('No transcript segments found for dubbing.')
+
+    # limit segments for test mode
+    work_segs = []
+    limit_end = min(dur, max_seconds) if max_seconds else dur
+    for s in segs:
+        if float(s['s']) >= limit_end: break
+        ss = float(s['s']); ee = min(float(s['e']), limit_end)
+        if ee - ss < 0.05: continue
+        work_segs.append({'s': ss, 'e': ee, 't': s['t']})
+    if not work_segs:
+        raise RuntimeError('No transcript segments found in the selected range.')
+    work_segs = merge_short_dub_segments(work_segs)
+
+    # Estimate chars and warn
+    est_chars = estimate_dub_chars(work_segs) * len(target_langs)
+    log(f'dub estimate chars={est_chars} (langs={len(target_langs)} test={test_mode})')
+    if est_chars > 10000:
+        log('WARNING: estimated characters exceed common free-plan limits (10k).')
+    # persist estimate
+    dub_results = (dub_cfg.get('results') or {}) if isinstance(dub_cfg.get('results'), dict) else {}
+    for lang in target_langs:
+        prev = dub_results.get(lang) if isinstance(dub_results.get(lang), dict) else {}
+        dub_results[lang] = {**prev, 'status': 'queued', 'estimatedChars': estimate_dub_chars(work_segs), 'testMode': test_mode}
+    _persist_dub_results(dub_results, {**dub_cfg, 'estimatedCharsTotal': est_chars, 'testMode': test_mode})
+
+    # Prepare source clip for test mode (fast path)
+    render_source = source_file
+    render_dur = limit_end
+    if test_mode:
+        step(30, 'Preparing 60-second test clip', 'rendering')
+        test_src = 'dub_source_test.mp4'
+        # copy first 60s (or up to limit_end) - re-encode audio/video minimally? copy is fine.
+        ff(['-y', '-i', source_file, '-t', f'{limit_end:.3f}', '-c', 'copy', '-movflags', '+faststart', test_src], check=False)
+        if not os.path.exists(test_src) or os.path.getsize(test_src) == 0:
+            ff(['-y', '-i', source_file, '-t', f'{limit_end:.3f}', '-c:v', 'libx264', '-preset', 'superfast', '-crf', '23', '-c:a', 'aac', '-b:a', '128k', '-movflags', '+faststart', test_src], check=True)
+        render_source = test_src
+        render_dur = get_duration(render_source) or limit_end
+
+    # process each language
+    total_langs = len(target_langs)
+    for li, lang in enumerate(target_langs):
+        lang_name = dub_lang_name(lang)
+        base_prog = 35 + int(55 * li / max(1, total_langs))
+        step(base_prog, f'Translating to {lang_name} ({li+1}/{total_langs})', 'analyzing')
+        try:
+            translated = translate_dub_segments(work_segs, lang, source_lang=source_lang)
+        except Exception as e:
+            dub_results[lang] = {'status': 'failed', 'error': safe_msg(e)[:400], 'testMode': test_mode}
+            _persist_dub_results(dub_results, dub_cfg)
+            continue
+        if not translated:
+            dub_results[lang] = {'status': 'failed', 'error': 'Translation returned no segments.', 'testMode': test_mode}
+            _persist_dub_results(dub_results, dub_cfg)
+            continue
+        # keep timings bounded to test window
+        for s in translated:
+            s['s'] = max(0.0, float(s.get('s') or 0))
+            s['e'] = min(float(render_dur), float(s.get('e') or s['s'] + 0.5))
+            if s['e'] <= s['s']: s['e'] = min(float(render_dur), s['s'] + 0.4)
+        translated = [s for s in translated if str(s.get('t') or '').strip() and s['e'] > s['s']]
+        translated = merge_short_dub_segments(translated)
+
+        # resolve voice
+        voice_id, voice_name, voice_reason, _vw = _resolve_dub_voice(lang, dub_cfg, source_lang=source_lang)
+        if not voice_id:
+            dub_results[lang] = {'status': 'failed', 'error': voice_reason or 'No voice available.', 'testMode': test_mode}
+            _persist_dub_results(dub_results, dub_cfg)
+            continue
+
+        # synthesize per segment (parallel, 3-4 at a time)
+        step(base_prog + 2, f'Generating {lang_name} voice ({li+1}/{total_langs})', 'rendering')
+        pieces = []
+        total_chars = 0
+        cache_hits = 0
+        warnings = []
+        from concurrent.futures import ThreadPoolExecutor, as_completed
+
+        def synth_one(idx_seg):
+            idx, seg = idx_seg
+            text = str(seg.get('t') or '').strip()
+            audio_bytes, cached = synthesize_dub_segment(text, voice_id, model_id=DUB_ELEVEN_MODEL)
+            return idx, seg, text, audio_bytes, cached
+
+        # First pass: synthesize all
+        seg_results = {}
+        max_workers = 4
+        # chunk by chunk for progress
+        batch_size = 12
+        for bstart in range(0, len(translated), batch_size):
+            batch = list(enumerate(translated[bstart:bstart+batch_size], start=bstart))
+            with ThreadPoolExecutor(max_workers=max_workers) as ex:
+                futs = {ex.submit(synth_one, item): item[0] for item in batch}
+                for fut in as_completed(futs):
+                    idx = futs[fut]
+                    try:
+                        idx, seg, text, audio_bytes, cached = fut.result()
+                        seg_results[idx] = {'seg': seg, 'text': text, 'audio': audio_bytes, 'cached': cached}
+                    except Exception as e:
+                        # try one-by-one fallback for this segment
+                        try:
+                            idx2 = idx
+                            seg2 = translated[idx2]
+                            text2 = str(seg2.get('t') or '').strip()
+                            audio_bytes2, cached2 = synthesize_dub_segment(text2, voice_id, model_id=DUB_ELEVEN_MODEL)
+                            seg_results[idx2] = {'seg': seg2, 'text': text2, 'audio': audio_bytes2, 'cached': cached2}
+                        except Exception as e2:
+                            warnings.append(f'Segment {idx+1} failed: {safe_msg(e2)[:180]}')
+            done = min(len(translated), bstart + batch_size)
+            pct = base_prog + 2 + int(35 * done / max(1, len(translated)))
+            step(min(95, pct), f'Dubbing {lang_name}: {done}/{len(translated)} segments', 'rendering')
+            _persist_dub_results(dub_results, dub_cfg)
+
+        # Fit/shorten per segment and place on timeline
+        # compute available slot: can borrow silence gap after it
+        tmp_dir = Path(f'dub_tmp_{lang}')
+        if tmp_dir.exists(): shutil.rmtree(tmp_dir, ignore_errors=True)
+        tmp_dir.mkdir(parents=True, exist_ok=True)
+        pieces_for_track = []
+        final_subs = []
+        for idx in range(len(translated)):
+            r = seg_results.get(idx)
+            if not r: continue
+            seg = r['seg']
+            text = r['text']
+            audio_bytes = r['audio']
+            if r.get('cached'): cache_hits += 1
+            total_chars += len(text)
+            start_t = float(seg['s'])
+            end_t = float(seg['e'])
+            # borrow gap after: up to next segment start (or render_dur)
+            next_start = float(translated[idx+1]['s']) if idx + 1 < len(translated) else float(render_dur)
+            slot_end = max(end_t, min(float(render_dur), next_start - 0.05))
+            slot_dur = max(0.3, slot_end - start_t)
+
+            src_mp3 = tmp_dir / f'seg_{idx:04d}.mp3'
+            fit_mp3 = tmp_dir / f'seg_{idx:04d}_fit.wav'
+            src_mp3.write_bytes(audio_bytes)
+            nat_dur = _audio_duration_seconds(str(src_mp3))
+            # if too long for slot, try shorten+resynth once
+            if nat_dur > slot_dur * 1.25 and len(text) > 20:
+                # estimate max chars by ratio
+                ratio = slot_dur / max(0.2, nat_dur)
+                max_chars = max(18, int(len(text) * ratio * 0.95))
+                shorter = shorten_for_dub(text, lang, max_chars)
+                if shorter and shorter != text:
+                    try:
+                        audio2, cached2 = synthesize_dub_segment(shorter, voice_id, model_id=DUB_ELEVEN_MODEL)
+                        src_mp3.write_bytes(audio2)
+                        if cached2: cache_hits += 1
+                        total_chars += len(shorter)
+                        text = shorter
+                        nat_dur = _audio_duration_seconds(str(src_mp3))
+                    except Exception as e:
+                        warnings.append(f'Shorten/resynth failed seg {idx+1}: {safe_msg(e)[:120]}')
+
+            # fit: stretch within 0.85x-1.25x, else trim/pad
+            fit_ok = False
+            if nat_dur > 0:
+                ratio = nat_dur / max(0.2, slot_dur)
+                if ratio > 1.25:
+                    # try stretch at max 1.25 (speed up audio => shorter) then trim
+                    tempo = min(1.25, ratio)
+                    # atempo changes speed: tempo 1.25 makes it faster (shorter)
+                    cmd = [ffmpeg_bin(), '-y', '-i', str(src_mp3), '-filter:a', f'atempo={tempo:.5f},apad', '-t', f'{slot_dur:.3f}', '-ar', '44100', '-ac', '1', str(fit_mp3)]
+                    run_cmd(cmd, capture=True)
+                    fit_ok = os.path.exists(str(fit_mp3)) and os.path.getsize(str(fit_mp3)) > 0
+                elif ratio < 0.85:
+                    # slower? (audio shorter than slot) - pad only
+                    run_cmd([ffmpeg_bin(), '-y', '-i', str(src_mp3), '-af', 'apad', '-t', f'{slot_dur:.3f}', '-ar', '44100', '-ac', '1', str(fit_mp3)], capture=True)
+                    fit_ok = os.path.exists(str(fit_mp3)) and os.path.getsize(str(fit_mp3)) > 0
+                else:
+                    tempo = max(0.85, min(1.25, ratio))
+                    cmd = [ffmpeg_bin(), '-y', '-i', str(src_mp3), '-filter:a', f'atempo={tempo:.5f},apad', '-t', f'{slot_dur:.3f}', '-ar', '44100', '-ac', '1', str(fit_mp3)]
+                    run_cmd(cmd, capture=True)
+                    fit_ok = os.path.exists(str(fit_mp3)) and os.path.getsize(str(fit_mp3)) > 0
+            if not fit_ok:
+                # last resort: just convert
+                run_cmd([ffmpeg_bin(), '-y', '-i', str(src_mp3), '-t', f'{slot_dur:.3f}', '-ar', '44100', '-ac', '1', str(fit_mp3)], capture=True)
+                fit_ok = os.path.exists(str(fit_mp3)) and os.path.getsize(str(fit_mp3)) > 0
+            if fit_ok:
+                pieces_for_track.append({'path': str(fit_mp3), 'start': start_t})
+                final_subs.append({'s': start_t, 'e': min(float(render_dur), start_t + max(0.3, min(slot_dur, _audio_duration_seconds(str(fit_mp3)) or slot_dur))), 't': text})
+
+        if not pieces_for_track:
+            dub_results[lang] = {'status': 'failed', 'error': 'No dubbed audio segments were generated.', 'testMode': test_mode, 'voiceId': voice_id, 'voiceName': voice_name}
+            _persist_dub_results(dub_results, dub_cfg)
+            continue
+
+        step(base_prog + 40, f'Building {lang_name} audio track', 'rendering')
+        track_wav = build_dub_track(pieces_for_track, render_dur, sr=44100)
+        track_m4a = f'dub_{lang}.m4a'
+        ff(['-y', '-i', track_wav, '-c:a', 'aac', '-b:a', '128k', track_m4a], check=True)
+
+        # mix with original audio if requested
+        final_audio = track_m4a
+        mixed_m4a = f'dub_{lang}_mix.m4a'
+        if keep_original:
+            # keep original quietly in background at about 12%
+            # need original audio from source
+            cmd = [ffmpeg_bin(), '-y', '-i', render_source, '-i', track_m4a,
+                   '-filter_complex', '[0:a]volume=0.12[a0];[1:a]volume=1.0[a1];[a0][a1]amix=inputs=2:duration=first:normalize=0[aout]',
+                   '-map', '[aout]', '-c:a', 'aac', '-b:a', '128k', mixed_m4a]
+            code, _, err = run_cmd(cmd, capture=True)
+            if code == 0 and os.path.exists(mixed_m4a) and os.path.getsize(mixed_m4a) > 0:
+                final_audio = mixed_m4a
+            else:
+                warnings.append('Could not mix original audio; used dubbed audio only.')
+                final_audio = track_m4a
+        else:
+            final_audio = track_m4a
+
+        # create final video: copy video stream, encode only new audio
+        step(base_prog + 45, f'Rendering {lang_name} video', 'rendering')
+        out_mp4 = f'dub_{lang}.mp4'
+        # Burn captions if requested (simple drawtext not possible without font setup; use subtitles filter via srt)
+        srt_path = f'dub_{lang}.srt'
+        vtt_path = f'dub_{lang}.vtt'
+        Path(srt_path).write_text(build_srt(final_subs), encoding='utf-8')
+        Path(vtt_path).write_text(build_vtt(final_subs), encoding='utf-8')
+
+        if burn_captions:
+            # burn subs (requires re-encode video) - warn in UI but support
+            # use subtitles filter; need escaped path
+            sub_arg = srt_path.replace('\\', '\\\\').replace(':', '\\:').replace("'", "\\'")
+            vf = f"subtitles='{sub_arg}'"
+            cmd = [ffmpeg_bin(), '-y', '-i', render_source, '-i', final_audio, '-vf', vf,
+                   '-map', '0:v:0', '-map', '1:a:0', '-c:v', 'libx264', '-preset', 'superfast', '-crf', '23',
+                   '-c:a', 'aac', '-b:a', '128k', '-shortest', '-movflags', '+faststart', out_mp4]
+        else:
+            cmd = [ffmpeg_bin(), '-y', '-i', render_source, '-i', final_audio,
+                   '-map', '0:v:0', '-map', '1:a:0', '-c:v', 'copy',
+                   '-c:a', 'aac', '-b:a', '128k', '-shortest', '-movflags', '+faststart', out_mp4]
+        code, _, err = run_cmd(cmd, capture=True)
+        if code != 0 or not os.path.exists(out_mp4) or os.path.getsize(out_mp4) == 0:
+            # fallback: re-encode video if copy failed
+            if not burn_captions:
+                cmd2 = [ffmpeg_bin(), '-y', '-i', render_source, '-i', final_audio,
+                        '-map', '0:v:0', '-map', '1:a:0', '-c:v', 'libx264', '-preset', 'superfast', '-crf', '23',
+                        '-c:a', 'aac', '-b:a', '128k', '-shortest', '-movflags', '+faststart', out_mp4]
+                code2, _, err2 = run_cmd(cmd2, capture=True)
+                if code2 != 0 or not os.path.exists(out_mp4):
+                    dub_results[lang] = {'status': 'failed', 'error': 'Render failed: ' + safe_msg(err2 or err)[-300], 'testMode': test_mode, 'voiceId': voice_id, 'voiceName': voice_name}
+                    _persist_dub_results(dub_results, dub_cfg)
+                    continue
+            else:
+                dub_results[lang] = {'status': 'failed', 'error': 'Render failed: ' + safe_msg(err)[-300], 'testMode': test_mode, 'voiceId': voice_id, 'voiceName': voice_name}
+                _persist_dub_results(dub_results, dub_cfg)
+                continue
+
+        # upload outputs
+        step(base_prog + 50, f'Uploading {lang_name} dub', 'rendering')
+        base = f"{cfg['userId']}/{cfg['projectId']}/dub_{lang}{'_test' if test_mode else ''}"
+        try:
+            video_ref = _make_dub_output_ref(out_mp4, base + '.mp4')
+            audio_ref = _make_dub_output_ref(track_m4a, base + '.m4a')
+            srt_ref = _make_dub_output_ref(srt_path, base + '.srt')
+            vtt_ref = _make_dub_output_ref(vtt_path, base + '.vtt')
+        except Exception as e:
+            dub_results[lang] = {'status': 'failed', 'error': 'Upload failed: ' + safe_msg(e)[:300], 'testMode': test_mode, 'voiceId': voice_id, 'voiceName': voice_name}
+            _persist_dub_results(dub_results, dub_cfg)
+            continue
+
+        # save ai_logs char count
+        try:
+            insert('ai_logs', {
+                'project_id': cfg['projectId'],
+                'model': 'elevenlabs/dub',
+                'prompt_tokens': int(total_chars),
+                'completion_tokens': int(len(final_subs)),
+                'success': True,
+                'error': (f"lang={lang} chars={total_chars} cache_hits={cache_hits} segments={len(final_subs)} test={test_mode} voice={voice_name}")[:280],
+            })
+        except Exception:
+            pass
+
+        dub_results[lang] = {
+            'status': 'ready',
+            'lang': lang,
+            'languageName': lang_name,
+            'voiceId': voice_id,
+            'voiceName': voice_name,
+            'voiceReason': voice_reason,
+            'charsUsed': int(total_chars),
+            'cacheHits': int(cache_hits),
+            'segments': len(final_subs),
+            'estimatedChars': estimate_dub_chars(work_segs),
+            'testMode': test_mode,
+            'keptOriginalAudio': keep_original,
+            'burnedCaptions': burn_captions,
+            'durationSeconds': float(render_dur),
+            'warnings': warnings[:20],
+            'video': video_ref,
+            'audio': audio_ref,
+            'srt': srt_ref,
+            'vtt': vtt_ref,
+            'updatedAt': int(time.time()),
+        }
+        _persist_dub_results(dub_results, dub_cfg)
+        log(f'dub ready lang={lang} chars={total_chars} hits={cache_hits} segments={len(final_subs)}')
+
+    # finalize
+    ready_langs = [l for l, r in dub_results.items() if isinstance(r, dict) and r.get('status') == 'ready']
+    failed_langs = [l for l, r in dub_results.items() if isinstance(r, dict) and r.get('status') == 'failed']
+    warn = None
+    if trimmed_note:
+        warn = trimmed_note
+    if failed_langs:
+        msg = f"Some dubs failed: {', '.join(failed_langs)}."
+        warn = (warn + ' | ' + msg) if warn else msg
+    if not ready_langs:
+        err = 'No dubbed videos were ready.'
+        # include first failure reason
+        for l in failed_langs:
+            rr = dub_results.get(l) or {}
+            if rr.get('error'):
+                err += ' ' + str(rr.get('error'))[:300]
+                break
+        raise RuntimeError(err)
+    patch('jobs', 'id=eq.' + cfg['jobId'], {'status': 'done', 'progress': 100, 'stage': 'Done'})
+    patch('projects', 'id=eq.' + cfg['projectId'], {'status': 'done', 'error': warn})
+
+
 def generate_main():
     trimmed_note = None
     options = cfg.get('options') if isinstance(cfg.get('options'), dict) else {}
@@ -3348,6 +4308,12 @@ def generate_main():
     if options.get('voiceoverOnly'):
         step(2, 'Preparing voiceover rerun', 'rendering')
         run_voiceover_only_main()
+        return
+
+    # Dub full video mode
+    if str(options.get('outputType') or '').strip().lower() == 'dub':
+        step(2, 'Preparing dub', 'analyzing')
+        run_dub_main()
         return
 
     delete_rows('clips', 'project_id=eq.' + cfg['projectId'])

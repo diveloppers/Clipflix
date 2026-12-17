@@ -13,12 +13,13 @@ Turn long videos into viral vertical shorts. Runs entirely on Vercel + Supabase,
 - Copy language options: write titles/hooks/summary/post copy in the video language or in English. The on-video hook uses the same language as captions.
 - Uses AI to generate summary/chapters/topics and pick the best viral clip moments.
 - Supports an optional AI query (e.g. “Funny moments”, “Key lessons”) to guide clip selection and insights.
-- Output types: **Shorts** (multiple short clips) or **Long cut** (3-5 / 5-10 / 10-15 min). Long cut modes: **Best segment** (one continuous stretch, chapter/summary-guided with 2-pass selection) or **Highlights reel** (top moments stitched chronologically with 0.3s crossfades and remapped captions).
+- Output types: **Shorts** (multiple short clips), **Long cut** (10–15 min), or **Dub full video** (dub the whole video into other languages).
+- **Dub studio** (ElevenLabs): dub a full video into up to 3 target languages. Reuses saved transcript (transcribes first if missing), translates segments in LLM batches (DeepSeek first, then OpenRouter fallback) while keeping meaning/names/timing, merges short segments into natural sentences, synthesizes with ElevenLabs multilingual voices (3–4 parallel requests with retry/backoff), fits each segment to its time slot (can borrow the next silent gap, time-stretch 0.85x–1.25x, then auto-shortens/re-synthesizes if still too long), and builds one clean audio track on a silent timeline (numpy/soundfile). Original audio can be replaced or kept quietly in the background (~12%). Exports a dubbed MP4 (video copied, only audio re-encoded), plus separate `.m4a` audio, `.srt`, and `.vtt` subtitle files per language. Optional burn-in captions in the target language. Includes a **Test dub (first 60 seconds)** mode (default) and a character estimate/warning before full runs. Synthesized pieces are cached (voice+text+model+settings hash) so reruns don’t spend characters again; character usage is logged in AI logs.
 - Scores clips (hook, emotion, completeness, shareability), renders clips in selected formats (9:16, 1:1, 4:5, 16:9) with captions/hook overlay, and generates post copy. 16:9 is the natural default for long cuts.
 - Multilingual captions: bundled static fonts (Noto Sans, Noto Sans Arabic, Anton) with script-aware font selection (Latin/Arabic/Cyrillic/Hebrew/Devanagari/CJK/Thai/etc.), RTL shaping support checks, and a 1-second Arabic+Latin self-test before real renders. If captions cannot be rendered safely, clips still render without captions and the exact reason is shown in Activity.
 - Generates a thumbnail for each clip and supports sharing (Web Share API, with file share when supported).
 - Optional smart reframe (OpenCV face tracking) crops to follow the speaker for portrait/square formats; falls back to blurred background when no face is found.
-- Project/library management: delete projects, delete all failed projects, and free stored source space while keeping generated clips. Deleting projects also removes Blob-stored clip outputs.
+- Project/library management: delete projects, delete all failed projects, and free stored source space while keeping generated clips. Deleting projects also removes Blob-stored clip outputs (including dub outputs).
 
 ## How it works
 1. Add a video in the **New** tab (YouTube, Upload, or Link).
@@ -31,6 +32,7 @@ Turn long videos into viral vertical shorts. Runs entirely on Vercel + Supabase,
    - generates insights (summary/chapters/topics)
    - picks and scores clips with AI (guided by your AI query when provided); long cuts use best-segment or highlights-reel selection
    - renders clips for each selected format with caption self-test/font checks (smart reframe/blur for 9:16/1:1/4:5; trim+captions for 16:9)
+   - for **Dub full video** mode: translates transcript segments to each target language, generates ElevenLabs speech per segment (cached), fits timing, builds a dubbed audio track, renders a dubbed MP4 (video copied) plus `.m4a`/`.srt`/`.vtt` exports, and stores output refs in project options
    - uploads clips/thumbnails (Supabase Storage for normal outputs; Vercel Blob for outputs over 45 MB or when Supabase rejects large uploads)
 5. The project page shows clips, transcript, insights, and activity in realtime with specific progress and a time estimate while processing. The Transcript tab is searchable/timestamped and supports `.txt`/`.srt` export.
 6. Finished projects can be rerun with a new AI query; reruns reuse the stored source and transcript and only redo AI + rendering.
@@ -97,6 +99,7 @@ The script signs in to Supabase, downloads the video locally with yt-dlp, upload
 - For YouTube videos longer than 60 minutes, ClipFlix processes only the first 60 minutes.
 - Hobby sandbox limit is 45 minutes. Long cuts are limited to 3 outputs per run; the UI warns when a long-cut render may be too heavy. Prefer 1-2 formats for long cuts.
 - Clip outputs over 45 MB are uploaded to Vercel Blob (Supabase free storage rejects large files). The player/download/share UI and delete cleanup handle both Supabase and Blob outputs.
+- Dub studio is for videos you own. It uses one voice per language, has no lip sync, and only keeps background sounds when “Keep original audio” is selected (quiet background). Use the test dub (first 60s) to check voice/translation before a full run. ElevenLabs character usage depends on your plan.
 - Captions use bundled fonts and a render self-test; if a required script/font/render check fails, the clip is still rendered without captions and the reason is recorded in Activity.
 - Only process content you own or have permission to use.
 - After creating your account, disable public signups in Supabase (Authentication > Sign In / Providers).
