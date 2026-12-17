@@ -203,18 +203,35 @@ export async function POST(req) {
       console.warn('[start] No caption font files found in pipeline/fonts - captions will be disabled');
     }
     const snapshotId = (process.env.SANDBOX_SNAPSHOT_ID || '').trim();
-
-    const sandboxConfig = {
-      runtime: 'python3.13',
-      timeout: MAX_SANDBOX_TIMEOUT_MS,
-      resources: { vcpus: 4 },
+    const resumeSnapshotId = (requestedStage === 'fetch' && options?.fetchState?.snapshotId) ? String(options.fetchState.snapshotId) : '';
+    const makeSandboxConfig = (resumeId) => {
+      const c = {
+        runtime: 'python3.13',
+        timeout: MAX_SANDBOX_TIMEOUT_MS,
+        resources: { vcpus: 4 },
+      };
+      if (resumeId) c.source = { type: 'snapshot', snapshotId: resumeId };
+      else if (snapshotId) c.source = { type: 'snapshot', snapshotId };
+      return c;
     };
-    if (snapshotId) {
-      sandboxConfig.source = { type: 'snapshot', snapshotId };
+    let usedResumeSnapshotId = resumeSnapshotId;
+    let sandboxConfig = makeSandboxConfig(resumeSnapshotId || '');
+    console.log('[start] creating sandbox', JSON.stringify({ projectId, jobId: jobRowId, stage: requestedStage, requestedTimeoutMs: sandboxConfig.timeout, snapshot: resumeSnapshotId || snapshotId || null, resumeFetch: !!resumeSnapshotId }));
+    let sandbox;
+    try {
+      sandbox = await Sandbox.create(sandboxConfig);
+    } catch (createErr) {
+      if (!resumeSnapshotId) throw createErr;
+      console.log('[start] resume snapshot failed, starting fresh sandbox', JSON.stringify({ resumeSnapshotId, error: createErr?.message || String(createErr) }));
+      try {
+        const { data: freshOptsRow } = await sb.from('projects').select('options').eq('id', projectId).maybeSingle();
+        const curOpts = (freshOptsRow?.options && typeof freshOptsRow.options === 'object') ? { ...freshOptsRow.options } : {};
+        if (curOpts.fetchState) { const fs = { ...curOpts.fetchState }; delete fs.snapshotId; curOpts.fetchState = fs; await sb.from('projects').update({ options: curOpts }).eq('id', projectId); }
+      } catch { /* best effort */ }
+      usedResumeSnapshotId = '';
+      sandboxConfig = makeSandboxConfig('');
+      sandbox = await Sandbox.create(sandboxConfig);
     }
-
-    console.log('[start] creating sandbox', JSON.stringify({ projectId, jobId: jobRowId, stage: requestedStage, requestedTimeoutMs: sandboxConfig.timeout, snapshot: snapshotId || null }));
-    const sandbox = await Sandbox.create(sandboxConfig);
     if (Number(sandbox.timeout || 0) > 0 && Number(sandbox.timeout) < sandboxConfig.timeout) {
       const extra = Math.min(sandboxConfig.timeout - Number(sandbox.timeout), MAX_SANDBOX_TIMEOUT_MS);
       if (extra > 0) {
@@ -261,6 +278,8 @@ export async function POST(req) {
       sdkSandboxTimeoutMs: sandbox.timeout,
       sandboxCreatedAt: Math.floor(createdAt / 1000),
       sandboxStartedAt: Math.floor(sandboxStartedAt / 1000),
+      fetchResumeSnapshotId: usedResumeSnapshotId || '',
+      fetchResume: !!usedResumeSnapshotId,
       ytCookies: process.env.YT_COOKIES || '',
       ytdlpProxy: process.env.YTDLP_PROXY || '',
       blobToken: process.env.BLOB_READ_WRITE_TOKEN || '',
@@ -299,7 +318,7 @@ export async function POST(req) {
       'set -e',
       'export PYTHONUNBUFFERED=1',
       'python3 -c "import sys; assert sys.version_info >= (3, 10), \\"Sandbox Python 3.10+ required\\""',
-      snapshotId ? 'echo "using snapshot"; python3 -m pip install -q fonttools Pillow "vercel==0.13.6" >>/tmp/pip.log 2>&1' : 'python3 -m pip install --upgrade pip >/tmp/pip.log 2>&1 && python3 -m pip install -r requirements.txt >>/tmp/pip.log 2>&1',
+      (usedResumeSnapshotId || snapshotId) ? 'echo "using snapshot"; python3 -m pip install -q fonttools Pillow "vercel==0.13.6" >>/tmp/pip.log 2>&1' : 'python3 -m pip install --upgrade pip >/tmp/pip.log 2>&1 && python3 -m pip install -r requirements.txt >>/tmp/pip.log 2>&1',
       "python3 - <<'PY'",
       "import imageio_ffmpeg, json, os",
       "p=imageio_ffmpeg.get_ffmpeg_exe()",

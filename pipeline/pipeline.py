@@ -194,7 +194,15 @@ def get_duration(path):
     return 0.0
 
 def pick_source_file():
-    files = [p for p in Path('.').iterdir() if p.is_file() and p.name.startswith('source.')]
+    bad_suffixes = {'.part', '.ytdl', '.temp', '.tmp', '.json', '.jpg', '.jpeg', '.png', '.webp'}
+    files = []
+    for p in Path('.').iterdir():
+        if not p.is_file() or not p.name.startswith('source.'):
+            continue
+        name_low = p.name.lower()
+        if any(name_low.endswith(suf) for suf in bad_suffixes) or '.part-' in name_low:
+            continue
+        files.append(p)
     if not files:
         return None
     def score(p):
@@ -281,9 +289,9 @@ def _ensure_blob_token():
     return token
 
 
-def upload_to_blob(file_path, pathname, content_type='video/mp4'):
+def upload_to_blob(file_path, pathname, content_type='video/mp4', progress_cb=None):
     """Upload a local file to Vercel Blob using the official Python SDK (vercel.blob.sync).
-    Uses multipart upload for large files."""
+    Uses multipart upload with smaller parts and whole-upload retries for large files."""
     if sys.version_info < (3, 10):
         raise RuntimeError('Python 3.10+ is required for the Vercel Blob SDK (found ' + sys.version.split()[0] + ')')
     _ensure_blob_token()
@@ -295,10 +303,23 @@ def upload_to_blob(file_path, pathname, content_type='video/mp4'):
 
     access = 'public'
     ct = content_type or 'application/octet-stream'
-    multipart_threshold = 20 * 1024 * 1024  # 20MB
+    multipart_threshold = 5 * 1024 * 1024  # 5MB: use multipart for all real videos
 
-    if size > multipart_threshold:
-        part_size = 8 * 1024 * 1024  # >=5MiB required except last part
+    def _do_put():
+        with open(file_path, 'rb') as f:
+            data = f.read()
+        return blob.put_blob(
+            pathname,
+            data,
+            access=access,
+            content_type=ct,
+            add_random_suffix=True,
+            allow_overwrite=False,
+        )
+
+    def _do_multipart(attempt):
+        part_size = 5 * 1024 * 1024  # minimum allowed multipart size; safer under 60s request timeout
+        total_parts = max(1, math.ceil(size / part_size))
         with blob.multipart_upload_blob(
             pathname,
             access=access,
@@ -313,21 +334,32 @@ def upload_to_blob(file_path, pathname, content_type='video/mp4'):
                     if not chunk:
                         break
                     part_number += 1
-                    # last chunk may be smaller than 5MiB, which is allowed by SDK
                     upload.upload_part(chunk, content_length=len(chunk))
-                    log(f'uploaded blob part {part_number} ({len(chunk)} bytes)')
+                    log(f'uploaded blob part {part_number}/{total_parts} attempt={attempt} ({len(chunk)} bytes)')
+                    if progress_cb:
+                        try:
+                            progress_cb(part_number, total_parts, len(chunk))
+                        except Exception:
+                            pass
         result = upload.result
+        return result
+
+    result = None
+    if size > multipart_threshold:
+        last_err = None
+        for attempt in range(1, 4):
+            try:
+                result = _do_multipart(attempt)
+                break
+            except Exception as e:
+                last_err = e
+                log(f'blob multipart upload attempt {attempt} failed: ' + safe_msg(e))
+                if attempt < 3:
+                    time.sleep(2 * attempt)
+        if result is None:
+            raise last_err or RuntimeError('Blob multipart upload failed')
     else:
-        with open(file_path, 'rb') as f:
-            data = f.read()
-        result = blob.put_blob(
-            pathname,
-            data,
-            access=access,
-            content_type=ct,
-            add_random_suffix=True,
-            allow_overwrite=False,
-        )
+        result = _do_put()
 
     url = getattr(result, 'url', None) or (result.get('url') if isinstance(result, dict) else None)
     stored_pathname = getattr(result, 'pathname', None) or (result.get('pathname') if isinstance(result, dict) else None) or pathname
@@ -388,14 +420,15 @@ def setup_js_runtime():
     log('WARNING: no JS runtime found for yt-dlp')
     return {}
 
-def ydl_base_opts(height, js_runtimes, strategy=None):
+def ydl_base_opts(height, js_runtimes, strategy=None, progress_hook=None):
     strategy = strategy or {}
-    h = parse_height(height)
+    # Fetch never needs more than 1080p; cap even if the project asks for 1440p/4K.
+    h = min(parse_height(height), 1080)
     fmt = (
         f"bv*[height<={h}][ext=mp4]+ba[ext=m4a]/"
+        f"bv*[height<={h}]+ba/"
         f"b[height<={h}][ext=mp4]/"
-        f"bv*[height<={h}]+ba/b[height<={h}]/"
-        f"bv*+ba/b"
+        f"b[height<={h}]"
     )
     opts = {
         'format': fmt,
@@ -403,16 +436,23 @@ def ydl_base_opts(height, js_runtimes, strategy=None):
         'noplaylist': True,
         'quiet': False,
         'no_warnings': False,
-        'retries': 5,
-        'fragment_retries': 5,
+        'retries': 10,
+        'fragment_retries': 10,
         'extractor_retries': 3,
-        'concurrent_fragment_downloads': 1,
+        'file_access_retries': 3,
+        'concurrent_fragment_downloads': 8,
+        'continuedl': True,
+        'nopart': False,
+        'overwrites': False,
+        'http_chunk_size': 10 * 1024 * 1024,
         'js_runtimes': js_runtimes,
         'remote_components': ['ejs:github'],
         'merge_output_format': 'mp4',
         'ffmpeg_location': ffmpeg_bin(),
         'socket_timeout': 30,
     }
+    if progress_hook:
+        opts['progress_hooks'] = [progress_hook]
     client = strategy.get('client')
     if client and client != 'default':
         opts['extractor_args'] = {'youtube': {'player_client': [client]}}
@@ -485,10 +525,44 @@ def remux_if_needed(path):
     # keep original
     return str(p)
 
+def _download_progress_hook(state):
+    try:
+        now = time.time()
+        last = getattr(_download_progress_hook, '_last_ts', 0)
+        if state.get('status') == 'downloading':
+            if now - last < 3:
+                return
+            _download_progress_hook._last_ts = now
+            total = state.get('total_bytes') or state.get('total_bytes_estimate') or 0
+            done = state.get('downloaded_bytes') or 0
+            frag_idx = state.get('fragment_index')
+            frag_cnt = state.get('fragment_count')
+            if total and done:
+                pct = max(0.0, min(100.0, (done / total) * 100.0))
+                prog = int(5 + min(1.0, done / total) * 43)
+                msg = f'Downloading YouTube video ({pct:.0f}%)'
+            elif frag_idx and frag_cnt:
+                prog = int(5 + min(1.0, frag_idx / frag_cnt) * 43)
+                msg = f'Downloading YouTube video (fragment {frag_idx}/{frag_cnt})'
+            else:
+                prog = 25
+                msg = 'Downloading YouTube video'
+            log(f'yt-dlp progress: {msg} ({done} bytes)')
+            try:
+                patch('jobs', 'id=eq.' + cfg['jobId'], {'progress': prog, 'stage': msg, 'status': 'running'})
+                patch('projects', 'id=eq.' + cfg['projectId'], {'status': 'fetching'})
+            except Exception:
+                pass
+        elif state.get('status') == 'finished':
+            _download_progress_hook._last_ts = 0
+            log('yt-dlp finished downloading file')
+    except Exception:
+        pass
+
 def download_youtube():
     import yt_dlp
     js_runtimes = setup_js_runtime()
-    step(4, 'Reading video info', 'downloading')
+    step(4, 'Reading video info', 'fetching')
     meta = fetch_yt_meta(js_runtimes)
     meta_patch = {}
     if meta:
@@ -504,6 +578,15 @@ def download_youtube():
             patch('projects', 'id=eq.' + cfg['projectId'], meta_patch)
         except Exception as e:
             log('meta patch failed: ' + safe_msg(e))
+        try:
+            save_fetch_state({'metadata': {
+                'title': meta_patch.get('video_title') or meta_patch.get('title'),
+                'channel': meta_patch.get('channel'),
+                'duration': meta_patch.get('duration_seconds'),
+                'thumbnail': meta_patch.get('thumbnail_url'),
+            }})
+        except Exception:
+            pass
 
     meta_dur = float(meta.get('duration') or 0) if meta else 0
     if meta_dur > 3600:
@@ -527,9 +610,10 @@ def download_youtube():
     errors = []
     last_err = ''
     for i, strat in enumerate(strategies):
-        step(5 + min(10, i), f"Downloading YouTube video (attempt {i+1}/{len(strategies)}: {strat['name']})", 'downloading')
-        cleanup_source_files()
-        opts = ydl_base_opts(cfg.get('quality'), js_runtimes, strat)
+        step(5 + min(10, i), f"Downloading YouTube video (attempt {i+1}/{len(strategies)}: {strat['name']})", 'fetching')
+        # Keep existing complete files and .part fragments so retries/resumes
+        # continue from saved progress instead of starting over.
+        opts = ydl_base_opts(cfg.get('quality'), js_runtimes, strat, progress_hook=_download_progress_hook)
         try:
             with yt_dlp.YoutubeDL(opts) as ydl:
                 ydl.download([cfg['sourceUrl']])
@@ -3531,6 +3615,75 @@ def build_fallback_clips(dur, min_l, max_l, max_clips, source=None, segs=None, w
     note = 'Fallback used: ' + ('; '.join(note_parts) if note_parts else 'automatic selection')
     return cleaned, note
 
+def _latest_project_options():
+    try:
+        rows = rest('projects?id=eq.' + cfg['projectId'] + '&select=options&limit=1', 'GET')
+        if isinstance(rows, list) and rows:
+            opts = rows[0].get('options')
+            if isinstance(opts, dict):
+                return dict(opts)
+    except Exception as e:
+        log('read project options failed: ' + safe_msg(e))
+    return dict((cfg.get('options') or {}) if isinstance(cfg.get('options'), dict) else {})
+
+def get_fetch_state():
+    opts = _latest_project_options()
+    fs = opts.get('fetchState')
+    return dict(fs) if isinstance(fs, dict) else {}
+
+def save_fetch_state(patch_state):
+    opts = _latest_project_options()
+    fs = dict(opts.get('fetchState') or {}) if isinstance(opts.get('fetchState'), dict) else {}
+    fs.update(patch_state or {})
+    fs['updatedAt'] = round(time.time(), 3)
+    opts['fetchState'] = fs
+    try:
+        patch('projects', 'id=eq.' + cfg['projectId'], {'options': opts})
+    except Exception as e:
+        log('save fetch state failed: ' + safe_msg(e))
+    return fs
+
+def clear_fetch_snapshot():
+    opts = _latest_project_options()
+    fs = dict(opts.get('fetchState') or {}) if isinstance(opts.get('fetchState'), dict) else {}
+    if fs.get('snapshotId'):
+        fs.pop('snapshotId', None)
+        fs.pop('snapshotReason', None)
+        opts['fetchState'] = fs
+        try:
+            patch('projects', 'id=eq.' + cfg['projectId'], {'options': opts})
+        except Exception as e:
+            log('clear fetch snapshot failed: ' + safe_msg(e))
+
+def request_fetch_snapshot(reason='fetch_failed'):
+    global SHUTTING_DOWN
+    if not cfg.get('sandboxId') or not cfg.get('appUrl') or not cfg.get('jobId'):
+        return False
+    try:
+        save_fetch_state({'lastResumeReason': reason})
+    except Exception:
+        pass
+    # Snapshot creation stops this sandbox. Mark shutdown first so the SIGTERM
+    # handler does not overwrite the saved error/diagnostics.
+    SHUTTING_DOWN = True
+    try:
+        log_sandbox('snapshot_requested', f'reason={reason}')
+        r = requests.post(
+            cfg.get('appUrl', '') + '/api/snapshot',
+            headers={'Content-Type': 'application/json', 'Authorization': 'Bearer ' + cfg['jwt']},
+            json={'sandboxId': cfg.get('sandboxId'), 'projectId': cfg.get('projectId'), 'jobId': cfg.get('jobId'), 'reason': reason},
+            timeout=300,
+        )
+        log(f'snapshot response status={r.status_code} body={safe_msg(r.text)[:300]}')
+        if r.ok:
+            return True
+        SHUTTING_DOWN = False
+        return False
+    except Exception as e:
+        log('snapshot request failed: ' + safe_msg(e))
+        SHUTTING_DOWN = False
+        return False
+
 def fetch_main():
     # Stage 1: fetch/check source and store in Blob.
     source_type = cfg.get('sourceType')
@@ -3548,6 +3701,17 @@ def fetch_main():
     def mark_fetched(patch_body):
         body = {'status': 'fetched', 'error': None}
         body.update(patch_body or {})
+        # Mark fetch done and drop the resume snapshot pointer.
+        try:
+            opts = _latest_project_options()
+            fs = dict(opts.get('fetchState') or {}) if isinstance(opts.get('fetchState'), dict) else {}
+            fs.update({'stage': 'done', 'updatedAt': round(time.time(), 3)})
+            fs.pop('snapshotId', None)
+            fs.pop('snapshotReason', None)
+            opts['fetchState'] = fs
+            body['options'] = opts
+        except Exception as e:
+            log('mark_fetched options save failed: ' + safe_msg(e))
         patch('projects', 'id=eq.' + project_id, body)
         patch('jobs', 'id=eq.' + cfg['jobId'], {'status': 'done', 'progress': 100, 'stage': 'Ready'})
 
@@ -3580,20 +3744,40 @@ def fetch_main():
         return
 
     if source_type == 'url':
-        set_fetching(5, 'Downloading video link')
-        source_file = download_source_to_local(source_url, 'source.mp4')
-        if not source_file or not os.path.exists(source_file):
-            picked = pick_source_file()
-            if not picked:
-                raise RuntimeError('Could not download the video link')
-            source_file = picked
+        fs = get_fetch_state()
+        if fs.get('stage') == 'uploaded' and fs.get('blobUrl'):
+            set_fetching(95, 'Ready (resumed)')
+            mark_fetched({
+                'source_blob_url': fs.get('blobUrl'), 'source_size': fs.get('size'),
+                'duration_seconds': fs.get('duration'), 'source_width': fs.get('width'), 'source_height': fs.get('height'),
+            })
+            return
+        source_file = None
+        if fs.get('stage') in ('downloaded', 'probed'):
+            source_file = pick_source_file()
+            if source_file and os.path.exists(source_file) and os.path.getsize(source_file) > 0:
+                log('resuming fetch: using already downloaded link source ' + source_file)
+        if not source_file:
+            set_fetching(5, 'Downloading video link')
+            source_file = download_source_to_local(source_url, 'source.mp4')
+            if not source_file or not os.path.exists(source_file):
+                picked = pick_source_file()
+                if not picked:
+                    raise RuntimeError('Could not download the video link')
+                source_file = picked
+            save_fetch_state({'stage': 'downloaded', 'localFile': source_file, 'size': os.path.getsize(source_file)})
         set_fetching(35, 'Reading video info')
         meta = probe_video(source_file)
         size = os.path.getsize(source_file)
         ext = Path(source_file).suffix.lstrip('.') or 'mp4'
         ct = 'video/mp4' if ext == 'mp4' else ('video/webm' if ext == 'webm' else 'video/quicktime' if ext in ('mov', 'm4v') else 'video/mp4')
-        set_fetching(50, 'Storing source video')
-        up = upload_to_blob(source_file, f"sources/{cfg['userId']}/{cfg['projectId']}/source.{ext}", ct)
+        save_fetch_state({'stage': 'probed', 'size': size, 'duration': meta.get('duration'), 'width': meta.get('width'), 'height': meta.get('height')})
+        def _prog(part, total, _n):
+            set_fetching(65 + int(25 * part / max(1, total)), f'Storing source video ({part}/{total} parts)')
+        set_fetching(65, 'Storing source video')
+        up = upload_to_blob(source_file, f"sources/{cfg['userId']}/{cfg['projectId']}/source.{ext}", ct, progress_cb=_prog)
+        save_fetch_state({'stage': 'uploaded', 'blobUrl': up['url'], 'pathname': up.get('pathname'), 'size': size,
+                          'duration': meta.get('duration'), 'width': meta.get('width'), 'height': meta.get('height')})
         patch_body = {
             'source_blob_url': up['url'],
             'source_size': size,
@@ -3609,31 +3793,58 @@ def fetch_main():
 
     if source_type == 'youtube':
         set_fetching(2, 'Preparing YouTube download')
+        fs = get_fetch_state()
+        if fs.get('stage') == 'uploaded' and fs.get('blobUrl'):
+            log('resuming fetch: source already uploaded, finishing fetch stage')
+            set_fetching(95, 'Ready (resumed)')
+            mark_fetched({
+                'source_blob_url': fs.get('blobUrl'), 'source_size': fs.get('size'),
+                'duration_seconds': fs.get('duration'), 'source_width': fs.get('width'), 'source_height': fs.get('height'),
+            })
+            return
+        source_file = None
+        if fs.get('stage') in ('downloaded', 'probed'):
+            source_file = pick_source_file()
+            if source_file and os.path.exists(source_file) and os.path.getsize(source_file) > 0:
+                log('resuming fetch: using already downloaded source ' + source_file + ' (' + str(os.path.getsize(source_file)) + ' bytes)')
+                set_fetching(55, 'Resuming after download')
+            else:
+                source_file = None
         t_fetch_dl = time.time()
-        try:
-            source_file = download_youtube()
-        except Exception as e:
-            msg = 'Could not download this YouTube video in the cloud. Use "Download on my phone" below, then open the project from the link the script prints.'
-            err = RuntimeError(msg)
-            err.detail = safe_msg(getattr(e, 'detail', '') or str(e))[:500]
-            err.full_detail = safe_msg(getattr(e, 'full_detail', '') or str(e))[:800]
-            raise err
-        TIMINGS['fetch_download_ms'] = int((time.time() - t_fetch_dl) * 1000)
-        if not source_file or not os.path.exists(source_file):
-            picked = pick_source_file()
-            if not picked:
-                raise RuntimeError('Could not download this YouTube video in the cloud. Use "Download on my phone" below, then open the project from the link the script prints.')
-            source_file = picked
+        if not source_file:
+            try:
+                source_file = download_youtube()
+            except Exception as e:
+                msg = 'Could not download this YouTube video in the cloud. Use "Download on my phone" below, then open the project from the link the script prints.'
+                err = RuntimeError(msg)
+                err.detail = safe_msg(getattr(e, 'detail', '') or str(e))[:500]
+                err.full_detail = safe_msg(getattr(e, 'full_detail', '') or str(e))[:800]
+                raise err
+            TIMINGS['fetch_download_ms'] = int((time.time() - t_fetch_dl) * 1000)
+            if not source_file or not os.path.exists(source_file):
+                picked = pick_source_file()
+                if not picked:
+                    raise RuntimeError('Could not download this YouTube video in the cloud. Use "Download on my phone" below, then open the project from the link the script prints.')
+                source_file = picked
+            save_fetch_state({'stage': 'downloaded', 'localFile': source_file, 'size': os.path.getsize(source_file)})
+        else:
+            TIMINGS['fetch_download_ms'] = 0
+            TIMINGS['fetch_download_resumed'] = True
         set_fetching(55, 'Reading video info')
         meta = probe_video(source_file)
         size = os.path.getsize(source_file)
         ext = Path(source_file).suffix.lstrip('.') or 'mp4'
         ct = 'video/mp4' if ext == 'mp4' else ('video/webm' if ext == 'webm' else 'video/mp4')
+        save_fetch_state({'stage': 'probed', 'size': size, 'duration': meta.get('duration'), 'width': meta.get('width'), 'height': meta.get('height')})
+        def _prog(part, total, _n):
+            set_fetching(65 + int(25 * part / max(1, total)), f'Storing source video ({part}/{total} parts)')
         set_fetching(65, 'Storing source video')
         t_fetch_up = time.time()
-        up = upload_to_blob(source_file, f"sources/{cfg['userId']}/{cfg['projectId']}/source.{ext}", ct)
+        up = upload_to_blob(source_file, f"sources/{cfg['userId']}/{cfg['projectId']}/source.{ext}", ct, progress_cb=_prog)
         TIMINGS['fetch_upload_ms'] = int((time.time() - t_fetch_up) * 1000)
         push_timings()
+        save_fetch_state({'stage': 'uploaded', 'blobUrl': up['url'], 'pathname': up.get('pathname'), 'size': size,
+                          'duration': meta.get('duration'), 'width': meta.get('width'), 'height': meta.get('height')})
         patch_body = {
             'source_blob_url': up['url'],
             'source_size': size,
@@ -8075,7 +8286,15 @@ if __name__ == '__main__':
         full = msg + ((' | detail: ' + detail) if detail else '')
         log('FATAL: ' + full)
         _fail_run(full)
+        try:
+            if str(cfg.get('jobType') or '') == 'fetch' or str(cfg.get('stage') or '') == 'fetch':
+                request_fetch_snapshot('fetch_error')
+        except Exception as snap_err:
+            log('fetch snapshot attempt failed: ' + safe_msg(snap_err))
     finally:
         HEARTBEAT_STOP.set()
-        stop_sandbox(exit_reason)
+        if not SHUTTING_DOWN:
+            stop_sandbox(exit_reason)
+        else:
+            log_sandbox('shutdown_no_stop', f'reason={exit_reason} already_shutting_down=true')
         time.sleep(0.5)
