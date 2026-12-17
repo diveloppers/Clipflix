@@ -143,6 +143,23 @@ def main():
         pipeline.download_youtube, pipeline.upload_to_blob, pipeline.probe_video = old_download, old_upload, old_probe
         os.chdir(old_cwd)
 
+    # 5) Self-stop SIGTERM must not overwrite the real result/error.
+    failed_calls = []
+    old_fail, old_exit = pipeline._fail_run, pipeline.os._exit
+    try:
+        pipeline._fail_run = lambda msg: failed_calls.append(msg)
+        pipeline.os._exit = lambda code: (_ for _ in ()).throw(SystemExit(code))
+        pipeline.SHUTTING_DOWN = True
+        try:
+            pipeline._handle_signal(15, None)
+        except SystemExit as se:
+            assert se.code == 0, se.code
+        assert failed_calls == [], failed_calls
+        print('PASS self-stop SIGTERM does not overwrite DB with failure')
+    finally:
+        pipeline._fail_run, pipeline.os._exit = old_fail, old_exit
+        pipeline.SHUTTING_DOWN = False
+
     print('ALL FETCH RESILIENCE TESTS PASSED')
 
 

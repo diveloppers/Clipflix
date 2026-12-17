@@ -8249,7 +8249,7 @@ def _handle_signal(signum, _frame):
         who = 'sandbox_timeout'
     else:
         who = 'external_signal'
-    full = f'Run stopped by signal {signum}'
+    full = 'The cloud worker was stopped before it finished. Tap Retry to continue.'
     diag = (
         f'who={who} signal={signum} sandbox_id={info.get("sandbox_id")} '
         f'timeout_ms={info.get("timeout_ms")} elapsed_s={info.get("elapsed_s")} '
