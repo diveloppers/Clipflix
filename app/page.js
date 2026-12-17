@@ -3,7 +3,8 @@
 import { useEffect, useState, useCallback, useRef } from 'react';
 import Link from 'next/link';
 import { supabase } from '../lib/supabase';
-import { getStorageUsage, uploadSourceParts, SOURCE_PART_BYTES, STORAGE_LIMIT_BYTES } from '../lib/storage';
+import { getStorageUsage, uploadSourceParts, SOURCE_PART_BYTES, STORAGE_LIMIT_BYTES, STORAGE_WARN_BYTES } from '../lib/storage';
+import { getOrphanObjects, removeOrphanObjects } from '../lib/storageDelete';
 import { THEMES, DEFAULT_THEME, getStoredTheme, applyTheme, THEME_KEY } from '../lib/theme';
 import { VoicePickerSheet } from './components/VoicePicker';
 import { CaptionFontPreviewBlock } from './components/CaptionPreview';
@@ -12,6 +13,8 @@ import { PREMADE_VOICES, mergeVoices, getCachedVoiceList, fetchVoicesWithRetry, 
 import { useBackLayer, backOne, pushSameLayerState } from '../lib/back';
 import { AppShell } from './components/AppShell';
 import { PageHeader, StatCard, SectionHead, DemoTag, ProgressBar } from './components/ui';
+import { ConfirmSheet } from './components/ConfirmSheet';
+import { StorageMeter } from './components/StorageMeter';
 
 function fmtDur(s) {
   const n = Math.max(0, Math.round(Number(s) || 0));
@@ -29,6 +32,16 @@ function fmtBytes(n) {
   if (v < 1024 * 1024) return (v / 1024).toFixed(1) + ' KB';
   if (v < 1024 * 1024 * 1024) return (v / (1024 * 1024)).toFixed(1) + ' MB';
   return (v / (1024 * 1024 * 1024)).toFixed(2) + ' GB';
+}
+
+function normalizeOutputSize(ref) {
+  if (!ref) return 0;
+  if (typeof ref === 'string') return 0;
+  if (typeof ref === 'object') {
+    if (Number(ref.size)) return Number(ref.size);
+    if (Array.isArray(ref.parts)) return ref.parts.reduce((n, p) => n + Number(p?.size || 0), 0);
+  }
+  return 0;
 }
 
 function publicClipUrl(path) {
@@ -69,7 +82,7 @@ function friendlyErr(raw) {
   if (lower.includes('groq') && lower.includes('401')) return 'Transcription key is invalid. Check GROQ_API_KEY.';
   if (lower.includes('youtube blocked')) return 'YouTube blocked the cloud download. Use “Download on my phone” instead.';
   if (lower.includes('not signed in')) return 'Your session expired. Please sign in again.';
-  if (lower.includes('not enough storage')) return 'There is not enough storage to save this video. Free space in your Library and try again.';
+  if (lower.includes('not enough storage')) return 'There is not enough storage to save this video. Use Clean up storage or Free space in Library and try again.';
   if (lower.includes('could not check storage')) return 'Could not check storage right now. Please try again.';
   if (lower.includes('old source') || lower.includes('suspended blob')) return 'This old source was stored in the suspended Blob store, please upload it again.';
   if (lower.includes('another job is already running')) return 'Another job is already running. Wait for it to finish, then retry.';
@@ -225,7 +238,11 @@ async function authedPost(url, body) {
     body: JSON.stringify(body || {}),
   });
   const j = await r.json().catch(() => ({}));
-  if (!r.ok) throw new Error(j.error || 'Request failed (' + r.status + ')');
+  if (!r.ok) {
+    const err = new Error(j.error || 'Request failed (' + r.status + ')');
+    err.data = j;
+    throw err;
+  }
   return j;
 }
 function Dashboard() {
@@ -237,6 +254,8 @@ function Dashboard() {
   const [email, setEmail] = useState(null);
   const [confirm, setConfirm] = useState(null); // {type, project}
   const [busyAction, setBusyAction] = useState(false);
+  const [confirmError, setConfirmError] = useState('');
+  const [cleanup, setCleanup] = useState(null);
   const { items: toasts, push: toast } = useToasts();
 
   useBackLayer(tab !== 'home', (state) => {
@@ -283,11 +302,93 @@ function Dashboard() {
     return () => { supabase.removeChannel(ch); clearInterval(t); };
   }, [load]);
 
+  useEffect(() => {
+    if (!confirm) return undefined;
+    if (confirm.type === 'delete_project' && !confirm.preview) {
+      let off = false;
+      authedPost('/api/delete', { projectId: confirm.project.id, action: 'preview' }).then((r) => {
+        if (!off) setConfirm((c) => (c && c.type === 'delete_project' && c.project.id === confirm.project.id ? { ...c, preview: { fileCount: r.fileCount || 0, bytes: r.bytes || 0 } } : c));
+      }).catch(() => {});
+      return () => { off = true; };
+    }
+    if (confirm.type === 'free_space' && !confirm.preview) {
+      const targets = projects.filter((p) => Array.isArray(p.source_parts) && p.source_parts.length);
+      let fileCount = 0; let bytes = 0;
+      for (const p of targets) {
+        fileCount += p.source_parts.length;
+        bytes += Number(p.source_size || 0);
+      }
+      setConfirm((c) => (c && c.type === 'free_space' ? { ...c, preview: { fileCount, bytes } } : c));
+    }
+    if (confirm.type === 'delete_failed' && !confirm.preview) {
+      const targets = projects.filter((p) => p.status === 'failed');
+      let fileCount = 0; let bytes = 0;
+      for (const p of targets) {
+        fileCount += Array.isArray(p.source_parts) ? p.source_parts.length : 0;
+        bytes += Number(p.source_size || 0);
+        for (const c of (p.clips || [])) {
+          fileCount += 1;
+          if (c.output_path) {
+            const r = normalizeOutputSize(c.outputs?.['9:16'] || c.output_path);
+            bytes += r;
+          }
+        }
+      }
+      setConfirm((c) => (c && c.type === 'delete_failed' ? { ...c, preview: { fileCount, bytes, projects: targets.length } } : c));
+    }
+    return undefined;
+  }, [confirm?.type, confirm?.project?.id, confirm?.preview, projects]);
+
   const recent = projects.slice(0, 4);
   const activeCount = projects.filter((p) => !['done', 'failed', 'fetched'].includes(p.status)).length;
   const localBytes = projects.reduce((n, p) => n + (Array.isArray(p.source_parts) && p.source_parts.length && p.source_size ? Number(p.source_size) : 0), 0);
   const storageBytes = storageUsage ? storageUsage.userBytes : localBytes;
   const storageLimitBytes = storageUsage ? storageUsage.limitBytes : STORAGE_LIMIT_BYTES;
+
+  async function openCleanup() {
+    try {
+      const items = await getOrphanObjects(supabase);
+      const bytes = items.reduce((n, f) => n + Number(f.size || 0), 0);
+      if (!items.length) {
+        toast('No unused files to clean up', 'success');
+        return;
+      }
+      setCleanup({ items, count: items.length, bytes, busy: false, progress: null, error: '', remaining: null, removedCount: 0, removedBytes: 0, failed: [] });
+    } catch (e) {
+      toast('Could not scan storage: ' + ((e && e.message) || String(e)), 'error');
+    }
+  }
+
+  async function runCleanup(items) {
+    setCleanup((c) => (c ? { ...c, busy: true, error: '', progress: { percent: 0, label: 'Starting cleanup...' }, remaining: null } : c));
+    try {
+      const initialBytes = items.reduce((n, f) => n + Number(f.size || 0), 0);
+      const res = await removeOrphanObjects(supabase, items, {
+        onProgress: (p) => setCleanup((c) => (c ? { ...c, progress: { percent: p.percent || 0, label: `Removing ${p.done || 0} of ${p.total || items.length} files...` } } : c)),
+      });
+      const left = await getOrphanObjects(supabase);
+      const leftKey = new Set(left.map((f) => f.bucket_id + ':' + f.name));
+      let stillThereBytes = 0;
+      let stillThereCount = 0;
+      for (const f of items) {
+        if (leftKey.has(f.bucket_id + ':' + f.name)) { stillThereBytes += Number(f.size || 0); stillThereCount += 1; }
+      }
+      setCleanup((c) => (c ? {
+        ...c,
+        busy: false,
+        progress: null,
+        remaining: left,
+        removedCount: Math.max(0, items.length - stillThereCount),
+        removedBytes: Math.max(0, initialBytes - stillThereBytes),
+        failed: res.failed || [],
+      } : c));
+      await load();
+    } catch (e) {
+      const msg = (e && e.message) || String(e);
+      setCleanup((c) => (c ? { ...c, busy: false, progress: null, error: msg } : c));
+      toast(msg, 'error');
+    }
+  }
 
   async function retryProject(p) {
     try {
@@ -320,20 +421,25 @@ function Dashboard() {
   async function doConfirm() {
     if (!confirm) return;
     setBusyAction(true);
+    setConfirmError('');
     try {
       if (confirm.type === 'delete_project') {
-        await authedPost('/api/delete', { projectId: confirm.project.id });
-        toast('Project deleted', 'success');
+        const r = await authedPost('/api/delete', { projectId: confirm.project.id });
+        toast(`Freed ${fmtBytes(r.bytesFreed) || '0 MB'} (${r.filesDeleted || 0} file${r.filesDeleted === 1 ? '' : 's'}) · Project deleted`, 'success');
       } else if (confirm.type === 'delete_failed') {
         const r = await authedPost('/api/delete', { action: 'delete_failed' });
-        toast(`Deleted ${r.deleted || 0} failed project(s)`, 'success');
+        if (!r.ok) throw Object.assign(new Error(r.error || 'Some projects could not be deleted.'), { data: r });
+        toast(`Deleted ${r.deleted || 0} failed project(s) · Freed ${fmtBytes(r.bytesFreed) || '0 MB'} (${r.filesDeleted || 0} files)`, 'success');
       } else if (confirm.type === 'free_space') {
         // Free space for all projects that have stored source
         const targets = projects.filter((p) => Array.isArray(p.source_parts) && p.source_parts.length);
+        let filesDeleted = 0; let bytesFreed = 0;
         for (const p of targets) {
-          await authedPost('/api/delete', { projectId: p.id, action: 'free_space' });
+          const r = await authedPost('/api/delete', { projectId: p.id, action: 'free_space' });
+          filesDeleted += r.filesDeleted || 0;
+          bytesFreed += r.bytesFreed || 0;
         }
-        toast(`Freed source storage for ${targets.length} project(s)`, 'success');
+        toast(`Freed ${fmtBytes(bytesFreed) || '0 MB'} (${filesDeleted} file${filesDeleted === 1 ? '' : 's'})`, 'success');
       } else if (confirm.type === 'sign_out') {
         await supabase.auth.signOut();
         setConfirm(null);
@@ -341,9 +447,12 @@ function Dashboard() {
         return;
       }
       setConfirm(null);
+      setConfirmError('');
       await load();
     } catch (e) {
-      toast((e && e.message) || String(e), 'error');
+      const msg = (e && e.message) || String(e);
+      setConfirmError(msg);
+      toast(msg, 'error');
     }
     setBusyAction(false);
   }
@@ -374,25 +483,107 @@ function Dashboard() {
         </div>
       )}
 
-      {tab === 'home' && <HomeTab projects={recent} all={projects} loading={loading} onNew={() => goTab('create')} onSeeAll={() => goTab('projects')} onDelete={(p) => setConfirm({ type: 'delete_project', project: p })} onRetry={retryProject} onOpenProcessing={() => goTab('processing')} onOpenTemplates={() => goTab('templates')} />}
-      {tab === 'create' && <NewProjectTab toast={toast} projects={projects} storageBytes={storageBytes} storageLimitBytes={storageLimitBytes} onFreeSpace={() => setConfirm({ type: 'free_space' })} onBack={() => backOne(() => setTab('home'))} onCreated={() => { goTab('projects'); load(); }} onGoLibrary={() => goTab('projects')} />}
+      {tab === 'home' && <HomeTab projects={recent} all={projects} loading={loading} onNew={() => goTab('create')} onSeeAll={() => goTab('projects')} onDelete={(p) => { setConfirmError(''); setConfirm({ type: 'delete_project', project: p }); }} onRetry={retryProject} onOpenProcessing={() => goTab('processing')} onOpenTemplates={() => goTab('templates')} />}
+      {tab === 'create' && <NewProjectTab toast={toast} projects={projects} storageUsage={storageUsage} storageBytes={storageBytes} storageLimitBytes={storageLimitBytes} onFreeSpace={() => { setConfirmError(''); setConfirm({ type: 'free_space' }); }} onCleanup={openCleanup} onBack={() => backOne(() => setTab('home'))} onCreated={() => { goTab('projects'); load(); }} onGoLibrary={() => goTab('projects')} />}
       {tab === 'processing' && <ProcessingPage projects={projects} loading={loading} onBack={() => backOne(() => setTab('home'))} onOpenProject={(id) => window.location.assign('/project/' + id)} />}
-      {tab === 'projects' && <LibraryTab projects={projects} loading={loading} onBack={() => backOne(() => setTab('home'))} onNew={() => goTab('create')} onDelete={(p) => setConfirm({ type: 'delete_project', project: p })} onDeleteFailed={() => setConfirm({ type: 'delete_failed' })} onFreeSpace={() => setConfirm({ type: 'free_space' })} storageBytes={storageBytes} storageLimitBytes={storageLimitBytes} onRetry={retryProject} />}
+      {tab === 'projects' && <LibraryTab projects={projects} loading={loading} onBack={() => backOne(() => setTab('home'))} onNew={() => goTab('create')} onDelete={(p) => { setConfirmError(''); setConfirm({ type: 'delete_project', project: p }); }} onDeleteFailed={() => { setConfirmError(''); setConfirm({ type: 'delete_failed' }); }} onFreeSpace={() => { setConfirmError(''); setConfirm({ type: 'free_space' }); }} storageUsage={storageUsage} storageBytes={storageBytes} storageLimitBytes={storageLimitBytes} onRetry={retryProject} onCleanup={openCleanup} />}
       {tab === 'templates' && <TemplatesPage onUse={(mode) => { goTab('create'); toast(mode + ' selected. Configure it in Create.', 'success'); }} onBack={() => backOne(() => setTab('home'))} />}
       {tab === 'tools' && <ToolsPage onUse={(mode) => { goTab('create'); toast(mode + ' selected. Configure it in Create.', 'success'); }} onBack={() => backOne(() => setTab('home'))} />}
       {tab === 'analytics' && <AnalyticsPage projects={projects} loading={loading} onBack={() => backOne(() => setTab('home'))} />}
       {tab === 'notifications' && <NotificationsPage projects={projects} loading={loading} onBack={() => backOne(() => setTab('home'))} />}
       {tab === 'plans' && <PlansPage onBack={() => backOne(() => setTab('home'))} />}
-      {tab === 'account' && <AccountTab projects={projects} storageBytes={storageBytes} storageLimitBytes={storageLimitBytes} onFreeSpace={() => setConfirm({ type: 'free_space' })} onBack={() => backOne(() => setTab('home'))} onSignOut={() => setConfirm({ type: 'sign_out' })} />}
+      {tab === 'account' && <AccountTab projects={projects} storageUsage={storageUsage} storageBytes={storageBytes} storageLimitBytes={storageLimitBytes} onFreeSpace={() => { setConfirmError(''); setConfirm({ type: 'free_space' }); }} onCleanup={openCleanup} onBack={() => backOne(() => setTab('home'))} onSignOut={() => setConfirm({ type: 'sign_out' })} />}
 
       {confirm && confirm.type === 'delete_project' && (
-        <ConfirmSheet title='Delete project?' body={`This will delete "${confirm.project.video_title || confirm.project.title || 'this project'}", its clips, transcript, and stored source video.`} confirmLabel='Delete' danger busy={busyAction} onConfirm={doConfirm} onCancel={() => !busyAction && setConfirm(null)} />
+        <ConfirmSheet
+          title='Delete project?'
+          description={`This permanently deletes "${confirm.project.video_title || confirm.project.title || 'this project'}", its clips, transcript, dubs and story files, and its stored source video from the database and Supabase Storage. Nothing is kept.`}
+          fileCount={confirm.preview ? confirm.preview.fileCount : undefined}
+          bytes={confirm.preview ? confirm.preview.bytes : undefined}
+          confirmLabel='Delete project'
+          danger
+          busy={busyAction}
+          error={confirmError}
+          onRetry={confirmError ? doConfirm : undefined}
+          onConfirm={doConfirm}
+          onCancel={() => { if (!busyAction) { setConfirmError(''); setConfirm(null); } }}
+        />
       )}
       {confirm && confirm.type === 'delete_failed' && (
-        <ConfirmSheet title='Delete all failed projects?' body='This will delete every failed project, including their clips and stored source videos.' confirmLabel='Delete failed' danger busy={busyAction} onConfirm={doConfirm} onCancel={() => !busyAction && setConfirm(null)} />
+        <ConfirmSheet
+          title={'Delete all failed projects' + (confirm.preview?.projects ? ` (${confirm.preview.projects})` : '') + '?'}
+          description='This permanently deletes every failed project, including their clips, thumbnails, dubs, story files and stored source videos from the database and Supabase Storage. A project is only removed when every file is verified deleted.'
+          fileCount={confirm.preview ? confirm.preview.fileCount : undefined}
+          bytes={confirm.preview ? confirm.preview.bytes : undefined}
+          confirmLabel='Delete failed'
+          danger
+          busy={busyAction}
+          error={confirmError}
+          onRetry={confirmError ? doConfirm : undefined}
+          onConfirm={doConfirm}
+          onCancel={() => { if (!busyAction) { setConfirmError(''); setConfirm(null); } }}
+        />
       )}
       {confirm && confirm.type === 'free_space' && (
-        <ConfirmSheet title='Free stored source videos?' body='This deletes the stored source video parts from Supabase Storage for your projects (keeps generated clips and the transcript). You will need to fetch/upload again to re-generate.' confirmLabel='Free space' busy={busyAction} onConfirm={doConfirm} onCancel={() => !busyAction && setConfirm(null)} />
+        <ConfirmSheet
+          title='Free stored source videos?'
+          description='This deletes the stored source video parts and working files (story scenes, chapters, caches) from Supabase Storage for your projects. Generated clips and finished outputs stay. Re-running will need the video uploaded again.'
+          fileCount={confirm.preview ? confirm.preview.fileCount : undefined}
+          bytes={confirm.preview ? confirm.preview.bytes : undefined}
+          confirmLabel='Free space'
+          danger
+          busy={busyAction}
+          error={confirmError}
+          onRetry={confirmError ? doConfirm : undefined}
+          onConfirm={doConfirm}
+          onCancel={() => { if (!busyAction) { setConfirmError(''); setConfirm(null); } }}
+        />
+      )}
+      {cleanup && cleanup.remaining && cleanup.remaining.length === 0 && (
+        <ConfirmSheet
+          title='Storage cleaned'
+          description={`Freed ${fmtBytes(cleanup.removedBytes) || '0 MB'}, 0 files left.`}
+          confirmLabel='Done'
+          onConfirm={() => setCleanup(null)}
+          onCancel={() => setCleanup(null)}
+        />
+      )}
+      {cleanup && cleanup.remaining && cleanup.remaining.length > 0 && (
+        <ConfirmSheet
+          title='Some files could not be removed'
+          description={`Freed ${fmtBytes(cleanup.removedBytes) || '0 MB'}, ${cleanup.remaining.length} file${cleanup.remaining.length === 1 ? '' : 's'} left.`}
+          details={(
+            <div style={{ maxHeight: 180, overflow: 'auto', fontSize: 12 }}>
+              {cleanup.remaining.slice(0, 50).map((f) => (
+                <div key={f.bucket_id + ':' + f.name} style={{ padding: '3px 0', overflowWrap: 'anywhere' }}>{f.bucket_id}/{f.name}</div>
+              ))}
+              {cleanup.remaining.length > 50 ? <div>…and {cleanup.remaining.length - 50} more</div> : null}
+            </div>
+          )}
+          confirmLabel='Close'
+          busy={cleanup.busy}
+          progress={cleanup.progress}
+          error={cleanup.error || 'Unused files are still present in storage.'}
+          onRetry={() => runCleanup(cleanup.remaining)}
+          onConfirm={() => setCleanup(null)}
+          onCancel={() => !cleanup.busy && setCleanup(null)}
+        />
+      )}
+      {cleanup && !cleanup.remaining && (
+        <ConfirmSheet
+          title='Clean up storage?'
+          description='These files are in Supabase Storage but no clip or project references them. They will be removed through the Storage API in batches and verified afterwards.'
+          fileCount={cleanup.count}
+          bytes={cleanup.bytes}
+          confirmLabel='Clean up'
+          danger
+          busy={cleanup.busy}
+          progress={cleanup.progress}
+          error={cleanup.error}
+          onRetry={cleanup.error ? () => runCleanup(cleanup.items) : undefined}
+          onConfirm={() => runCleanup(cleanup.items)}
+          onCancel={() => !cleanup.busy && setCleanup(null)}
+        />
       )}
       {confirm && confirm.type === 'sign_out' && (
         <ConfirmSheet title='Sign out?' body='You will need to sign in again to access your projects.' confirmLabel='Sign out' busy={busyAction} onConfirm={doConfirm} onCancel={() => !busyAction && setConfirm(null)} />
@@ -578,7 +769,7 @@ function HomeTab({ projects, all, loading, onNew, onSeeAll, onDelete, onRetry, o
   );
 }
 
-function LibraryTab({ projects, loading, onBack, onNew, onDelete, onDeleteFailed, onFreeSpace, storageBytes, storageLimitBytes, onRetry }) {
+function LibraryTab({ projects, loading, onBack, onNew, onDelete, onDeleteFailed, onFreeSpace, storageUsage, storageBytes, storageLimitBytes, onRetry, onCleanup }) {
   const [query, setQuery] = useState('');
   const [filter, setFilter] = useState('all');
   const [view, setView] = useState('grid');
@@ -612,19 +803,8 @@ function LibraryTab({ projects, loading, onBack, onNew, onDelete, onDeleteFailed
         </div>
       </div>
 
-      <div className='card' style={{ marginBottom: 14, padding: 14 }}>
-        <div style={{ display: 'flex', justifyContent: 'space-between', gap: 12, alignItems: 'center', flexWrap: 'wrap' }}>
-          <div>
-            <div style={{ fontWeight: 700 }}>Storage</div>
-            <div className='muted' style={{ fontSize: 13 }}>{fmtBytes(used)} of {fmtBytes(limit)} used in Supabase Storage</div>
-          </div>
-          <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
-            {onFreeSpace && <button className='btn ghost small' onClick={onFreeSpace}>Free space</button>}
-            {failed > 0 && <button className='btn ghost small' onClick={onDeleteFailed}>Delete failed ({failed})</button>}
-          </div>
-        </div>
-        {warn && <p className='warn' style={{ marginTop: 10, marginBottom: 0 }}>Storage is almost full. Free source videos to avoid upload failures.</p>}
-      </div>
+      <StorageMeter usage={storageUsage} storageBytes={storageBytes} storageLimitBytes={storageLimitBytes} onCleanup={onCleanup} onFreeSpace={onFreeSpace} />
+      {failed > 0 && <div className='card' style={{ marginBottom: 14, padding: 14 }}><button className='btn ghost small' onClick={onDeleteFailed}>Delete failed ({failed})</button></div>}
 
       <div className='toolbar'>
         <div className='search input-wrap'>
@@ -922,7 +1102,7 @@ function PlansPage({ onBack }) {
   );
 }
 
-function AccountTab({ projects, storageBytes, storageLimitBytes, onFreeSpace, onBack, onSignOut }) {
+function AccountTab({ projects, storageUsage, storageBytes, storageLimitBytes, onFreeSpace, onCleanup, onBack, onSignOut }) {
   const [email, setEmail] = useState('');
   const [theme, setTheme] = useState(DEFAULT_THEME);
   const [health, setHealth] = useState(null);
@@ -1006,12 +1186,7 @@ function AccountTab({ projects, storageBytes, storageLimitBytes, onFreeSpace, on
           </div>
         </div>
         <div style={{ marginTop: 14 }}>
-          <div style={{ display: 'flex', justifyContent: 'space-between', gap: 10, alignItems: 'center', flexWrap: 'wrap' }}>
-            <div className='muted' style={{ fontSize: 13 }}>Supabase Storage: <b>{fmtBytes(storageBytes) || '0 MB'}</b> of {fmtBytes(storageLimitBytes || STORAGE_LIMIT_BYTES)} used</div>
-            {onFreeSpace && <button className='btn ghost small' onClick={onFreeSpace}>Free space</button>}
-          </div>
-          <div className='bar' style={{ marginTop: 8 }}><div style={{ width: Math.min(100, Math.round((Number(storageBytes || 0) / Math.max(1, Number(storageLimitBytes || STORAGE_LIMIT_BYTES))) * 100)) + '%' }} /></div>
-          <p className='tiny' style={{ marginTop: 6, marginBottom: 0 }}>New uploads are blocked once you pass 900 MB. Free space deletes only stored source videos.</p>
+          <StorageMeter usage={storageUsage} storageBytes={storageBytes} storageLimitBytes={storageLimitBytes} onCleanup={onCleanup} onFreeSpace={onFreeSpace} />
         </div>
       </div>
 
@@ -1677,7 +1852,7 @@ function IdeaVideoCard({ toast, usage, voices, voicesLoading, voicesError, onRet
   );
 }
 
-function NewProjectTab({ toast, projects = [], storageBytes, storageLimitBytes, onFreeSpace, onCreated, onGoLibrary, onBack }) {
+function NewProjectTab({ toast, projects = [], storageUsage, storageBytes, storageLimitBytes, onFreeSpace, onCleanup, onCreated, onGoLibrary, onBack }) {
   const [voices, setVoices] = useState(() => getCachedVoiceList() || mergeVoices([]));
   const [voicesLoading, setVoicesLoading] = useState(false);
   const [voicesError, setVoicesError] = useState('');
@@ -1726,8 +1901,6 @@ function NewProjectTab({ toast, projects = [], storageBytes, storageLimitBytes, 
 
   useBackLayer(selectedMode !== null, closeScreen, { meta: { cfMode: selectedMode || '' } });
 
-  const storageUsed = Number(storageBytes || 0);
-  const storageLimit = Number(storageLimitBytes || STORAGE_LIMIT_BYTES);
   const hasSources = (projects || []).some((p) => Array.isArray(p.source_parts) && p.source_parts.length);
   return (
     <>
@@ -1741,19 +1914,9 @@ function NewProjectTab({ toast, projects = [], storageBytes, storageLimitBytes, 
               <p>Upload a video, paste a link, or start from an idea. Pick a workflow and generate.</p>
             </div>
           </div>
-          <div className='card' style={{ padding: 14, marginBottom: 14 }}>
-            <div style={{ display: 'flex', justifyContent: 'space-between', gap: 10, alignItems: 'center', flexWrap: 'wrap' }}>
-              <div>
-                <div style={{ fontWeight: 700 }}>Storage</div>
-                <div className='muted' style={{ fontSize: 13 }}>{fmtBytes(storageUsed) || '0 MB'} of {fmtBytes(storageLimit)} used in Supabase Storage</div>
-              </div>
-              {onFreeSpace && hasSources && <button className='btn ghost small' onClick={onFreeSpace}>Free space</button>}
-            </div>
-            <div className='bar' style={{ marginTop: 8 }}><div style={{ width: Math.min(100, Math.round((storageUsed / Math.max(1, storageLimit)) * 100)) + '%' }} /></div>
-            <p className='tiny' style={{ marginTop: 6, marginBottom: 0 }}>Uploads are blocked once storage passes 900 MB. Large videos are split into 32 MB parts automatically.</p>
-          </div>
         </>
       )}
+      <StorageMeter usage={storageUsage} storageBytes={storageBytes} storageLimitBytes={storageLimitBytes} onCleanup={onCleanup} onFreeSpace={hasSources ? onFreeSpace : undefined} showActions={hasSources || !!onCleanup} />
       <div className={selectedMode === null ? 'mode-grid' : ''}>
       <VideoModeCard mode='captions' toast={toast} voices={voices} voicesLoading={voicesLoading} voicesError={voicesError} onRetryVoices={() => loadVoices(true)} onDone={onCreated} selectedMode={selectedMode} onOpen={() => setSelectedMode('captions')} onBack={closeScreen} />
       <VideoModeCard mode='post' toast={toast} voices={voices} voicesLoading={voicesLoading} voicesError={voicesError} onRetryVoices={() => loadVoices(true)} onDone={onCreated} selectedMode={selectedMode} onOpen={() => setSelectedMode('post')} onBack={closeScreen} />

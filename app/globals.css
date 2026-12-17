@@ -453,3 +453,9 @@ video.clip-video{width:100%;max-width:320px;border-radius:14px;background:#000;m
 
 /* sticky action bar */
 .sticky-actions{position:sticky;bottom:calc(8px + env(safe-area-inset-bottom));z-index:12;display:flex;gap:10px;flex-wrap:wrap;margin-top:12px;padding:10px;border:1px solid var(--line);border-radius:14px;background:rgba(10,10,15,.94);backdrop-filter:blur(12px);box-shadow:var(--shadow-soft)}
+
+/* confirm sheet */
+.confirm-sheet{}
+.confirm-desc{font-size:14px}
+.confirm-summary{display:flex;gap:8px;align-items:center;flex-wrap:wrap;margin:10px 0;padding:10px 12px;border:1px solid var(--line);border-radius:10px;background:var(--card2);font-size:13px;color:#e8e8ef}
+.confirm-details{margin-top:10px;font-size:13px;color:var(--muted);line-height:1.5}

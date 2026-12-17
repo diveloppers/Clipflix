@@ -1,4 +1,5 @@
 import { userClient, bearer } from '../../../../lib/server';
+import { deleteFilesVerified } from '../../../../lib/storageDelete';
 
 export const runtime = 'nodejs';
 export const maxDuration = 120;
@@ -195,6 +196,26 @@ export async function POST(req) {
   }
   const imgType = detectImageType(bytes);
   const path = `${user.id}/${projectId}/story/scene_${idx + 1}_${Date.now()}.${imgType.ext}`;
+  const oldImagePaths = new Set();
+  if (scene.image_path) oldImagePaths.add(String(scene.image_path));
+  if (scene.image_url) {
+    const { pathFromUrl } = await import('../../../../lib/storageDelete');
+    const p = pathFromUrl(scene.image_url);
+    if (p) oldImagePaths.add(p);
+  }
+  oldImagePaths.delete(path);
+  if (oldImagePaths.size) {
+    const rm = await deleteFilesVerified(sb, {
+      userId: user.id,
+      projectId,
+      buckets: ['clips'],
+      paths: { clips: [...oldImagePaths] },
+      includeFolders: false,
+    });
+    if (!rm.ok) {
+      return Response.json({ error: `${rm.failed.length} old scene image(s) could not be removed. The new image was not uploaded so nothing is left behind.` }, { status: 500 });
+    }
+  }
   const up = await fetch(`${process.env.NEXT_PUBLIC_SUPABASE_URL}/storage/v1/object/clips/${path}`, {
     method: 'POST',
     headers: { apikey: process.env.NEXT_PUBLIC_SUPABASE_PUBLISHABLE_KEY, Authorization: 'Bearer ' + token, 'Content-Type': imgType.type, 'x-upsert': 'true' },

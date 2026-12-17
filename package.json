@@ -4,7 +4,8 @@
   "private": true,
   "scripts": {
     "dev": "next dev",
-    "build": "node tools/audit-css.mjs --warn; next build",
+    "lint": "eslint app lib tools --ext .js,.mjs",
+    "build": "npm run lint && node tools/audit-css.mjs --warn && next build",
     "start": "next start",
     "audit:css": "node tools/audit-css.mjs"
   },
@@ -14,5 +15,9 @@
     "next": "15.5.9",
     "react": "19.1.2",
     "react-dom": "19.1.2"
+  },
+  "devDependencies": {
+    "eslint": "^8.57.1",
+    "eslint-plugin-react": "^7.37.5"
   }
 }

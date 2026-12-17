@@ -13,7 +13,7 @@ import base64
 import signal
 import threading
 from pathlib import Path
-from urllib.parse import quote
+from urllib.parse import quote, unquote
 
 import requests
 
@@ -441,17 +441,315 @@ def storage_put(local_path, path, content_type='application/octet-stream', retri
     raise last or RuntimeError('Supabase Storage upload failed')
 
 
-def storage_remove(paths, bucket=BUCKET):
-    arr = [str(p) for p in (paths or []) if p]
-    if not arr:
-        return
-    url = cfg.get('supabaseUrl', '').rstrip('/') + '/storage/v1/object/' + bucket + '/delete'
-    try:
-        r = requests.post(url, headers=storage_headers({'Content-Type': 'application/json'}), json={'prefixes': arr}, timeout=120)
+def _storage_list_rows(bucket, prefix):
+    """List one folder through the Storage API (paginated)."""
+    url = cfg.get('supabaseUrl', '').rstrip('/') + '/storage/v1/object/list/' + bucket
+    out = []
+    offset = 0
+    while True:
+        r = requests.post(
+            url,
+            headers=storage_headers({'Content-Type': 'application/json'}),
+            json={'prefix': str(prefix or '').strip('/'), 'limit': 1000, 'offset': offset},
+            timeout=60,
+        )
         if not r.ok:
-            log('storage delete failed: HTTP ' + str(r.status_code) + ' ' + (r.text or '')[:200])
-    except Exception as e:
-        log('storage delete failed: ' + safe_msg(e))
+            raise RuntimeError('storage list failed: HTTP ' + str(r.status_code) + ' ' + (r.text or '')[:200])
+        rows = r.json() or []
+        if not isinstance(rows, list):
+            rows = []
+        out.extend(rows)
+        if len(rows) < 1000:
+            break
+        offset += len(rows)
+    return out
+
+
+def _storage_is_folder(row):
+    if not isinstance(row, dict):
+        return False
+    meta = row.get('metadata')
+    has_meta = isinstance(meta, dict) and len(meta) > 0
+    return row.get('id') is None and not has_meta
+
+
+def storage_list_recursive(bucket, prefix, depth=0):
+    """Recursively list every object under a folder via the Storage API."""
+    if depth > 12:
+        return []
+    prefix = str(prefix or '').strip('/')
+    out = []
+    for row in _storage_list_rows(bucket, prefix):
+        name = str(row.get('name') or '')
+        if not name:
+            continue
+        child = (prefix + '/' + name) if prefix else name
+        if _storage_is_folder(row):
+            out.extend(storage_list_recursive(bucket, child, depth + 1))
+        else:
+            meta = row.get('metadata') if isinstance(row.get('metadata'), dict) else {}
+            size = meta.get('size')
+            if size is None:
+                size = row.get('size')
+            out.append({'path': child, 'size': int(_num(size, 0))})
+    return out
+
+
+def _storage_existing_sizes(bucket, paths):
+    """Best-effort size lookup for explicit paths by listing their parent folders."""
+    sizes = {}
+    parents = {}
+    for p in paths:
+        p = str(p or '').strip('/')
+        if not p:
+            continue
+        if '/' in p:
+            parent, base = p.rsplit('/', 1)
+        else:
+            parent, base = '', p
+        parents.setdefault(parent, set()).add(base)
+    for parent, bases in parents.items():
+        try:
+            rows = _storage_list_rows(bucket, parent)
+        except Exception:
+            continue
+        for row in rows:
+            name = str(row.get('name') or '')
+            if name not in bases or _storage_is_folder(row):
+                continue
+            meta = row.get('metadata') if isinstance(row.get('metadata'), dict) else {}
+            size = meta.get('size')
+            if size is None:
+                size = row.get('size')
+            child = (parent + '/' + name) if parent else name
+            sizes[child] = int(_num(size, 0))
+    return sizes
+
+
+def _storage_remaining_paths(bucket, paths):
+    """Return the subset of paths that still exist, verified by listing parent folders."""
+    remaining = set()
+    parents = {}
+    for p in paths:
+        p = str(p or '').strip('/')
+        if not p:
+            continue
+        if '/' in p:
+            parent, base = p.rsplit('/', 1)
+        else:
+            parent, base = '', p
+        parents.setdefault(parent, set()).add(base)
+    for parent, bases in parents.items():
+        try:
+            rows = _storage_list_rows(bucket, parent)
+        except Exception as e:
+            log('storage verify list failed for ' + bucket + '/' + parent + ': ' + safe_msg(e))
+            for b in bases:
+                remaining.add((parent + '/' + b) if parent else b)
+            continue
+        found = set()
+        for row in rows:
+            name = str(row.get('name') or '')
+            if name in bases and not _storage_is_folder(row):
+                found.add((parent + '/' + name) if parent else name)
+        remaining.update(found)
+    return remaining
+
+
+def storage_remove_verified(paths, bucket=BUCKET, retries=2, batch_size=100):
+    """Remove objects through the Storage API in batches, retry failures twice, then verify."""
+    arr = sorted({str(p).strip('/') for p in (paths or []) if str(p or '').strip()})
+    result = {'ok': True, 'requested': len(arr), 'removed': [], 'failed': [], 'bytes': 0}
+    if not arr:
+        return result
+    sizes = _storage_existing_sizes(bucket, arr)
+    url = cfg.get('supabaseUrl', '').rstrip('/') + '/storage/v1/object/' + bucket + '/delete'
+    for i in range(0, len(arr), max(1, int(batch_size))):
+        batch = arr[i:i + max(1, int(batch_size))]
+        ok = False
+        last = ''
+        for attempt in range(max(0, int(retries)) + 1):
+            try:
+                r = requests.post(
+                    url,
+                    headers=storage_headers({'Content-Type': 'application/json'}),
+                    json={'prefixes': batch},
+                    timeout=120,
+                )
+                if r.ok:
+                    ok = True
+                    break
+                last = 'HTTP ' + str(r.status_code) + ' ' + (r.text or '')[:200]
+            except Exception as e:
+                last = safe_msg(e)
+            if attempt < max(0, int(retries)):
+                time.sleep(min(5, 1 * (attempt + 1)))
+        if not ok:
+            log('storage delete batch failed after retries: ' + safe_msg(last))
+    remaining = _storage_remaining_paths(bucket, arr)
+    result['failed'] = [p for p in arr if p in remaining]
+    result['removed'] = [p for p in arr if p not in remaining]
+    result['bytes'] = sum(int(sizes.get(p, 0) or 0) for p in result['removed'])
+    result['ok'] = len(result['failed']) == 0
+    return result
+
+
+def storage_remove(paths, bucket=BUCKET):
+    res = storage_remove_verified(paths, bucket=bucket)
+    if not res['ok']:
+        log('storage delete left ' + str(len(res['failed'])) + ' file(s) in ' + bucket)
+    return res
+
+
+def _clean_storage_path(value):
+    s = str(value or '').strip()
+    if not s:
+        return ''
+    if s.startswith('http://') or s.startswith('https://'):
+        if BLOB_HOST in s:
+            return ''
+        m = re.search(r'/object/(?:public/|authenticated/|sign/)?[^/]+/(.+?)(?:\?|$)', s)
+        return unquote(m.group(1)) if m else ''
+    return s.lstrip('/')
+
+
+def _add_storage_path(paths, value):
+    p = _clean_storage_path(value)
+    if p:
+        paths.add(p)
+
+
+def _collect_output_ref(ref, paths):
+    if not ref:
+        return
+    if isinstance(ref, str):
+        _add_storage_path(paths, ref)
+        return
+    if not isinstance(ref, dict):
+        return
+    if isinstance(ref.get('parts'), list):
+        for part in ref.get('parts'):
+            p = part if isinstance(part, str) else (part.get('path') if isinstance(part, dict) else '')
+            if p:
+                _add_storage_path(paths, p)
+    for key in ('path', 'pathname', 'storage_path'):
+        if ref.get(key):
+            _add_storage_path(paths, ref.get(key))
+    for key in ('url', 'public_url', 'publicUrl'):
+        if ref.get(key):
+            _add_storage_path(paths, ref.get(key))
+
+
+def _collect_clip_paths(clip, paths):
+    if not isinstance(clip, dict):
+        return
+    for key in ('output_path', 'thumbnail_path', 'storage_path', 'thumbnail_url', 'public_url'):
+        if clip.get(key):
+            _add_storage_path(paths, clip.get(key))
+    outputs = clip.get('outputs')
+    if isinstance(outputs, dict):
+        for ref in outputs.values():
+            _collect_output_ref(ref, paths)
+
+
+def _collect_dub_refs(project, paths, only_lang=None):
+    options = project.get('options') if isinstance(project, dict) else None
+    results = (options or {}).get('dub', {}).get('results') if isinstance((options or {}).get('dub'), dict) else None
+    if not isinstance(results, dict):
+        return
+    for lang, r in results.items():
+        if only_lang and str(lang) != str(only_lang):
+            continue
+        if not isinstance(r, dict):
+            continue
+        for key in ('video', 'audio', 'srt', 'vtt'):
+            _collect_output_ref(r.get(key), paths)
+
+
+def _collect_story_obj_paths(value, paths, depth=0):
+    if depth > 12 or value is None or not isinstance(value, (dict, list)):
+        return
+    if isinstance(value, list):
+        for item in value:
+            _collect_story_obj_paths(item, paths, depth + 1)
+        return
+    path_keys = {'path', 'pathname', 'storage_path', 'output_path', 'thumbnail_path', 'image_path', 'render_path', 'audio_path', 'video_path', 'srt_path', 'vtt_path'}
+    url_keys = {'url', 'public_url', 'publicUrl', 'image_url', 'render_url', 'output_url', 'thumbnail_url'}
+    for k, v in value.items():
+        if isinstance(v, str):
+            if k in path_keys or k in url_keys:
+                _add_storage_path(paths, v)
+        elif isinstance(v, (dict, list)):
+            _collect_story_obj_paths(v, paths, depth + 1)
+
+
+def _collect_story_refs(project, paths):
+    if not isinstance(project, dict):
+        return
+    _collect_story_obj_paths(project.get('storyboard'), paths)
+    opts = project.get('options') if isinstance(project.get('options'), dict) else {}
+    _collect_story_obj_paths(opts.get('story'), paths)
+
+
+def _delete_clip_rows_and_files(project_id=None, include_project_extras=False, clear_storyboard=False, include_all_folder=False):
+    """Delete old clip rows and their verified Storage files before creating new outputs."""
+    project_id = str(project_id or cfg['projectId'])
+    clips = rest('clips?project_id=eq.' + project_id + '&select=*', 'GET') or []
+    paths = set()
+    for c in clips:
+        _collect_clip_paths(c, paths)
+    project_row = None
+    if include_project_extras:
+        rows = rest('projects?id=eq.' + project_id + '&select=options,storyboard,thumbnail_url', 'GET') or []
+        if rows and isinstance(rows[0], dict):
+            project_row = rows[0]
+            _collect_dub_refs(project_row, paths)
+            _collect_story_refs(project_row, paths)
+            if project_row.get('thumbnail_url'):
+                _add_storage_path(paths, project_row.get('thumbnail_url'))
+    if include_all_folder:
+        try:
+            for f in storage_list_recursive(BUCKET, f"{cfg['userId']}/{project_id}"):
+                _add_storage_path(paths, f['path'])
+        except Exception as e:
+            raise RuntimeError('Could not list old project files before re-run: ' + safe_msg(e)[:200])
+    if paths:
+        res = storage_remove_verified(paths, bucket=BUCKET)
+        if not res['ok']:
+            raise RuntimeError('Could not delete ' + str(len(res['failed'])) + ' old file(s) from storage. Retry before generating new outputs.')
+    if clips:
+        delete_rows('clips', 'project_id=eq.' + project_id)
+    if include_project_extras and project_row is not None:
+        patch_body = {}
+        if project_row.get('thumbnail_url'):
+            patch_body['thumbnail_url'] = None
+        if clear_storyboard:
+            patch_body['storyboard'] = None
+        opts = project_row.get('options')
+        if isinstance(opts, dict) and isinstance(opts.get('dub'), dict) and opts.get('dub', {}).get('results'):
+            new_opts = dict(opts)
+            new_dub = dict(new_opts.get('dub') or {})
+            new_dub.pop('results', None)
+            new_opts['dub'] = new_dub
+            patch_body['options'] = new_opts
+        if patch_body:
+            patch('projects', 'id=eq.' + project_id, patch_body)
+    return len(clips)
+
+
+def _delete_unreferenced_story_paths(old_storyboard, new_storyboard):
+    old_paths = set()
+    new_paths = set()
+    if isinstance(old_storyboard, dict):
+        _collect_story_obj_paths(old_storyboard, old_paths)
+    if isinstance(new_storyboard, dict):
+        _collect_story_obj_paths(new_storyboard, new_paths)
+    stale = sorted(old_paths - new_paths)
+    if not stale:
+        return
+    res = storage_remove_verified(stale, bucket=BUCKET)
+    if not res['ok']:
+        raise RuntimeError('Could not delete ' + str(len(res['failed'])) + ' old story file(s). Retry before generating a new storyboard.')
 
 
 def is_legacy_blob(value):
@@ -639,7 +937,9 @@ def cleanup_source_parts():
     parts = source_parts()
     if not parts:
         return
-    storage_remove([p.get('path') for p in parts], bucket=SOURCE_BUCKET)
+    res = storage_remove_verified([p.get('path') for p in parts], bucket=SOURCE_BUCKET)
+    if not res['ok']:
+        raise RuntimeError('Could not remove ' + str(len(res['failed'])) + ' stored source file(s).')
     try:
         patch('projects', 'id=eq.' + cfg['projectId'], {'source_parts': None, 'source_size': None})
     except Exception as e:
@@ -1163,6 +1463,39 @@ def _detect_lang_simple(text):
     if re.search(r'[\uAC00-\uD7AF]', t): return 'ko'
     if re.search(r'[\u4E00-\u9FFF]', t): return 'zh'
     return 'en'
+
+
+def _delete_story_root_leftovers(project_id=None):
+    """Remove old story final outputs/thumbnails at the project folder root while keeping checkpoints."""
+    project_id = str(project_id or cfg['projectId'])
+    prefix = f"{cfg['userId']}/{project_id}"
+    paths = set()
+    try:
+        rows = _storage_list_rows(BUCKET, prefix)
+    except Exception as e:
+        raise RuntimeError('Could not list old story outputs: ' + safe_msg(e)[:200])
+    keep_folders = {'story_scenes', 'story_chapters', 'story', 'cache'}
+    for row in rows:
+        name = str(row.get('name') or '')
+        if not name:
+            continue
+        child = prefix + '/' + name
+        if _storage_is_folder(row):
+            if name in keep_folders:
+                continue
+            try:
+                for f in storage_list_recursive(BUCKET, child):
+                    _add_storage_path(paths, f['path'])
+            except Exception as e:
+                raise RuntimeError('Could not list old story output folder: ' + safe_msg(e)[:200])
+        else:
+            if name == 'project_thumb.jpg':
+                continue
+            _add_storage_path(paths, child)
+    if paths:
+        res = storage_remove_verified(paths, bucket=BUCKET)
+        if not res['ok']:
+            raise RuntimeError('Could not delete ' + str(len(res['failed'])) + ' old story output file(s).')
 
 
 # ---------- Narration normalization before TTS ----------
@@ -1819,7 +2152,7 @@ def maybe_get_cached_voice_bytes(key):
     if p.exists() and p.stat().st_size > 0:
         return p.read_bytes()
     try:
-        url = cfg['supabaseUrl'] + '/storage/v1/object/clips/_vo_cache/' + key + '.mp3'
+        url = cfg['supabaseUrl'].rstrip('/') + '/storage/v1/object/clips/' + str(cfg.get('userId') or '') + '/' + str(cfg.get('projectId') or '') + '/cache/vo_' + key + '.mp3'
         r = requests.get(url, headers={'apikey': cfg['supabaseKey'], 'Authorization': 'Bearer ' + cfg['jwt']}, timeout=30)
         if r.ok and r.content:
             p.write_bytes(r.content)
@@ -1835,7 +2168,7 @@ def maybe_store_cached_voice_bytes(key, data):
     except Exception:
         pass
     try:
-        url = cfg['supabaseUrl'] + '/storage/v1/object/clips/_vo_cache/' + key + '.mp3'
+        url = cfg['supabaseUrl'].rstrip('/') + '/storage/v1/object/clips/' + str(cfg.get('userId') or '') + '/' + str(cfg.get('projectId') or '') + '/cache/vo_' + key + '.mp3'
         requests.post(url, headers={'apikey': cfg['supabaseKey'], 'Authorization': 'Bearer ' + cfg['jwt'], 'Content-Type': 'audio/mpeg', 'x-upsert': 'true'}, data=data, timeout=60)
     except Exception:
         pass
@@ -4567,7 +4900,7 @@ def run_voiceover_only_main():
                         outputs[ref_fmt] = new_ref
                     else:
                         # can't safely replace URL ref; upload as new supabase path
-                        pth = cfg['userId'] + '/' + str(c['id']) + '_vo.mp4'
+                        pth = cfg['userId'] + '/' + cfg['projectId'] + '/clip_' + str(c['id']) + '_vo.mp4'
                         new_ref = _upload_rendered_clip(local, pth)
                         outputs[ref_fmt] = new_ref
                     patch('clips', 'id=eq.' + c['id'], {'outputs': outputs, 'output_path': (c.get('output_path') or (new_ref.get('path') if isinstance(new_ref, dict) else None))})
@@ -5500,6 +5833,23 @@ def run_dub_main():
         step(base_prog + 50, f'Uploading {lang_name} dub', 'rendering')
         base = f"{cfg['userId']}/{cfg['projectId']}/dub_{lang}{'_test' if test_mode else ''}"
         try:
+            old_dub_paths = set()
+            prev_dub = dub_results.get(lang)
+            if isinstance(prev_dub, dict):
+                for key in ('video', 'audio', 'srt', 'vtt'):
+                    _collect_output_ref(prev_dub.get(key), old_dub_paths)
+            project_prefix = f"{cfg['userId']}/{cfg['projectId']}"
+            try:
+                for f in storage_list_recursive(BUCKET, project_prefix):
+                    rel = f['path'][len(project_prefix) + 1:] if f['path'].startswith(project_prefix + '/') else f['path']
+                    if re.match(r'^dub_' + re.escape(str(lang)) + r'(?:_test)?(?:[./]|$)', rel):
+                        old_dub_paths.add(f['path'])
+            except Exception as le:
+                raise RuntimeError('Could not list old dub files: ' + safe_msg(le)[:200])
+            if old_dub_paths:
+                rm_old = storage_remove_verified(old_dub_paths, bucket=BUCKET)
+                if not rm_old['ok']:
+                    raise RuntimeError('Could not remove ' + str(len(rm_old['failed'])) + ' old dub file(s) before replacing the dub.')
             video_ref = prepare_output_for_storage(out_mp4, base + '.mp4', render_dur, options)
             audio_ref = _make_dub_output_ref(track_m4a, base + '.m4a')
             srt_ref = _make_dub_output_ref(srt_path, base + '.srt')
@@ -5587,7 +5937,7 @@ def generate_main():
         run_dub_main()
         return
 
-    delete_rows('clips', 'project_id=eq.' + cfg['projectId'])
+    _delete_clip_rows_and_files(cfg['projectId'], include_project_extras=True, clear_storyboard=True, include_all_folder=True)
     # Keep transcript if it exists and we are reusing it
     existing_transcript = None
     try:
@@ -6460,7 +6810,7 @@ def generate_main():
                 pthumb_t = min(2.0, max(0.5, dur * 0.1)) if dur else 1.0
                 code_pt, _, _ = run_cmd([ffmpeg_bin(), '-y', '-ss', str(pthumb_t), '-i', work_source, '-frames:v', '1', '-vf', 'scale=1280:-2', '-q:v', '3', pthumb_local], capture=True)
                 if code_pt == 0 and os.path.exists(pthumb_local) and os.path.getsize(pthumb_local) > 0:
-                    pthumb_path = cfg['userId'] + '/project_' + cfg['projectId'] + '.jpg'
+                    pthumb_path = cfg['userId'] + '/' + cfg['projectId'] + '/project_thumb.jpg'
                     with open(pthumb_local, 'rb') as tf:
                         up_pt = requests.post(
                             cfg['supabaseUrl'] + '/storage/v1/object/clips/' + pthumb_path,
@@ -6579,7 +6929,7 @@ def generate_main():
                         caption_warnings.append(f'[Voiceover clip {i+1} {fmt}] failed ({safe_msg(voe)[:220]}); original audio kept.')
                         log('voiceover failed for clip ' + str(i+1) + ': ' + safe_msg(voe))
 
-                pth = cfg['userId'] + '/' + c['id'] + '_' + safe_fmt + '.mp4'
+                pth = cfg['userId'] + '/' + cfg['projectId'] + '/clip_' + str(c['id']) + '_' + safe_fmt + '.mp4'
                 output_ref = None
                 t_u = time.time()
                 clip_dur = max(0.0, ce - cs)
@@ -6619,7 +6969,7 @@ def generate_main():
                 code_t, _, err_t = run_cmd([ffmpeg_bin(), '-y', '-ss', str(thumb_t), '-i', work_source, '-frames:v', '1', '-q:v', '3', thumb_local], capture=True)
                 if code_t == 0 and os.path.exists(thumb_local) and os.path.getsize(thumb_local) > 0:
                     t_ut = time.time()
-                    thumb_path = cfg['userId'] + '/' + c['id'] + '.jpg'
+                    thumb_path = cfg['userId'] + '/' + cfg['projectId'] + '/thumb_' + str(c['id']) + '.jpg'
                     with open(thumb_local, 'rb') as tf:
                         up_t = requests.post(
                             cfg['supabaseUrl'] + '/storage/v1/object/clips/' + thumb_path,
@@ -7070,6 +7420,8 @@ def story_llm_json(prompt, system, tag='story'):
 
 def story_script_main():
     project = story_get_project()
+    old_storyboard = project.get('storyboard') if isinstance(project.get('storyboard'), dict) else {}
+    _delete_clip_rows_and_files(cfg['projectId'])
     options = project.get('options') if isinstance(project.get('options'), dict) else {}
     story = options.get('story') if isinstance(options.get('story'), dict) else {}
     source_type = project.get('source_type') or cfg.get('sourceType')
@@ -7444,6 +7796,7 @@ SOURCE/TOPIC:
             'chapters': chapters,
             'meta': _meta_long(),
         }
+        _delete_unreferenced_story_paths(old_storyboard, storyboard)
         story_step(90, 'Storyboard ready', 'storyboard_ready')
         story_save_project({'storyboard': storyboard, 'status': 'storyboard_ready', 'error': None, 'title': title or project.get('title')})
         patch('jobs', 'id=eq.' + cfg['jobId'], {'status': 'done', 'progress': 100, 'stage': 'Storyboard ready'})
@@ -7494,6 +7847,7 @@ SOURCE/TOPIC:
         },
     }
 
+    _delete_unreferenced_story_paths(old_storyboard, storyboard)
     story_step(90, 'Storyboard ready', 'storyboard_ready')
     story_save_project({'storyboard': storyboard, 'status': 'storyboard_ready', 'error': None, 'title': storyboard['title'] or project.get('title')})
     patch('jobs', 'id=eq.' + cfg['jobId'], {'status': 'done', 'progress': 100, 'stage': 'Storyboard ready'})
@@ -8172,6 +8526,11 @@ def story_render_main():
     if missing:
         raise RuntimeError('Some scenes have no images yet. Generate images first.')
 
+    # Replacing an existing story output: remove the old clip row and its files
+    # (verified through the Storage API) before rendering/creating the new one.
+    _delete_clip_rows_and_files(cfg['projectId'])
+    _delete_story_root_leftovers(cfg['projectId'])
+
     # Proofread + language-aware normalization pass (second LLM pass) before TTS.
     storyboard['scenes'] = scenes
     scenes, resolved_language = _story_proofread_scenes(project, options, story, storyboard, scenes)
@@ -8341,6 +8700,16 @@ def story_render_main():
                 raise RuntimeError(f'Scene {g+1} render failed: {safe_msg(e)[:500]}')
             storage_path = f"{cfg['userId']}/{cfg['projectId']}/story_scenes/scene_{g+1}_{key[:10]}.mp4"
             try:
+                old_scene_paths = set()
+                if sc.get('render_path') and str(sc.get('render_path')) != storage_path:
+                    _add_storage_path(old_scene_paths, sc.get('render_path'))
+                if sc.get('render_url') and str(sc.get('render_path') or '') != storage_path:
+                    _add_storage_path(old_scene_paths, sc.get('render_url'))
+                old_scene_paths.discard(storage_path)
+                if old_scene_paths:
+                    rm_scene = storage_remove_verified(old_scene_paths, bucket=BUCKET)
+                    if not rm_scene['ok']:
+                        raise RuntimeError('Could not remove old scene file')
                 url = _story_upload_video_file(tmp_seg, storage_path)
             except Exception as e:
                 raise RuntimeError(f'Scene {g+1} upload failed: {safe_msg(e)[:300]}')
@@ -8393,6 +8762,18 @@ def story_render_main():
                 _story_join_chapters(files, ch_local)
             storage_path_ch = f"{cfg['userId']}/{cfg['projectId']}/story_chapters/chapter_{ch_idx+1}_{chapter_key[:10]}.mp4"
             try:
+                old_ch_paths = set()
+                cp_old = checkpoint.get('render_path') if isinstance(checkpoint, dict) else None
+                cp_old_url = checkpoint.get('render_url') if isinstance(checkpoint, dict) else None
+                if cp_old and str(cp_old) != storage_path_ch:
+                    _add_storage_path(old_ch_paths, cp_old)
+                if cp_old_url:
+                    _add_storage_path(old_ch_paths, cp_old_url)
+                old_ch_paths.discard(storage_path_ch)
+                if old_ch_paths:
+                    rm_ch = storage_remove_verified(old_ch_paths, bucket=BUCKET)
+                    if not rm_ch['ok']:
+                        raise RuntimeError('Could not remove old chapter file')
                 pub = _story_upload_video_file(ch_local, storage_path_ch)
                 if isinstance(ch_meta, dict):
                     ch_meta['render_path'] = storage_path_ch
