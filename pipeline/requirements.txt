@@ -9,3 +9,4 @@ fonttools>=4.54.0
 Pillow>=10.0.0
 numpy>=1.26.0
 soundfile>=0.12.1
+num2words>=0.5.14

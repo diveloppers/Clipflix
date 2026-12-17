@@ -4,6 +4,27 @@ import { useEffect, useState, useCallback, useMemo, useRef } from 'react';
 import Link from 'next/link';
 import { useParams } from 'next/navigation';
 import { supabase } from '../../../lib/supabase';
+import { parsePronunciationLines, pronunciationLines } from '../../../lib/narration';
+import { VoicePickerList, GenderFilter } from '../../components/VoicePicker';
+import { mergeVoices, getCachedVoiceList, fetchVoicesWithRetry, normalizeGender } from '../../../lib/voices';
+
+const STORY_CF_MODELS = ['cloudflare-flux-2-klein-4b', 'cloudflare-flux-1-schnell'];
+const STORY_CF_MODEL = 'cloudflare-flux-2-klein-4b';
+const STORY_NEURONS_PER_TILE = 26.05;
+const STORY_IMAGE_DIMS = { '9:16': [720, 1280], '16:9': [1280, 720], '1:1': [1024, 1024], '4:5': [864, 1080] };
+function storyFormatOf(project, storyboard) {
+  const f = storyboard?.meta?.format || project?.options?.story?.format || '9:16';
+  return STORY_IMAGE_DIMS[f] ? f : '9:16';
+}
+function storyImageEstimate(format) {
+  const [w, h] = STORY_IMAGE_DIMS[format] || STORY_IMAGE_DIMS['9:16'];
+  const tiles = Math.ceil(w / 512) * Math.ceil(h / 512);
+  return { width: w, height: h, tiles, neurons: tiles * STORY_NEURONS_PER_TILE };
+}
+function storyAspectStyle(project, storyboard) {
+  const f = storyFormatOf(project, storyboard);
+  return { aspectRatio: f === '16:9' ? '16/9' : (f === '1:1' ? '1/1' : (f === '4:5' ? '4/5' : '9/16')) };
+}
 
 function fmtDur(s) {
   const n = Math.max(0, Math.round(Number(s) || 0));
@@ -150,10 +171,11 @@ export default function ProjectPage() {
   const [genLongMode, setGenLongMode] = useState('best_segment');
   const [genCaptionSize, setGenCaptionSize] = useState('large');
   const [genCaptions, setGenCaptions] = useState(true);
-  const [genVoiceover, setGenVoiceover] = useState({ enabled: false, mode: 'auto', voiceId: '', voiceName: '', mix: 'duck', volume: 0.9, language: 'same' });
+  const [genVoiceover, setGenVoiceover] = useState({ enabled: false, mode: 'auto', voiceId: '', voiceName: '', mix: 'duck', volume: 0.9, language: 'same', gender: 'all' });
   const [usage, setUsage] = useState({ cfToday: 0, voiceMonth: 0 });
   const [storyAngle, setStoryAngle] = useState('60s_story');
   const [storyAngleText, setStoryAngleText] = useState('');
+  const [storyTone, setStoryTone] = useState('cinematic');
   const [storyLength, setStoryLength] = useState('60');
   const [storyArtStyle, setStoryArtStyle] = useState('bold_cartoon');
   const [storyArtText, setStoryArtText] = useState('');
@@ -161,15 +183,17 @@ export default function ProjectPage() {
   const [storyCaptions, setStoryCaptions] = useState(true);
   const [storyVoiceId, setStoryVoiceId] = useState('');
   const [storyVoiceMode, setStoryVoiceMode] = useState('auto');
+  const [storyVoiceGender, setStoryVoiceGender] = useState('all');
   const [storyVoiceEnabled, setStoryVoiceEnabled] = useState(true);
   const [storyRightsOk, setStoryRightsOk] = useState(false);
   const [storyIdeaText, setStoryIdeaText] = useState('');
-  const [voices, setVoices] = useState([]);
+  const [voices, setVoices] = useState(() => getCachedVoiceList() || mergeVoices([]));
   const [voicesLoading, setVoicesLoading] = useState(false);
   const [voicesError, setVoicesError] = useState('');
-  const [voiceQuery, setVoiceQuery] = useState('');
-  const [voicePreviewing, setVoicePreviewing] = useState('');
+  const voiceQuery = '';
+  const voicePreviewing = '';
   const voiceAudioRef = useRef(null);
+  const voicesFetchedRef = useRef(false);
   const hydratedProjectIdRef = useRef(null);
   const autoStartedRef = useRef('');
   const [dubTestMode, setDubTestMode] = useState(true);
@@ -213,7 +237,7 @@ export default function ProjectPage() {
       for (const row of (logs || [])) {
         const model = String(row.model || '');
         const val = Number(row.input_tokens != null ? row.input_tokens : row.prompt_tokens) || 0;
-        if (model === 'cloudflare-flux-1-schnell' && new Date(row.created_at) >= dayStart) cfToday += val;
+        if (STORY_CF_MODELS.includes(model) && new Date(row.created_at) >= dayStart) cfToday += val;
         if (model.startsWith('elevenlabs')) voiceMonth += val;
       }
       setUsage({ cfToday, voiceMonth });
@@ -253,6 +277,7 @@ export default function ProjectPage() {
       if (o.story && typeof o.story === 'object') {
         if (o.story.angle) setStoryAngle(o.story.angle);
         if (o.story.angleText) setStoryAngleText(o.story.angleText);
+        if (o.story.tone) setStoryTone(o.story.tone);
         if (o.story.lengthSec) setStoryLength(String(o.story.lengthSec));
         if (o.story.artStyle) setStoryArtStyle(o.story.artStyle);
         if (o.story.artStyleText) setStoryArtText(o.story.artStyleText);
@@ -260,6 +285,8 @@ export default function ProjectPage() {
         if (typeof o.story.captions === 'boolean') setStoryCaptions(o.story.captions);
         if (o.story.voiceMode) setStoryVoiceMode(o.story.voiceMode);
         if (o.story.voiceId) setStoryVoiceId(o.story.voiceId);
+        if (o.story.voiceGender) setStoryVoiceGender(o.story.voiceGender);
+        else if (o.voiceover && o.voiceover.gender) setStoryVoiceGender(o.voiceover.gender);
         if (o.story.ideaText) setStoryIdeaText(o.story.ideaText);
         if (typeof o.story.voiceEnabled === 'boolean') setStoryVoiceEnabled(o.story.voiceEnabled);
         else if (o.voiceover && typeof o.voiceover.enabled === 'boolean') setStoryVoiceEnabled(o.voiceover.enabled);
@@ -290,30 +317,28 @@ export default function ProjectPage() {
     })();
   }, [project?.id, project?.status, project?.options?.autoStartStage]);
 
+  const loadVoices = useCallback(async (force = false) => {
+    if (voicesLoading) return;
+    setVoicesLoading(true);
+    setVoicesError('');
+    try {
+      const { data: { session } } = await supabase.auth.getSession();
+      const res = await fetchVoicesWithRetry(session?.access_token || '', { force, timeoutMs: 8000, retries: 1 });
+      if (res.voices && res.voices.length) setVoices(res.voices);
+      if (res.error) setVoicesError(res.error);
+      voicesFetchedRef.current = true;
+    } catch (e) {
+      setVoicesError((e && e.message) || 'Could not load voices. Showing built-in voices.');
+    }
+    setVoicesLoading(false);
+  }, [voicesLoading]);
+
   useEffect(() => {
-    const needVoices = genVoiceover.enabled || genOutputType === 'dub' || (genOutputType === 'story' && storyVoiceEnabled && storyVoiceMode === 'manual');
+    const needVoices = genVoiceover.enabled || genOutputType === 'dub' || (genOutputType === 'story' && storyVoiceEnabled);
     if (!needVoices) return;
-    if (voices.length > 0 || voicesLoading) return;
-    let cancelled = false;
-    (async () => {
-      setVoicesLoading(true);
-      setVoicesError('');
-      try {
-        const { data: { session } } = await supabase.auth.getSession();
-        const r = await fetch('/api/voices', { headers: { Authorization: 'Bearer ' + (session?.access_token || '') } });
-        const j = await r.json().catch(() => ({}));
-        if (!r.ok) throw new Error(j.error || 'Could not load voices');
-        if (!cancelled) {
-          setVoices(Array.isArray(j.voices) ? j.voices : []);
-          if (j.error) setVoicesError(j.error);
-        }
-      } catch (e) {
-        if (!cancelled) setVoicesError((e && e.message) || String(e));
-      }
-      if (!cancelled) setVoicesLoading(false);
-    })();
-    return () => { cancelled = true; };
-  }, [genVoiceover.enabled, genOutputType, storyVoiceEnabled, storyVoiceMode, voices.length, voicesLoading]);
+    if (voicesFetchedRef.current) return;
+    loadVoices();
+  }, [genVoiceover.enabled, genOutputType, storyVoiceEnabled, loadVoices]);
 
   useEffect(() => {
     const ch = supabase
@@ -361,6 +386,7 @@ export default function ProjectPage() {
         const storyOpts = {
           angle: storyAngle,
           angleText: storyAngleText || '',
+          tone: storyTone || 'cinematic',
           lengthSec: Number(storyLength) || 60,
           artStyle: storyArtStyle,
           artStyleText: storyArtText || '',
@@ -368,6 +394,7 @@ export default function ProjectPage() {
           captions: !!storyCaptions,
           voiceMode: storyVoiceMode || 'auto',
           voiceId: storyVoiceMode === 'manual' ? (storyVoiceId || '') : '',
+          voiceGender: storyVoiceGender || 'all',
           ideaText: storyIdeaText || '',
           captionSize: genCaptionSize || 'large',
           language: genLanguage || 'auto',
@@ -378,7 +405,7 @@ export default function ProjectPage() {
           quality: String(genQuality),
           ai_query: genQuery.trim() || null,
           output_formats: [storyFormat || '9:16'],
-          options: { ...(project?.options || {}), outputType: 'story', language: genLanguage, captionSize: genCaptionSize, captionStyle: genCaptionStyle, hookOverlay: genHookOverlay, voiceover: { enabled: !!storyVoiceEnabled, mode: storyVoiceMode || 'auto', voiceId: storyVoiceMode === 'manual' ? (storyVoiceId || '') : '', voiceName: '', mix: 'replace', volume: 1.0, language: 'same' }, story: storyOpts },
+          options: { ...(project?.options || {}), outputType: 'story', language: genLanguage, captionSize: genCaptionSize, captionStyle: genCaptionStyle, hookOverlay: genHookOverlay, voiceover: { enabled: !!storyVoiceEnabled, mode: storyVoiceMode || 'auto', voiceId: storyVoiceMode === 'manual' ? (storyVoiceId || '') : '', voiceName: '', mix: 'replace', volume: 1.0, language: 'same', gender: storyVoiceGender || 'all' }, story: storyOpts },
           error: null,
         }).eq('id', project.id);
       } else if (String(stage).startsWith('story_')) {
@@ -386,6 +413,7 @@ export default function ProjectPage() {
         const storyOpts = {
           angle: storyAngle,
           angleText: storyAngleText || '',
+          tone: storyTone || 'cinematic',
           lengthSec: Number(storyLength) || 60,
           artStyle: storyArtStyle,
           artStyleText: storyArtText || '',
@@ -393,6 +421,7 @@ export default function ProjectPage() {
           captions: !!storyCaptions,
           voiceMode: storyVoiceMode || 'auto',
           voiceId: storyVoiceMode === 'manual' ? (storyVoiceId || '') : '',
+          voiceGender: storyVoiceGender || 'all',
           ideaText: storyIdeaText || (project?.options?.story?.ideaText || ''),
           captionSize: genCaptionSize || 'large',
           language: genLanguage || 'auto',
@@ -401,7 +430,7 @@ export default function ProjectPage() {
         };
         await supabase.from('projects').update({
           output_formats: [storyFormat || '9:16'],
-          options: { ...(project?.options || {}), outputType: 'story', language: genLanguage, captionSize: genCaptionSize, captionStyle: genCaptionStyle, hookOverlay: genHookOverlay, voiceover: { enabled: !!storyVoiceEnabled, mode: storyVoiceMode || 'auto', voiceId: storyVoiceMode === 'manual' ? (storyVoiceId || '') : '', voiceName: (project?.options?.voiceover?.voiceName || ''), mix: 'replace', volume: 1.0, language: 'same' }, story: storyOpts },
+          options: { ...(project?.options || {}), outputType: 'story', language: genLanguage, captionSize: genCaptionSize, captionStyle: genCaptionStyle, hookOverlay: genHookOverlay, voiceover: { enabled: !!storyVoiceEnabled, mode: storyVoiceMode || 'auto', voiceId: storyVoiceMode === 'manual' ? (storyVoiceId || '') : '', voiceName: (project?.options?.voiceover?.voiceName || ''), mix: 'replace', volume: 1.0, language: 'same', gender: storyVoiceGender || 'all' }, story: storyOpts },
           error: null,
         }).eq('id', project.id);
       } else {
@@ -706,6 +735,17 @@ export default function ProjectPage() {
                       </div>
                     )}
 
+                    <div style={{ marginTop: 10 }}>
+                      <label>Tone</label>
+                      <select value={storyTone} onChange={(e) => setStoryTone(e.target.value)}>
+                        <option value='cinematic'>Cinematic</option>
+                        <option value='emotional'>Emotional</option>
+                        <option value='funny'>Funny</option>
+                        <option value='documentary'>Documentary</option>
+                      </select>
+                      <p className='tiny' style={{ marginTop: 6 }}>Controls the writing style and voice performance. Explainers never invent facts.</p>
+                    </div>
+
                     <div className='field-grid' style={{ marginTop: 10 }}>
                       <div>
                         <label>Spoken language</label>
@@ -779,30 +819,53 @@ export default function ProjectPage() {
                       {!storyVoiceEnabled && <p className='tiny' style={{ margin: 0 }}>Captions only: no ElevenLabs characters are used.</p>}
                       {storyVoiceEnabled && <>
                       <div className='tlabel' style={{ marginBottom: 6 }}>Voice</div>
+                      <div style={{ marginBottom: 10 }}>
+                        <div className='tlabel' style={{ marginBottom: 6 }}>Voice gender</div>
+                        <GenderFilter value={storyVoiceGender} onChange={(g) => {
+                          setStoryVoiceGender(g);
+                          if (storyVoiceMode === 'manual') {
+                            const cur = voices.find((v) => v.id === storyVoiceId);
+                            const ng = normalizeGender(g);
+                            if (ng && cur && normalizeGender(cur.gender) !== ng) { setStoryVoiceId(''); setStoryVoiceMode('auto'); }
+                          }
+                        }} />
+                      </div>
                       <div className='choice-grid' style={{ marginBottom: 10 }}>
                         <label className={'choice-card' + (storyVoiceMode !== 'manual' ? ' active' : '')}>
                           <input type='radio' name='storyvoicemode' checked={storyVoiceMode !== 'manual'} onChange={() => setStoryVoiceMode('auto')} />
                           <div className='choice-body'>
                             <div className='choice-title'>Auto (recommended)</div>
-                            <div className='choice-desc'>Pick a good ElevenLabs voice automatically.</div>
+                            <div className='choice-desc'>Pick a good ElevenLabs voice automatically{storyVoiceGender !== 'all' ? ` (${storyVoiceGender} only)` : ''}.</div>
                           </div>
                         </label>
                         <label className={'choice-card' + (storyVoiceMode === 'manual' ? ' active' : '')}>
-                          <input type='radio' name='storyvoicemode' checked={storyVoiceMode === 'manual'} onChange={() => { setStoryVoiceMode('manual'); if (!voices.length && !voicesLoading) { /* loaded by effect */ } }} />
+                          <input type='radio' name='storyvoicemode' checked={storyVoiceMode === 'manual'} onChange={() => { setStoryVoiceMode('manual'); if (!voices.length && !voicesLoading) loadVoices(); }} />
                           <div className='choice-body'>
                             <div className='choice-title'>Choose a voice</div>
-                            <div className='choice-desc'>Use a specific ElevenLabs voice.</div>
+                            <div className='choice-desc'>Use a specific ElevenLabs voice with a playable sample.</div>
                           </div>
                         </label>
                       </div>
                       {storyVoiceMode === 'manual' && (
                         <div style={{ marginBottom: 8 }}>
-                          {voicesLoading && <p className='muted'>Loading voices...</p>}
-                          {voicesError && <p className='warn'>{voicesError}</p>}
-                          <select value={storyVoiceId} onChange={(e) => setStoryVoiceId(e.target.value)}>
-                            <option value=''>Select a voice...</option>
-                            {voices.map(v => <option key={v.id} value={v.id}>{v.name}{v.accent ? ` (${v.accent})` : ''}</option>)}
-                          </select>
+                          <VoicePickerList
+                            voices={voices}
+                            value={storyVoiceId}
+                            onSelect={(id) => setStoryVoiceId(id)}
+                            gender={storyVoiceGender}
+                            onGenderChange={(g) => {
+                              setStoryVoiceGender(g);
+                              const cur = voices.find((v) => v.id === storyVoiceId);
+                              const ng = normalizeGender(g);
+                              if (ng && cur && normalizeGender(cur.gender) !== ng) setStoryVoiceId('');
+                            }}
+                            allowAuto={false}
+                            loading={voicesLoading}
+                            error={voicesError}
+                            onRetry={() => loadVoices(true)}
+                            onToast={showToast}
+                            maxHeight={240}
+                          />
                         </div>
                       )}
                       <p className='tiny' style={{ marginTop: 6, marginBottom: 0 }}>Voice is generated with ElevenLabs. If voiceover is unavailable, captions-only timing is used.</p>
@@ -810,22 +873,23 @@ export default function ProjectPage() {
                     </div>
 
                     <div style={{ marginTop: 12, padding: 10, background: '#101014', border: '1px solid #2a2a2f', borderRadius: 10 }}>
-                      <div className='tiny'>Image generation uses Cloudflare Workers AI (FLUX.1 Schnell). Free tier is about 10,000 neurons/day (~150-200 preview images). The storyboard screen shows your remaining budget for today.</div>
+                      <div className='tiny'>Image generation uses Cloudflare Workers AI (FLUX.2 Klein 4B) at the selected aspect ratio ({storyImageEstimate(storyFormat).width}×{storyImageEstimate(storyFormat).height}, ~{Math.round(storyImageEstimate(storyFormat).neurons)} neurons/image). Free tier is 10,000 neurons/day (~{Math.floor(10000 / storyImageEstimate(storyFormat).neurons)} images). The storyboard screen shows your remaining budget for today.</div>
                     </div>
                     {project?.source_type === 'idea' && Number(storyLength) >= 180 && (() => {
                       const sec = Number(storyLength) || 180;
                       const chapters = Math.max(2, Math.ceil(sec / 100));
                       const images = chapters * 9;
-                      const neurons = Math.round(images * 57.6);
+                      const fmtEst = storyImageEstimate(storyFormat);
+                      const neurons = Math.round(images * fmtEst.neurons);
                       const voiceChars = Math.round(sec * 14);
-                      const cfRemainingImgs = Math.max(0, Math.floor((10000 - Number(usage.cfToday || 0)) / 57.6));
+                      const cfRemainingImgs = Math.max(0, Math.floor((10000 - Number(usage.cfToday || 0)) / fmtEst.neurons));
                       const voiceRemaining = Math.max(0, 10000 - Number(usage.voiceMonth || 0));
                       const overImages = images > cfRemainingImgs;
                       const overVoice = storyVoiceEnabled && voiceChars > voiceRemaining;
                       return (
                         <div style={{ marginTop: 10, padding: 10, background: '#101014', border: '1px solid #2a2a2f', borderRadius: 10 }}>
                           <div className='tlabel' style={{ marginBottom: 4 }}>Estimated usage for long video ({Math.round(sec / 60)} min, {chapters} chapters)</div>
-                          <div className='tiny'>Images: <b style={{ color: overImages ? '#f6c36a' : '#ddd' }}>{images}</b> (~{neurons.toLocaleString()} Cloudflare neurons) · about <b>{cfRemainingImgs}</b> images left today (10,000 neurons/day free).</div>
+                          <div className='tiny'>Images: <b style={{ color: overImages ? '#f6c36a' : '#ddd' }}>{images}</b> (~{neurons.toLocaleString()} Cloudflare neurons at {fmtEst.width}×{fmtEst.height}, ~{Math.round(fmtEst.neurons)} each) · about <b>{cfRemainingImgs}</b> images left today (10,000 neurons/day free).</div>
                           {storyVoiceEnabled ? (
                             <div className='tiny' style={{ marginTop: 4 }}>Voice: about <b style={{ color: overVoice ? '#f6c36a' : '#ddd' }}>{voiceChars.toLocaleString()}</b> ElevenLabs characters · <b>{voiceRemaining.toLocaleString()}</b> left this month (10,000/month free).</div>
                           ) : (
@@ -870,6 +934,7 @@ export default function ProjectPage() {
                     dubOriginalAudio={dubOriginalAudio} setDubOriginalAudio={setDubOriginalAudio}
                     dubBurnCaptions={dubBurnCaptions} setDubBurnCaptions={setDubBurnCaptions}
                     voices={voices} voicesLoading={voicesLoading} voicesError={voicesError}
+                    onRetryVoices={() => loadVoices(true)} onToast={showToast}
                     project={project} onPlayPreview={(v) => {
                       if (!v?.preview_url) return;
                       try {
@@ -980,8 +1045,6 @@ export default function ProjectPage() {
                   </div>
 
                   {genVoiceover.enabled && (() => {
-                    const q = voiceQuery.trim().toLowerCase();
-                    const filteredVoices = !q ? voices : voices.filter((v) => [v.name, v.gender, v.age, v.accent, v.description, v.use_case].join(' ').toLowerCase().includes(q));
                     const clipCount = genOutputType === 'long_cut' ? 1 : (Number(genMax) || 5);
                     const lenMap = { '15-30':[15,30], '30-60':[30,60], '60-90':[60,90], '90-180':[90,180] };
                     const pair = lenMap[genLen] || [30,60];
@@ -989,28 +1052,30 @@ export default function ProjectPage() {
                     const estChars = Math.round(clipCount * avgSec * 12); // ~12 chars/sec speech estimate
                     const overFree = estChars > 10000;
                     const selectedVoice = voices.find((v) => v.id === genVoiceover.voiceId);
-                    const playPreview = (v) => {
-                      if (!v?.preview_url) return;
-                      try {
-                        if (voiceAudioRef.current) { voiceAudioRef.current.pause(); voiceAudioRef.current = null; }
-                        if (voicePreviewing === v.id) { setVoicePreviewing(''); return; }
-                        const a = new Audio(v.preview_url);
-                        voiceAudioRef.current = a;
-                        setVoicePreviewing(v.id);
-                        a.onended = () => { setVoicePreviewing((cur) => cur === v.id ? '' : cur); };
-                        a.onerror = () => { setVoicePreviewing((cur) => cur === v.id ? '' : cur); };
-                        a.play().catch(() => { setVoicePreviewing(''); });
-                      } catch { setVoicePreviewing(''); }
+                    const gender = genVoiceover.gender || 'all';
+                    const changeGender = (g) => {
+                      setGenVoiceover((v) => {
+                        const next = { ...v, gender: g };
+                        const cur = voices.find((x) => x.id === v.voiceId);
+                        if (v.mode === 'manual' && normalizeGender(g) && cur && normalizeGender(cur.gender) !== normalizeGender(g)) {
+                          next.mode = 'auto'; next.voiceId = ''; next.voiceName = '';
+                        }
+                        return next;
+                      });
                     };
                     return (
                       <div style={{ marginTop: 10 }}>
                         <label style={{ marginTop: 0 }}>Voice</label>
+                        <div className='tlabel' style={{ marginBottom: 6 }}>Voice gender</div>
+                        <div style={{ marginBottom: 10 }}>
+                          <GenderFilter value={gender} onChange={changeGender} />
+                        </div>
                         <div className='choice-grid' style={{ marginBottom: 10 }}>
                           <label className={'choice-card' + (genVoiceover.mode !== 'manual' ? ' active' : '')}>
                             <input type='radio' name='voicemode' checked={genVoiceover.mode !== 'manual'} onChange={() => setGenVoiceover((v) => ({ ...v, mode: 'auto' }))} />
                             <div className='choice-body'>
-                              <div className='choice-title'>Auto (AI picks)</div>
-                              <div className='choice-desc'>DeepSeek chooses the best voice for the clip tone and language.</div>
+                              <div className='choice-title'>Auto (AI picks{gender !== 'all' ? ` ${gender}` : ''})</div>
+                              <div className='choice-desc'>DeepSeek chooses the best voice for the clip tone and language{gender !== 'all' ? `, restricted to ${gender} voices` : ''}.</div>
                             </div>
                           </label>
                           <label className={'choice-card' + (genVoiceover.mode === 'manual' ? ' active' : '')}>
@@ -1024,28 +1089,19 @@ export default function ProjectPage() {
 
                         {genVoiceover.mode === 'manual' && (
                           <div style={{ marginBottom: 10 }}>
-                            <div className='input-wrap'>
-                              <input placeholder='Search voices (name, accent, gender...)' value={voiceQuery} onChange={(e) => setVoiceQuery(e.target.value)} />
-                              {voiceQuery ? <button type='button' className='clear-btn' aria-label='Clear' onClick={() => setVoiceQuery('')}>×</button> : null}
-                            </div>
-                            {voicesLoading && <p className='muted' style={{ marginTop: 8 }}>Loading voices...</p>}
-                            {voicesError && <p className='warn' style={{ marginTop: 8 }}>{voicesError}</p>}
-                            {!voicesLoading && !voicesError && voices.length === 0 && <p className='muted' style={{ marginTop: 8 }}>No voices available.</p>}
-                            <div style={{ maxHeight: 260, overflow: 'auto', marginTop: 8, display: 'flex', flexDirection: 'column', gap: 8 }}>
-                              {filteredVoices.slice(0, 60).map((v) => (
-                                <div key={v.id} className={'choice-card' + (genVoiceover.voiceId === v.id ? ' active' : '')} style={{ alignItems: 'center' }} onClick={() => setGenVoiceover((vv) => ({ ...vv, voiceId: v.id, voiceName: v.name }))}>
-                                  <input type='radio' name='voicepick' checked={genVoiceover.voiceId === v.id} onChange={() => setGenVoiceover((vv) => ({ ...vv, voiceId: v.id, voiceName: v.name }))} />
-                                  <div className='choice-body' style={{ minWidth: 0 }}>
-                                    <div className='choice-title' style={{ display: 'flex', gap: 8, alignItems: 'center', flexWrap: 'wrap' }}>
-                                      <span>{v.name}</span>
-                                      {v.category === 'premade' && <span className='tiny' style={{ padding: '2px 6px', border: '1px solid #333', borderRadius: 999 }}>Premade</span>}
-                                    </div>
-                                    <div className='choice-desc'>{[v.gender, v.age, v.accent, v.use_case].filter(Boolean).join(' · ') || v.description || 'Voice'}</div>
-                                  </div>
-                                  {v.preview_url ? <button type='button' className='btn ghost small' onClick={(e) => { e.stopPropagation(); playPreview(v); }} style={{ flexShrink: 0 }}>{voicePreviewing === v.id ? 'Stop' : 'Preview'}</button> : null}
-                                </div>
-                              ))}
-                            </div>
+                            <VoicePickerList
+                              voices={voices}
+                              value={genVoiceover.voiceId || ''}
+                              onSelect={(id) => { const v = voices.find((x) => x.id === id); setGenVoiceover((vv) => ({ ...vv, voiceId: id, voiceName: v ? v.name : '' })); }}
+                              gender={gender}
+                              onGenderChange={changeGender}
+                              allowAuto={false}
+                              loading={voicesLoading}
+                              error={voicesError}
+                              onRetry={() => loadVoices(true)}
+                              onToast={showToast}
+                              maxHeight={260}
+                            />
                             {selectedVoice && <p className='tiny' style={{ marginTop: 8 }}>Selected: <b>{selectedVoice.name}</b></p>}
                           </div>
                         )}
@@ -1210,7 +1266,7 @@ const DUB_LANG_OPTIONS = [
   ['sw','Swahili'],['ro','Romanian'],['el','Greek'],['cs','Czech'],['hu','Hungarian'],
 ];
 
-function DubOptionsPanel({ dubLangs, setDubLangs, dubVoices, setDubVoices, dubOriginalAudio, setDubOriginalAudio, dubBurnCaptions, setDubBurnCaptions, voices, voicesLoading, voicesError, project, onPlayPreview }) {
+function DubOptionsPanel({ dubLangs, setDubLangs, dubVoices, setDubVoices, dubOriginalAudio, setDubOriginalAudio, dubBurnCaptions, setDubBurnCaptions, voices, voicesLoading, voicesError, onRetryVoices, onToast, project, onPlayPreview }) {
   const [voiceQueryLocal, setVoiceQueryLocal] = useState({});
   const transcript = project ? (project.transcript || (Array.isArray(project.transcripts) ? project.transcripts[0] : null)) : null;
   const segs = Array.isArray(transcript?.segments) ? transcript.segments : [];
@@ -1250,19 +1306,28 @@ function DubOptionsPanel({ dubLangs, setDubLangs, dubVoices, setDubVoices, dubOr
       <p className='tiny' style={{ marginTop: -4 }}>Selected: {dubLangs.length ? dubLangs.join(', ') : 'none'}</p>
 
       {dubLangs.map((lang) => {
-        const cfg = (dubVoices || {})[lang] || { mode: 'auto', voiceId: '', voiceName: '' };
-        const q = String(voiceQueryLocal[lang] || '').trim().toLowerCase();
-        const filtered = !q ? voices : voices.filter((v) => [v.name, v.gender, v.age, v.accent, v.description, v.use_case].join(' ').toLowerCase().includes(q));
+        const cfg = { mode: 'auto', voiceId: '', voiceName: '', gender: 'all', ...((dubVoices || {})[lang] || {}) };
         const selected = voices.find((v) => v.id === cfg.voiceId);
+        const gender = cfg.gender || 'all';
+        const changeGender = (g) => {
+          const cur = voices.find((v) => v.id === cfg.voiceId);
+          const ng = normalizeGender(g);
+          if (cfg.mode === 'manual' && ng && cur && normalizeGender(cur.gender) !== ng) setVoiceCfg(lang, { gender: g, mode: 'auto', voiceId: '', voiceName: '' });
+          else setVoiceCfg(lang, { gender: g });
+        };
         return (
           <div key={lang} style={{ marginTop: 10, padding: 12, background: '#0d0d10', border: '1px solid #24242a', borderRadius: 10 }}>
             <div style={{ fontWeight: 700, marginBottom: 8 }}>{DUB_LANG_OPTIONS.find(([c]) => c === lang)?.[1] || lang} voice</div>
+            <div className='tlabel' style={{ marginBottom: 6 }}>Voice gender</div>
+            <div style={{ marginBottom: 8 }}>
+              <GenderFilter value={gender} onChange={changeGender} />
+            </div>
             <div className='choice-grid' style={{ marginBottom: 8 }}>
               <label className={'choice-card' + (cfg.mode !== 'manual' ? ' active' : '')}>
                 <input type='radio' name={`dub-voice-mode-${lang}`} checked={cfg.mode !== 'manual'} onChange={() => setVoiceCfg(lang, { mode: 'auto' })} />
                 <div className='choice-body'>
-                  <div className='choice-title'>Auto (recommended)</div>
-                  <div className='choice-desc'>ClipFlix picks a suitable ElevenLabs voice for this language.</div>
+                  <div className='choice-title'>Auto (recommended{gender !== 'all' ? `, ${gender}` : ''})</div>
+                  <div className='choice-desc'>ClipFlix picks a suitable ElevenLabs voice for this language{gender !== 'all' ? ` (${gender} only)` : ''}.</div>
                 </div>
               </label>
               <label className={'choice-card' + (cfg.mode === 'manual' ? ' active' : '')}>
@@ -1275,24 +1340,19 @@ function DubOptionsPanel({ dubLangs, setDubLangs, dubVoices, setDubVoices, dubOr
             </div>
             {cfg.mode === 'manual' && (
               <div>
-                <div className='input-wrap'>
-                  <input placeholder='Search voices...' value={voiceQueryLocal[lang] || ''} onChange={(e) => setVoiceQueryLocal((m) => ({ ...m, [lang]: e.target.value }))} />
-                  {(voiceQueryLocal[lang] || '') ? <button type='button' className='clear-btn' onClick={() => setVoiceQueryLocal((m) => ({ ...m, [lang]: '' }))}>×</button> : null}
-                </div>
-                {voicesLoading && <p className='muted' style={{ marginTop: 8 }}>Loading voices...</p>}
-                {voicesError && <p className='warn' style={{ marginTop: 8 }}>{voicesError}</p>}
-                <div style={{ maxHeight: 220, overflow: 'auto', marginTop: 8, display: 'flex', flexDirection: 'column', gap: 8 }}>
-                  {filtered.slice(0, 50).map((v) => (
-                    <div key={v.id} className={'choice-card' + (cfg.voiceId === v.id ? ' active' : '')} style={{ alignItems: 'center' }} onClick={() => setVoiceCfg(lang, { voiceId: v.id, voiceName: v.name })}>
-                      <input type='radio' name={`dub-voice-${lang}`} checked={cfg.voiceId === v.id} onChange={() => setVoiceCfg(lang, { voiceId: v.id, voiceName: v.name })} />
-                      <div className='choice-body' style={{ minWidth: 0 }}>
-                        <div className='choice-title'>{v.name}</div>
-                        <div className='choice-desc'>{[v.gender, v.age, v.accent].filter(Boolean).join(' · ') || v.description || 'Voice'}</div>
-                      </div>
-                      {v.preview_url ? <button type='button' className='btn ghost small' onClick={(e) => { e.stopPropagation(); onPlayPreview(v); }}>Preview</button> : null}
-                    </div>
-                  ))}
-                </div>
+                <VoicePickerList
+                  voices={voices}
+                  value={cfg.voiceId || ''}
+                  onSelect={(id) => { const v = voices.find((x) => x.id === id); setVoiceCfg(lang, { voiceId: id, voiceName: v ? v.name : '' }); }}
+                  gender={gender}
+                  onGenderChange={changeGender}
+                  allowAuto={false}
+                  loading={voicesLoading}
+                  error={voicesError}
+                  onRetry={onRetryVoices}
+                  onToast={onToast}
+                  maxHeight={220}
+                />
                 {selected && <p className='tiny' style={{ marginTop: 8 }}>Selected: <b>{selected.name}</b></p>}
               </div>
             )}
@@ -1568,19 +1628,94 @@ function StoryboardPanel({ project, storyboard, busy, onStart, onReload, showToa
   const [saving, setSaving] = useState(false);
   const [regenBusy, setRegenBusy] = useState('');
   const [neuronsUsed, setNeuronsUsed] = useState(null);
+  const [pronText, setPronText] = useState('');
+  const [savingPron, setSavingPron] = useState(false);
+  const [previewBusy, setPreviewBusy] = useState('');
+  const [playingPreview, setPlayingPreview] = useState('');
+  const sceneAudioRef = useRef(null);
+  const sceneAudioUrlRef = useRef('');
+  const pronSignature = JSON.stringify(storyboard?.pronunciations || project?.options?.story?.pronunciations || []);
 
+  const imageSignature = scenes.map((sc) => sc.image_path || sc.image_url || '').join('|');
   useEffect(() => {
     (async () => {
       try {
         const start = new Date(); start.setUTCHours(0,0,0,0);
-        const { data } = await supabase.from('ai_logs').select('input_tokens').eq('model','cloudflare-flux-1-schnell').gte('created_at', start.toISOString());
-        const used = (data||[]).reduce((n,r)=>n + (Number(r.input_tokens)||0), 0);
+        const { data } = await supabase.from('ai_logs').select('input_tokens,prompt_tokens,raw').in('model', STORY_CF_MODELS).gte('created_at', start.toISOString());
+        const used = (data||[]).reduce((n,r)=>n + (Number(r.input_tokens != null ? r.input_tokens : ((r.raw && r.raw.neurons) || r.prompt_tokens))||0), 0);
         setNeuronsUsed(used);
       } catch {}
     })();
-  }, [project?.id, project?.status]);
+  }, [project?.id, project?.status, imageSignature]);
 
   useEffect(() => { setLocalScenes(Array.isArray(storyboard?.scenes) ? storyboard.scenes : []); }, [storyboard]);
+  useEffect(() => {
+    setPronText(pronunciationLines(storyboard?.pronunciations || project?.options?.story?.pronunciations || ''));
+  }, [project?.id, pronSignature]);
+
+  function stopScenePreview() {
+    try { if (sceneAudioRef.current) { sceneAudioRef.current.pause(); sceneAudioRef.current = null; } } catch {}
+    if (sceneAudioUrlRef.current) { try { URL.revokeObjectURL(sceneAudioUrlRef.current); } catch {} sceneAudioUrlRef.current = ''; }
+    setPlayingPreview('');
+  }
+
+  useEffect(() => () => { try { if (sceneAudioRef.current) sceneAudioRef.current.pause(); } catch {} if (sceneAudioUrlRef.current) { try { URL.revokeObjectURL(sceneAudioUrlRef.current); } catch {} } }, []);
+
+  async function savePronunciations() {
+    setSavingPron(true);
+    try {
+      const list = parsePronunciationLines(pronText);
+      const sbDoc = { ...(storyboard || {}), pronunciations: list };
+      const { error } = await supabase.from('projects').update({ storyboard: sbDoc }).eq('id', project.id);
+      if (error) throw error;
+      showToast(list.length ? 'Pronunciation list saved' : 'Pronunciation list cleared');
+      await onReload();
+    } catch (e) {
+      showToast((e && e.message) || String(e));
+    }
+    setSavingPron(false);
+  }
+
+  async function previewSceneVoice(i) {
+    const key = 'scene-' + i;
+    if (playingPreview === key) { stopScenePreview(); return; }
+    const scene = localScenes[i];
+    if (!scene) return;
+    setPreviewBusy(key);
+    stopScenePreview();
+    try {
+      const { data: { session } } = await supabase.auth.getSession();
+      const r = await fetch('/api/story/voice-preview', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Authorization: 'Bearer ' + (session?.access_token || '') },
+        body: JSON.stringify({
+          projectId: project.id,
+          sceneIndex: i,
+          narration: scene.narration || '',
+          voiceId: storyVoiceMode === 'manual' ? (storyVoiceId || '') : '',
+          gender: storyVoiceGender || 'all',
+          pronunciations: parsePronunciationLines(pronText),
+        }),
+      });
+      if (!r.ok) {
+        const j = await r.json().catch(() => ({}));
+        throw new Error(j.error || 'Voice preview failed');
+      }
+      const blob = await r.blob();
+      const url = URL.createObjectURL(blob);
+      sceneAudioUrlRef.current = url;
+      const a = new Audio(url);
+      sceneAudioRef.current = a;
+      a.onended = () => { if (sceneAudioUrlRef.current === url) { try { URL.revokeObjectURL(url); } catch {} sceneAudioUrlRef.current = ''; } setPlayingPreview((cur) => cur === key ? '' : cur); };
+      a.onerror = () => { setPlayingPreview((cur) => cur === key ? '' : cur); showToast('Could not play preview'); };
+      setPlayingPreview(key);
+      await a.play();
+    } catch (e) {
+      showToast((e && e.message) || String(e));
+      setPlayingPreview('');
+    }
+    setPreviewBusy('');
+  }
 
   async function saveScenes(nextScenes, msg) {
     setSaving(true);
@@ -1680,33 +1815,44 @@ function StoryboardPanel({ project, storyboard, busy, onStart, onReload, showToa
           <div className='tiny' style={{ marginBottom: 4 }}>Style bible (used for consistency)</div>
           <div className='tiny' style={{ color: '#ddd', lineHeight: 1.5 }}>
             <b>Style:</b> {storyboard.style_bible.art_style || '—'} · <b>Mood:</b> {storyboard.style_bible.mood || '—'} · <b>Palette:</b> {storyboard.style_bible.color_palette || '—'}
+            {(storyboard.meta?.tone || project?.options?.story?.tone) ? <> · <b>Tone:</b> {storyboard.meta?.tone || project?.options?.story?.tone}</> : null}
             {storyboard.style_bible.characters ? <><br /><b>Characters:</b> {storyboard.style_bible.characters}</> : null}
+            {storyboard.meta?.scriptReview ? <><br /><b>Script check:</b> {Object.entries(storyboard.meta.scriptReview).filter(([,v]) => v !== undefined && v !== null && v !== '').map(([k,v]) => `${k.replace('_score','')} ${v}`).join(' · ')}</> : null}
           </div>
         </div>
       )}
+
+      <div style={{ padding: 12, background: '#101014', border: '1px solid #2a2a2f', borderRadius: 12, marginBottom: 12 }}>
+        <div className='tlabel' style={{ marginBottom: 4 }}>Pronunciation list (optional)</div>
+        <p className='tiny' style={{ margin: '0 0 8px' }}>One pair per line: <b>term = spoken form</b>. Applied before each scene is voiced and to scene voice previews. Numbers, dates, symbols and abbreviations are normalized automatically for the spoken language.</p>
+        <textarea value={pronText} onChange={(e) => setPronText(e.target.value)} rows={3} style={{ width: '100%', resize: 'vertical', minHeight: 72 }} placeholder={'ElevenLabs = eleven labs\nDr. Okafor = Doctor Okafor\nNASA = N A S A'} />
+        <div style={{ marginTop: 8, display: 'flex', gap: 8, flexWrap: 'wrap', alignItems: 'center' }}>
+          <button type='button' className='btn ghost small' onClick={savePronunciations} disabled={savingPron || isBusyStatus}>{savingPron ? 'Saving...' : 'Save pronunciation list'}</button>
+          <span className='tiny'>Preview uses the current edited pronunciation list even before saving.</span>
+        </div>
+      </div>
 
       <div style={{ display: 'flex', flexDirection: 'column', gap: 12 }}>
         {localScenes.map((scene, i) => {
           const imgUrl = scene.image_url || (scene.image_path ? publicClipUrl(scene.image_path) : '');
           return (
-            <div key={scene.id || i} style={{ border: '1px solid #2a2a2f', borderRadius: 12, overflow: 'hidden', background: '#101014' }}>
-              <div style={{ display: 'flex', gap: 12, padding: 12, flexWrap: 'wrap' }}>
-                <div style={{ width: 140, minWidth: 140, aspectRatio: project?.options?.story?.format === '16:9' ? '16/9' : (project?.options?.story?.format === '1:1' ? '1/1' : (project?.options?.story?.format === '4:5' ? '4/5' : '9/16')), background: '#1a1a20', borderRadius: 10, overflow: 'hidden', position: 'relative', flexShrink: 0 }}>
-                  {imgUrl ? <img src={imgUrl} alt={'Scene ' + (i+1)} style={{ width: '100%', height: '100%', objectFit: 'cover', display: 'block' }} /> : <div className='thumb-fallback' style={{ minHeight: 120 }}>{isBusyStatus && project.status === 'imaging' ? '...' : 'No image'}</div>}
+            <div key={scene.id || i} className='scene-card'>
+              <div className='scene-image' style={storyAspectStyle(project, storyboard)}>
+                {imgUrl ? <img src={imgUrl} alt={'Scene ' + (i+1)} style={{ objectFit: 'contain' }} /> : <div className='thumb-fallback'>{isBusyStatus && project.status === 'imaging' ? '...' : 'No image'}</div>}
+              </div>
+              <div className='scene-body'>
+                <div className='scene-head'>
+                  <div style={{ fontWeight: 800 }}>Scene {i + 1}</div>
+                  <div className='tiny'>{scene.duration_est ? `~${Math.round(scene.duration_est)}s` : ''}</div>
                 </div>
-                <div style={{ flex: 1, minWidth: 0 }}>
-                  <div style={{ display: 'flex', justifyContent: 'space-between', gap: 8, alignItems: 'center', marginBottom: 8, flexWrap: 'wrap' }}>
-                    <div style={{ fontWeight: 800 }}>Scene {i + 1}</div>
-                    <div className='tiny'>{scene.duration_est ? `~${Math.round(scene.duration_est)}s` : ''}</div>
-                  </div>
-                  <label style={{ marginTop: 0 }}>Narration</label>
-                  <textarea value={scene.narration || ''} onChange={(e) => updateScene(i, { narration: e.target.value })} rows={3} style={{ width: '100%', resize: 'vertical', minHeight: 72 }} />
-                  <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap', marginTop: 8 }}>
-                    <button className='btn ghost small' onClick={() => persistScene(i)} disabled={saving || busy}>{saving ? 'Saving...' : 'Save text'}</button>
-                    <button className='btn ghost small' onClick={() => regenNarration(i)} disabled={!!regenBusy || busy || isBusyStatus}>{regenBusy === 'txt-'+i ? 'Working...' : 'Regenerate narration'}</button>
-                    <button className='btn ghost small' onClick={() => regenImage(i)} disabled={!!regenBusy || busy || isBusyStatus}>{regenBusy === 'img-'+i ? 'Working...' : (imgUrl ? 'Regenerate image' : 'Generate image')}</button>
-                    <button className='btn ghost small' onClick={() => deleteScene(i)} disabled={saving || busy || isBusyStatus || localScenes.length <= 1}>Delete</button>
-                  </div>
+                <label style={{ marginTop: 0 }}>Narration</label>
+                <textarea value={scene.narration || ''} onChange={(e) => updateScene(i, { narration: e.target.value })} rows={3} style={{ width: '100%', resize: 'vertical', minHeight: 72 }} />
+                <div className='scene-actions'>
+                  <button className='btn ghost small' onClick={() => persistScene(i)} disabled={saving || busy}>{saving ? 'Saving...' : 'Save text'}</button>
+                  <button className='btn ghost small' onClick={() => regenNarration(i)} disabled={!!regenBusy || busy || isBusyStatus}>{regenBusy === 'txt-'+i ? 'Working...' : 'Regenerate narration'}</button>
+                  <button className='btn ghost small' onClick={() => previewSceneVoice(i)} disabled={previewBusy === 'scene-'+i || busy || !String(scene.narration || '').trim()}>{previewBusy === 'scene-'+i ? 'Generating...' : (playingPreview === 'scene-'+i ? 'Stop preview' : 'Preview voice')}</button>
+                  <button className='btn ghost small' onClick={() => regenImage(i)} disabled={!!regenBusy || busy || isBusyStatus}>{regenBusy === 'img-'+i ? 'Working...' : (imgUrl ? 'Regenerate image' : 'Generate image')}</button>
+                  <button className='btn ghost small' onClick={() => deleteScene(i)} disabled={saving || busy || isBusyStatus || localScenes.length <= 1}>Delete</button>
                 </div>
               </div>
             </div>
@@ -1724,15 +1870,17 @@ function StoryboardPanel({ project, storyboard, busy, onStart, onReload, showToa
       {(() => {
         const used = Number(neuronsUsed || 0);
         const remaining = Math.max(0, 10000 - used);
-        const estPerImage = 4.8 * 4 + 9.6 * 4; // 4 tiles * 4.8 + 4 steps * 9.6 = 57.6
+        const fmt = storyFormatOf(project, storyboard);
+        const est = storyImageEstimate(fmt);
+        const estPerImage = est.neurons;
         const remainingImages = Math.floor(remaining / estPerImage);
         const needed = localScenes.filter(sc => !(sc.image_path || sc.image_url)).length;
         const plan = needed * estPerImage;
         return (
           <div style={{ marginTop: 10, padding: 10, background: '#101014', border: '1px solid #2a2a2f', borderRadius: 10 }}>
-            <div className='tiny'>Image budget today (Cloudflare FLUX.1 Schnell): <b style={{ color: '#ddd' }}>{Math.round(used).toLocaleString()}</b> / 10,000 neurons used · about <b style={{ color: remainingImages < 10 ? '#f6c36a' : '#7ee2a0' }}>{remainingImages}</b> images left today.</div>
+            <div className='tiny'>Image budget today (Cloudflare FLUX.2 Klein 4B, {fmt} = {est.width}×{est.height}, {est.tiles} tiles): <b style={{ color: '#ddd' }}>{Math.round(used).toLocaleString()}</b> / 10,000 neurons used · about <b style={{ color: remainingImages < 10 ? '#f6c36a' : '#7ee2a0' }}>{remainingImages}</b> images left today.</div>
             {needed > 0 && plan > remaining && <div className='warn' style={{ marginTop: 6, marginBottom: 0 }}>This storyboard needs about {needed} more image(s) (~{Math.round(plan)} neurons) but only ~{Math.round(remaining)} neurons remain today. You can continue anyway and retry tomorrow (saved scenes will be kept).</div>}
-            <div className='tiny' style={{ marginTop: 6 }}>Estimate is approximate (4-step preview, 1024×1024 = 4 tiles). Actual usage may vary.</div>
+            <div className='tiny' style={{ marginTop: 6 }}>Estimate: ~{Math.round(estPerImage)} neurons/image ({est.tiles} output tiles × {STORY_NEURONS_PER_TILE} neurons; FLUX.2 Klein 4B, 4 fixed steps, native {fmt} size). Actual usage may vary.</div>
           </div>
         );
       })()}

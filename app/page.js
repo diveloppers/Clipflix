@@ -5,6 +5,8 @@ import Link from 'next/link';
 import { upload } from '@vercel/blob/client';
 import { supabase } from '../lib/supabase';
 import { THEMES, DEFAULT_THEME, getStoredTheme, applyTheme, THEME_KEY } from '../lib/theme';
+import { VoicePickerSheet } from './components/VoicePicker';
+import { PREMADE_VOICES, mergeVoices, getCachedVoiceList, fetchVoicesWithRetry, normalizeGender } from '../lib/voices';
 
 function fmtDur(s) {
   const n = Math.max(0, Math.round(Number(s) || 0));
@@ -623,10 +625,64 @@ function AccountTab({ projects, storageBytes, onSignOut }) {
   );
 }
 
+const QUALITY_OPTIONS = [['720', '720p'], ['1080', '1080p'], ['1440', '1440p'], ['2160', '4K']];
+const CLIPS_OPTIONS = [[1, '1 clip'], [3, '3 clips'], [5, '5 clips'], [8, '8 clips'], [10, '10 clips']];
+const CAPTION_SIZE_OPTIONS = [['small', 'Small'], ['medium', 'Medium'], ['large', 'Large'], ['xl', 'XL']];
+const POST_LANG_OPTIONS = [['same', 'Same as video'], ['en', 'English']];
+const LONG_MODE_OPTIONS = [['best_segment', 'Best segment (one continuous stretch)'], ['highlights_reel', 'Highlights reel (stitched moments)']];
+const ONOFF_OPTIONS = [['on', 'On'], ['off', 'Off']];
+const STORY_ANGLE_OPTIONS = [['60s_story', '60 second story'], ['5_facts', '5 facts'], ['cliffhanger', 'Cliffhanger version'], ['simple', 'Explain it simply'], ['custom', 'Custom instruction']];
+const STORY_TONE_OPTIONS = [['cinematic', 'Cinematic'], ['emotional', 'Emotional'], ['funny', 'Funny'], ['documentary', 'Documentary']];
+const STORY_LENGTH_OPTIONS = [['30', '30 seconds'], ['60', '60 seconds'], ['90', '90 seconds'], ['180', '180 seconds (3 min)']];
+const IDEA_LENGTH_OPTIONS = [['short', 'Short'], ['long', 'Long']];
+const IDEA_SHORT_OPTIONS = [['30', '30 seconds'], ['60', '60 seconds'], ['90', '90 seconds']];
+const IDEA_LONG_OPTIONS = [['180', '3 minutes'], ['300', '5 minutes'], ['600', '10 minutes']];
+
+function labelFor(options, value) {
+  const hit = (options || []).find(([v]) => String(v) === String(value));
+  return hit ? hit[1] : String(value ?? '');
+}
+
+function OptionRow({ label, value, onClick, disabled }) {
+  return (
+    <button type='button' className='option-row' onClick={onClick} disabled={disabled}>
+      <span className='option-label'>{label}</span>
+      <span className='option-value'>{value}<span className='option-chev' aria-hidden='true'>›</span></span>
+    </button>
+  );
+}
+
+function PickerSheet({ sheet, onClose }) {
+  if (!sheet) return null;
+  const { title, options, value, onSelect } = sheet;
+  return (
+    <div className='sheet-overlay' onClick={onClose}>
+      <div className='sheet' onClick={(e) => e.stopPropagation()} role='dialog' aria-modal='true' aria-label={title}>
+        <div className='sheet-head'>
+          <div className='sheet-title'>{title}</div>
+          <button type='button' className='sheet-close' onClick={onClose} aria-label='Close'>×</button>
+        </div>
+        <div className='sheet-list'>
+          {(options || []).map(([v, l]) => {
+            const active = String(v) === String(value);
+            return (
+              <button key={String(v)} type='button' className={'sheet-option' + (active ? ' active' : '')} onClick={() => { onSelect(v); onClose(); }}>
+                <span>{l}</span>
+                {active ? <span className='sheet-check'>✓</span> : null}
+              </button>
+            );
+          })}
+        </div>
+      </div>
+    </div>
+  );
+}
+
 function SourceFields({ source, setSource }) {
   const s = source || {};
   const upd = (patch) => setSource({ ...s, ...patch });
   const tab = s.tab || 'youtube';
+  const [sheet, setSheet] = useState(null);
   return (
     <div>
       <div className='seg' style={{ marginBottom: 8 }}>
@@ -653,15 +709,14 @@ function SourceFields({ source, setSource }) {
           <input placeholder='https://... direct video URL' value={s.link || ''} onChange={(e) => upd({ link: e.target.value })} inputMode='url' />
         </div>
       )}
-      <div style={{ display: 'flex', gap: 8, alignItems: 'center', marginTop: 8 }}>
-        <span className='tiny'>Quality</span>
-        <select value={s.quality || '1080'} onChange={(e) => upd({ quality: e.target.value })} style={{ width: 'auto', minHeight: 40, padding: '8px 30px 8px 10px' }}>
-          <option value='720'>720p</option>
-          <option value='1080'>1080p</option>
-          <option value='1440'>1440p</option>
-          <option value='2160'>4K</option>
-        </select>
+      <div className='option-list' style={{ marginTop: 10 }}>
+        <OptionRow
+          label='Quality'
+          value={labelFor(QUALITY_OPTIONS, s.quality || '1080')}
+          onClick={() => setSheet({ title: 'Quality', options: QUALITY_OPTIONS, value: s.quality || '1080', onSelect: (v) => upd({ quality: v }) })}
+        />
       </div>
+      <PickerSheet sheet={sheet} onClose={() => setSheet(null)} />
     </div>
   );
 }
@@ -751,16 +806,28 @@ async function createIdeaProject({ title, options, outputFormats }) {
   return p;
 }
 
-function storyEstimate(lengthSec) {
+const STORY_CF_MODELS = ['cloudflare-flux-2-klein-4b', 'cloudflare-flux-1-schnell'];
+const STORY_CF_MODEL = 'cloudflare-flux-2-klein-4b';
+const STORY_NEURONS_PER_TILE = 26.05;
+const STORY_IMAGE_DIMS = { '9:16': [720, 1280], '16:9': [1280, 720], '1:1': [1024, 1024], '4:5': [864, 1080] };
+
+function storyImageEstimate(format) {
+  const [w, h] = STORY_IMAGE_DIMS[format] || STORY_IMAGE_DIMS['9:16'];
+  const tiles = Math.ceil(w / 512) * Math.ceil(h / 512);
+  return { width: w, height: h, tiles, neurons: tiles * STORY_NEURONS_PER_TILE };
+}
+
+function storyEstimate(lengthSec, format = '9:16') {
   const sec = Math.max(0, Number(lengthSec) || 0);
   const chapters = sec >= 180 ? Math.max(2, Math.ceil(sec / 100)) : 1;
   const images = sec >= 180 ? chapters * 9 : Math.max(6, Math.round(sec / 8));
-  const neurons = images * 57.6;
+  const perImage = storyImageEstimate(format);
+  const neurons = images * perImage.neurons;
   const voiceChars = Math.round(sec * 14);
-  return { chapters, images, neurons: Math.round(neurons), voiceChars };
+  return { chapters, images, neurons: Math.round(neurons), voiceChars, perImage };
 }
 
-function VideoModeCard({ mode, toast, voices, onDone }) {
+function VideoModeCard({ mode, toast, voices, voicesLoading, voicesError, onRetryVoices, onDone, selectedMode, onOpen, onBack }) {
   const [source, setSource] = useState(emptySource());
   const [clipLen, setClipLen] = useState('30-60');
   const [maxClips, setMaxClips] = useState(5);
@@ -770,6 +837,7 @@ function VideoModeCard({ mode, toast, voices, onDone }) {
   const [longMode, setLongMode] = useState('best_segment');
   const [storyAngle, setStoryAngle] = useState('60s_story');
   const [storyAngleText, setStoryAngleText] = useState('');
+  const [storyTone, setStoryTone] = useState('cinematic');
   const [storyLen, setStoryLen] = useState('60');
   const [language, setLanguage] = useState('auto');
   const [artStyle, setArtStyle] = useState('bold_cartoon');
@@ -779,9 +847,12 @@ function VideoModeCard({ mode, toast, voices, onDone }) {
   const [voiceEnabled, setVoiceEnabled] = useState(true);
   const [voiceMode, setVoiceMode] = useState('auto');
   const [voiceId, setVoiceId] = useState('');
+  const [voiceGender, setVoiceGender] = useState('all');
+  const [voiceSheet, setVoiceSheet] = useState(false);
   const [rights, setRights] = useState(false);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState('');
+  const [sheet, setSheet] = useState(null);
 
   const meta = {
     captions: { title: 'Clips + Captions', desc: 'Best moments from your video with burned-in captions.' },
@@ -798,7 +869,7 @@ function VideoModeCard({ mode, toast, voices, onDone }) {
         jumpCuts: false, hookOverlay: mode === 'post' ? false : true, smartReframe: true,
         captionStyle: 'bold', language: 'auto', captionLanguage: 'original', copyLanguage: mode === 'post' ? copyLang : 'same',
         outputType: 'shorts', captionSize,
-        voiceover: { enabled: false, mode: 'auto', voiceId: '', voiceName: '', mix: 'duck', volume: 0.9, language: 'same' },
+        voiceover: { enabled: false, mode: 'auto', voiceId: '', voiceName: '', mix: 'duck', volume: 0.9, language: 'same', gender: 'all' },
       };
       let options = base;
       let outputFormats = [format];
@@ -809,7 +880,7 @@ function VideoModeCard({ mode, toast, voices, onDone }) {
       } else if (mode === 'voiceover') {
         options = {
           ...base, captions: true, outputType: 'shorts', maxClips: Number(maxClips),
-          voiceover: { enabled: true, mode: voiceMode, voiceId: voiceMode === 'manual' ? voiceId : '', voiceName: '', mix: 'duck', volume: 0.9, language: 'same' },
+          voiceover: { enabled: true, mode: voiceMode, voiceId: voiceMode === 'manual' ? voiceId : '', voiceName: '', mix: 'duck', volume: 0.9, language: 'same', gender: voiceGender || 'all' },
           autoStartStage: 'generate',
         };
       } else if (mode === 'long') {
@@ -818,15 +889,15 @@ function VideoModeCard({ mode, toast, voices, onDone }) {
       } else if (mode === 'story') {
         if (!rights) throw new Error('Please confirm you own this content or have the rights before generating.');
         const story = {
-          angle: storyAngle, angleText: storyAngleText || '', lengthSec: Number(storyLen) || 60,
+          angle: storyAngle, angleText: storyAngleText || '', tone: storyTone || 'cinematic', lengthSec: Number(storyLen) || 60,
           artStyle, artStyleText: artStyleText || '', format: storyFormat || '9:16',
           captions: !!storyCaptions, voiceEnabled: !!voiceEnabled, voiceMode: voiceMode || 'auto',
-          voiceId: voiceMode === 'manual' ? (voiceId || '') : '', ideaText: '',
+          voiceId: voiceMode === 'manual' ? (voiceId || '') : '', voiceGender: voiceGender || 'all', ideaText: '',
           captionSize: 'large', language: language || 'auto', rightsOk: true,
         };
         options = {
           outputType: 'story', language: language || 'auto', captionSize: 'large', captionStyle: 'bold', hookOverlay: false,
-          voiceover: { enabled: !!voiceEnabled, mode: voiceMode || 'auto', voiceId: voiceMode === 'manual' ? (voiceId || '') : '', voiceName: '', mix: 'replace', volume: 1.0, language: 'same' },
+          voiceover: { enabled: !!voiceEnabled, mode: voiceMode || 'auto', voiceId: voiceMode === 'manual' ? (voiceId || '') : '', voiceName: '', mix: 'replace', volume: 1.0, language: 'same', gender: voiceGender || 'all' },
           story, autoStartStage: 'story_script',
         };
         outputFormats = [storyFormat || '9:16'];
@@ -842,175 +913,120 @@ function VideoModeCard({ mode, toast, voices, onDone }) {
     setBusy(false);
   }
 
-  const voicePicker = voiceEnabled && (
-    <div style={{ marginTop: 8 }}>
-      <label style={{ marginTop: 0 }}>Voice</label>
-      <select value={voiceMode} onChange={(e) => setVoiceMode(e.target.value)}>
-        <option value='auto'>Auto (AI picks)</option>
-        <option value='manual'>Choose a voice</option>
-      </select>
-      {voiceMode === 'manual' && (
-        <select style={{ marginTop: 6 }} value={voiceId} onChange={(e) => setVoiceId(e.target.value)}>
-          <option value=''>Select a voice...</option>
-          {voices.map((v) => <option key={v.id} value={v.id}>{v.name}{v.accent ? ` (${v.accent})` : ''}</option>)}
-        </select>
-      )}
-    </div>
-  );
+  if (selectedMode === null) {
+    return (
+      <button type='button' className='mode-card mode-card-btn' onClick={onOpen}>
+        <div className='mode-title'>{meta.title}</div>
+        <div className='mode-desc'>{meta.desc}</div>
+      </button>
+    );
+  }
+  if (selectedMode !== mode) return null;
 
-  const needsRights = mode === 'story';
+  const voiceValue = (voiceMode === 'manual' && voiceId) ? voiceId : '';
+  const selectedVoice = (voices || []).find((v) => v.id === voiceId);
+  const voiceLabel = (voiceMode === 'manual' && selectedVoice)
+    ? `${selectedVoice.name}${selectedVoice.gender ? ` (${selectedVoice.gender})` : ''}`
+    : ('Auto' + (voiceGender && voiceGender !== 'all' ? ` (${voiceGender})` : ' (AI picks)'));
+  const openVoiceSheet = () => setVoiceSheet(true);
+  const handleVoiceGender = (g) => {
+    setVoiceGender(g);
+    if (voiceMode === 'manual') {
+      const cur = (voices || []).find((v) => v.id === voiceId);
+      const ng = normalizeGender(g);
+      if (ng && cur && normalizeGender(cur.gender) !== ng) { setVoiceMode('auto'); setVoiceId(''); }
+    }
+  };
 
   return (
-    <ModeCard title={meta.title} desc={meta.desc} onStart={start} busy={busy} error={error} disabled={needsRights && !rights}>
-      <SourceFields source={source} setSource={setSource} />
-      {(mode === 'captions' || mode === 'post' || mode === 'voiceover') && (
-        <div className='field-grid' style={{ marginTop: 8 }}>
-          <div>
-            <label style={{ marginTop: 0 }}>Clip length</label>
-            <select value={clipLen} onChange={(e) => setClipLen(e.target.value)}>
-              {CLIP_LEN_OPTIONS.map(([v, l]) => <option key={v} value={v}>{l}</option>)}
-            </select>
-          </div>
-          <div>
-            <label style={{ marginTop: 0 }}>Clips per video</label>
-            <select value={maxClips} onChange={(e) => setMaxClips(Number(e.target.value))}>
-              {[1, 3, 5, 8, 10].map((n) => <option key={n} value={n}>{n + (n === 1 ? ' clip' : ' clips')}</option>)}
-            </select>
-          </div>
+    <div>
+      <button type='button' className='back-btn' onClick={onBack}>← Back</button>
+      <div className='card' style={{ padding: 16 }}>
+        <h2 className='section-title' style={{ marginBottom: 4 }}>{meta.title}</h2>
+        <p className='muted' style={{ marginTop: 0 }}>{meta.desc}</p>
+        <SourceFields source={source} setSource={setSource} />
+
+        <div className='option-list'>
+          {(mode === 'captions' || mode === 'post' || mode === 'voiceover') && <>
+            <OptionRow label='Clip length' value={labelFor(CLIP_LEN_OPTIONS, clipLen)} onClick={() => setSheet({ title: 'Clip length', options: CLIP_LEN_OPTIONS, value: clipLen, onSelect: setClipLen })} />
+            <OptionRow label='Clips per video' value={labelFor(CLIPS_OPTIONS, maxClips)} onClick={() => setSheet({ title: 'Clips per video', options: CLIPS_OPTIONS, value: maxClips, onSelect: (v) => setMaxClips(Number(v)) })} />
+            <OptionRow label='Format' value={labelFor(FORMAT_OPTIONS, format)} onClick={() => setSheet({ title: 'Format', options: FORMAT_OPTIONS, value: format, onSelect: setFormat })} />
+            {mode === 'post' ? (
+              <OptionRow label='Post text language' value={labelFor(POST_LANG_OPTIONS, copyLang)} onClick={() => setSheet({ title: 'Post text language', options: POST_LANG_OPTIONS, value: copyLang, onSelect: setCopyLang })} />
+            ) : (
+              <OptionRow label='Caption size' value={labelFor(CAPTION_SIZE_OPTIONS, captionSize)} onClick={() => setSheet({ title: 'Caption size', options: CAPTION_SIZE_OPTIONS, value: captionSize, onSelect: setCaptionSize })} />
+            )}
+            {mode === 'voiceover' && <OptionRow label='Voice' value={voiceLabel} onClick={openVoiceSheet} />}
+          </>}
+          {mode === 'long' && <>
+            <OptionRow label='Length' value='10–15 minutes (one 16:9 cut)' onClick={() => setSheet({ title: 'Length', options: [['10-15', '10–15 minutes (one 16:9 cut)']], value: '10-15', onSelect: () => {} })} />
+            <OptionRow label='Cut style' value={labelFor(LONG_MODE_OPTIONS, longMode)} onClick={() => setSheet({ title: 'Cut style', options: LONG_MODE_OPTIONS, value: longMode, onSelect: setLongMode })} />
+          </>}
+          {mode === 'story' && <>
+            <OptionRow label='Story angle' value={labelFor(STORY_ANGLE_OPTIONS, storyAngle)} onClick={() => setSheet({ title: 'Story angle', options: STORY_ANGLE_OPTIONS, value: storyAngle, onSelect: setStoryAngle })} />
+            {storyAngle === 'custom' && (
+              <div>
+                <label>Custom instruction</label>
+                <input value={storyAngleText} onChange={(e) => setStoryAngleText(e.target.value)} placeholder='e.g. Make it dramatic and mysterious' />
+              </div>
+            )}
+            <OptionRow label='Tone' value={labelFor(STORY_TONE_OPTIONS, storyTone)} onClick={() => setSheet({ title: 'Tone', options: STORY_TONE_OPTIONS, value: storyTone, onSelect: setStoryTone })} />
+            <OptionRow label='Target length' value={labelFor(STORY_LENGTH_OPTIONS, storyLen)} onClick={() => setSheet({ title: 'Target length', options: STORY_LENGTH_OPTIONS, value: storyLen, onSelect: setStoryLen })} />
+            <OptionRow label='Spoken language' value={labelFor(LANG_OPTIONS, language)} onClick={() => setSheet({ title: 'Spoken language', options: LANG_OPTIONS, value: language, onSelect: setLanguage })} />
+            <OptionRow label='Art style' value={labelFor(STYLE_OPTIONS, artStyle)} onClick={() => setSheet({ title: 'Art style', options: STYLE_OPTIONS, value: artStyle, onSelect: setArtStyle })} />
+            {artStyle === 'custom' && (
+              <div>
+                <label>Custom art style</label>
+                <input value={artStyleText} onChange={(e) => setArtStyleText(e.target.value)} placeholder='e.g. cinematic 3D, pastel colors' />
+              </div>
+            )}
+            <OptionRow label='Format' value={labelFor(FORMAT_OPTIONS, storyFormat)} onClick={() => setSheet({ title: 'Format', options: FORMAT_OPTIONS, value: storyFormat, onSelect: setStoryFormat })} />
+            <OptionRow label='Captions' value={storyCaptions ? 'On' : 'Off'} onClick={() => setSheet({ title: 'Captions', options: [[true, 'On'], [false, 'Off']], value: storyCaptions, onSelect: (v) => setStoryCaptions(!!v) })} />
+            <OptionRow label='AI voiceover' value={voiceEnabled ? 'On' : 'Off'} onClick={() => setSheet({ title: 'AI voiceover', options: [[true, 'On'], [false, 'Off']], value: voiceEnabled, onSelect: (v) => setVoiceEnabled(!!v) })} />
+            {voiceEnabled && <OptionRow label='Voice' value={voiceLabel} onClick={openVoiceSheet} />}
+          </>}
         </div>
-      )}
-      {(mode === 'captions' || mode === 'post' || mode === 'voiceover') && (
-        <div className='field-grid' style={{ marginTop: 8 }}>
-          <div>
-            <label style={{ marginTop: 0 }}>Format</label>
-            <select value={format} onChange={(e) => setFormat(e.target.value)}>
-              {FORMAT_OPTIONS.map(([v, l]) => <option key={v} value={v}>{l}</option>)}
-            </select>
-          </div>
-          {mode === 'post' ? (
-            <div>
-              <label style={{ marginTop: 0 }}>Post text language</label>
-              <select value={copyLang} onChange={(e) => setCopyLang(e.target.value)}>
-                <option value='same'>Same as video</option>
-                <option value='en'>English</option>
-              </select>
-            </div>
-          ) : (
-            <div>
-              <label style={{ marginTop: 0 }}>Caption size</label>
-              <select value={captionSize} onChange={(e) => setCaptionSize(e.target.value)}>
-                <option value='small'>Small</option>
-                <option value='medium'>Medium</option>
-                <option value='large'>Large</option>
-                <option value='xl'>XL</option>
-              </select>
-            </div>
-          )}
-        </div>
-      )}
-      {mode === 'post' && <p className='tiny' style={{ marginTop: 6, marginBottom: 0 }}>Captions are off. Clips include titles and post copy.</p>}
-      {mode === 'voiceover' && voicePicker}
-      {mode === 'long' && (
-        <div style={{ marginTop: 8 }}>
-          <label style={{ marginTop: 0 }}>Length</label>
-          <select value='10-15' disabled>
-            <option value='10-15'>10–15 minutes (one 16:9 cut)</option>
-          </select>
-          <label>Cut style</label>
-          <select value={longMode} onChange={(e) => setLongMode(e.target.value)}>
-            <option value='best_segment'>Best segment (one continuous stretch)</option>
-            <option value='highlights_reel'>Highlights reel (stitched moments)</option>
-          </select>
-          <p className='tiny' style={{ marginTop: 6, marginBottom: 0 }}>Source must be at least 10 minutes.</p>
-        </div>
-      )}
-      {mode === 'story' && (
-        <div style={{ marginTop: 8 }}>
-          <div className='field-grid'>
-            <div>
-              <label style={{ marginTop: 0 }}>Story angle</label>
-              <select value={storyAngle} onChange={(e) => setStoryAngle(e.target.value)}>
-                <option value='60s_story'>60 second story</option>
-                <option value='5_facts'>5 facts</option>
-                <option value='cliffhanger'>Cliffhanger version</option>
-                <option value='simple'>Explain it simply</option>
-                <option value='custom'>Custom instruction</option>
-              </select>
-            </div>
-            <div>
-              <label style={{ marginTop: 0 }}>Target length</label>
-              <select value={storyLen} onChange={(e) => setStoryLen(e.target.value)}>
-                <option value='30'>30 seconds</option>
-                <option value='60'>60 seconds</option>
-                <option value='90'>90 seconds</option>
-                <option value='180'>180 seconds (3 min)</option>
-              </select>
-            </div>
-          </div>
-          {storyAngle === 'custom' && (
-            <div>
-              <label>Custom instruction</label>
-              <input value={storyAngleText} onChange={(e) => setStoryAngleText(e.target.value)} placeholder='e.g. Make it dramatic and mysterious' />
-            </div>
-          )}
-          <div className='field-grid'>
-            <div>
-              <label>Spoken language</label>
-              <select value={language} onChange={(e) => setLanguage(e.target.value)}>
-                {LANG_OPTIONS.map(([v, l]) => <option key={v} value={v}>{l}</option>)}
-              </select>
-            </div>
-            <div>
-              <label>Art style</label>
-              <select value={artStyle} onChange={(e) => setArtStyle(e.target.value)}>
-                {STYLE_OPTIONS.map(([v, l]) => <option key={v} value={v}>{l}</option>)}
-              </select>
-            </div>
-          </div>
-          {artStyle === 'custom' && (
-            <div>
-              <label>Custom art style</label>
-              <input value={artStyleText} onChange={(e) => setArtStyleText(e.target.value)} placeholder='e.g. cinematic 3D, pastel colors' />
-            </div>
-          )}
-          <div className='field-grid'>
-            <div>
-              <label>Format</label>
-              <select value={storyFormat} onChange={(e) => setStoryFormat(e.target.value)}>
-                {FORMAT_OPTIONS.map(([v, l]) => <option key={v} value={v}>{l}</option>)}
-              </select>
-            </div>
-            <div>
-              <label>Captions</label>
-              <select value={storyCaptions ? 'on' : 'off'} onChange={(e) => setStoryCaptions(e.target.value === 'on')}>
-                <option value='on'>On</option>
-                <option value='off'>Off</option>
-              </select>
-            </div>
-          </div>
-          <div className='toggle-row' style={{ marginTop: 6 }}>
-            <div>
-              <div className='tlabel'>AI voiceover</div>
-              <div className='tdesc'>Off = captions only, using estimated scene timing.</div>
-            </div>
-            <label className='switch'>
-              <input type='checkbox' checked={voiceEnabled} onChange={(e) => setVoiceEnabled(e.target.checked)} />
-              <span className='slider' />
-            </label>
-          </div>
-          {voicePicker}
+
+        {mode === 'post' && <p className='tiny' style={{ marginTop: 6, marginBottom: 0 }}>Captions are off. Clips include titles and post copy.</p>}
+        {mode === 'long' && <p className='tiny' style={{ marginTop: 6, marginBottom: 0 }}>Source must be at least 10 minutes.</p>}
+        {mode === 'story' && <>
+          {!voiceEnabled && <p className='tiny' style={{ marginTop: 6, marginBottom: 0 }}>Captions only: no ElevenLabs characters are used.</p>}
+          <div className='tiny' style={{ marginTop: 8 }}>Images: Cloudflare FLUX.2 Klein 4B at {storyImageEstimate(storyFormat).width}×{storyImageEstimate(storyFormat).height} ({storyFormat}) · ~{Math.round(storyImageEstimate(storyFormat).neurons)} neurons/image. Free tier ~10,000 neurons/day (~{Math.floor(10000 / storyImageEstimate(storyFormat).neurons)} images).</div>
           <label style={{ display: 'flex', gap: 8, alignItems: 'flex-start', marginTop: 10, cursor: 'pointer' }}>
             <input type='checkbox' checked={rights} onChange={(e) => setRights(e.target.checked)} style={{ marginTop: 2 }} />
             <span className='tiny' style={{ color: '#ddd' }}>This is my own content or I have the rights to use it.</span>
           </label>
           <p className='tiny' style={{ marginTop: 6, marginBottom: 0, color: '#f6c36a' }}>Illustrated slideshow-style video with motion (not full animation). Add a new angle or real value to each remix.</p>
-        </div>
-      )}
-    </ModeCard>
+        </>}
+
+        {error && <p className='err' style={{ marginTop: 8, marginBottom: 0 }}>{error}</p>}
+        <button className='btn block' style={{ marginTop: 12 }} onClick={start} disabled={busy || (needsRights && !rights)}>{busy ? 'Starting...' : 'Start'}</button>
+      </div>
+      <PickerSheet sheet={sheet} onClose={() => setSheet(null)} />
+      <VoicePickerSheet
+        open={voiceSheet}
+        title='Voice'
+        voices={voices}
+        loading={voicesLoading}
+        error={voicesError}
+        onRetry={onRetryVoices}
+        value={voiceValue}
+        gender={voiceGender}
+        onGenderChange={handleVoiceGender}
+        allowAuto
+        autoLabel={'Auto' + (voiceGender && voiceGender !== 'all' ? ` (${voiceGender})` : ' (AI picks)')}
+        onSelect={(id) => {
+          if (!id) { setVoiceMode('auto'); setVoiceId(''); }
+          else { setVoiceMode('manual'); setVoiceId(id); }
+        }}
+        onClose={() => setVoiceSheet(false)}
+        onToast={toast}
+      />
+    </div>
   );
 }
 
-function IdeaVideoCard({ toast, usage, voices, onDone }) {
+function IdeaVideoCard({ toast, usage, voices, voicesLoading, voicesError, onRetryVoices, onDone, selectedMode, onOpen, onBack }) {
   const [ideaText, setIdeaText] = useState('');
   const [title, setTitle] = useState('');
   const [lengthKind, setLengthKind] = useState('short');
@@ -1018,18 +1034,23 @@ function IdeaVideoCard({ toast, usage, voices, onDone }) {
   const [longLen, setLongLen] = useState('180');
   const [format, setFormat] = useState('9:16');
   const [language, setLanguage] = useState('auto');
+  const [tone, setTone] = useState('cinematic');
   const [artStyle, setArtStyle] = useState('bold_cartoon');
   const [artStyleText, setArtStyleText] = useState('');
   const [captions, setCaptions] = useState(true);
   const [voiceEnabled, setVoiceEnabled] = useState(true);
   const [voiceMode, setVoiceMode] = useState('auto');
   const [voiceId, setVoiceId] = useState('');
+  const [voiceGender, setVoiceGender] = useState('all');
+  const [voiceSheet, setVoiceSheet] = useState(false);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState('');
+  const [sheet, setSheet] = useState(null);
 
   const lengthSec = Number(lengthKind === 'short' ? shortLen : longLen) || 60;
-  const est = storyEstimate(lengthSec);
-  const cfRemainingImgs = Math.max(0, Math.floor((10000 - Number(usage?.cfToday || 0)) / 57.6));
+  const formatEst = storyImageEstimate(format);
+  const est = storyEstimate(lengthSec, format);
+  const cfRemainingImgs = Math.max(0, Math.floor((10000 - Number(usage?.cfToday || 0)) / formatEst.neurons));
   const voiceRemaining = Math.max(0, 10000 - Number(usage?.voiceMonth || 0));
   const isLong = lengthKind === 'long';
   const overImages = est.images > cfRemainingImgs;
@@ -1040,15 +1061,16 @@ function IdeaVideoCard({ toast, usage, voices, onDone }) {
     try {
       if (!ideaText.trim()) throw new Error('Type a topic or paste a script first.');
       const story = {
-        angle: '60s_story', angleText: '', lengthSec, artStyle, artStyleText: artStyleText || '',
+        angle: '60s_story', angleText: '', tone: tone || 'cinematic', lengthSec, artStyle, artStyleText: artStyleText || '',
         format: format || '9:16', captions: !!captions, voiceEnabled: !!voiceEnabled,
         voiceMode: voiceMode || 'auto', voiceId: voiceMode === 'manual' ? (voiceId || '') : '',
+        voiceGender: voiceGender || 'all',
         ideaText: ideaText.trim(), captionSize: 'large', language: language || 'auto',
       };
       const options = {
         ideaText: ideaText.trim(), outputType: 'story', language: language || 'auto', captionSize: 'large',
         captionStyle: 'bold', hookOverlay: false,
-        voiceover: { enabled: !!voiceEnabled, mode: voiceMode || 'auto', voiceId: voiceMode === 'manual' ? (voiceId || '') : '', voiceName: '', mix: 'replace', volume: 1.0, language: 'same' },
+        voiceover: { enabled: !!voiceEnabled, mode: voiceMode || 'auto', voiceId: voiceMode === 'manual' ? (voiceId || '') : '', voiceName: '', mix: 'replace', volume: 1.0, language: 'same', gender: voiceGender || 'all' },
         story,
       };
       const t = (title || '').trim() || ideaText.trim().slice(0, 80).replace(/\s+/g, ' ').trim() || 'Story video';
@@ -1062,124 +1084,127 @@ function IdeaVideoCard({ toast, usage, voices, onDone }) {
     setBusy(false);
   }
 
+  if (selectedMode === null) {
+    return (
+      <button type='button' className='mode-card mode-card-btn' onClick={onOpen}>
+        <div className='mode-title'>Create My Own Video</div>
+        <div className='mode-desc'>A new video from your topic or script. No upload needed.</div>
+      </button>
+    );
+  }
+  if (selectedMode !== 'idea') return null;
+
+  const voiceValue = (voiceMode === 'manual' && voiceId) ? voiceId : '';
+  const selectedVoice = (voices || []).find((v) => v.id === voiceId);
+  const voiceLabel = (voiceMode === 'manual' && selectedVoice)
+    ? `${selectedVoice.name}${selectedVoice.gender ? ` (${selectedVoice.gender})` : ''}`
+    : ('Auto' + (voiceGender && voiceGender !== 'all' ? ` (${voiceGender})` : ' (AI picks)'));
+  const openVoiceSheet = () => setVoiceSheet(true);
+  const handleVoiceGender = (g) => {
+    setVoiceGender(g);
+    if (voiceMode === 'manual') {
+      const cur = (voices || []).find((v) => v.id === voiceId);
+      const ng = normalizeGender(g);
+      if (ng && cur && normalizeGender(cur.gender) !== ng) { setVoiceMode('auto'); setVoiceId(''); }
+    }
+  };
+  const durationOptions = lengthKind === 'short' ? IDEA_SHORT_OPTIONS : IDEA_LONG_OPTIONS;
+  const durationValue = lengthKind === 'short' ? shortLen : longLen;
+
   return (
-    <ModeCard title='Create My Own Video' desc='A new video from your topic or script. No upload needed.' onStart={start} busy={busy} error={error} disabled={!ideaText.trim()}>
-      <label style={{ marginTop: 0 }}>Project title (optional)</label>
-      <input placeholder='e.g. 5 facts about coffee' value={title} onChange={(e) => setTitle(e.target.value)} />
-      <label>Topic or script</label>
-      <textarea value={ideaText} onChange={(e) => setIdeaText(e.target.value)} placeholder='Type a topic or paste a full script...' rows={4} style={{ width: '100%', resize: 'vertical', minHeight: 96 }} />
-      <div className='field-grid' style={{ marginTop: 8 }}>
-        <div>
-          <label style={{ marginTop: 0 }}>Length</label>
-          <select value={lengthKind} onChange={(e) => setLengthKind(e.target.value)}>
-            <option value='short'>Short</option>
-            <option value='long'>Long</option>
-          </select>
+    <div>
+      <button type='button' className='back-btn' onClick={onBack}>← Back</button>
+      <div className='card' style={{ padding: 16 }}>
+        <h2 className='section-title' style={{ marginBottom: 4 }}>Create My Own Video</h2>
+        <p className='muted' style={{ marginTop: 0 }}>A new video from your topic or script. No upload needed.</p>
+        <label style={{ marginTop: 0 }}>Project title (optional)</label>
+        <input placeholder='e.g. 5 facts about coffee' value={title} onChange={(e) => setTitle(e.target.value)} />
+        <label>Topic or script</label>
+        <textarea value={ideaText} onChange={(e) => setIdeaText(e.target.value)} placeholder='Type a topic or paste a full script...' rows={4} style={{ width: '100%', resize: 'vertical', minHeight: 96 }} />
+
+        <div className='option-list'>
+          <OptionRow label='Length' value={labelFor(IDEA_LENGTH_OPTIONS, lengthKind)} onClick={() => setSheet({ title: 'Length', options: IDEA_LENGTH_OPTIONS, value: lengthKind, onSelect: setLengthKind })} />
+          <OptionRow label='Duration' value={labelFor(durationOptions, durationValue)} onClick={() => setSheet({ title: 'Duration', options: durationOptions, value: durationValue, onSelect: (v) => { if (lengthKind === 'short') setShortLen(v); else setLongLen(v); } })} />
+          <OptionRow label='Format' value={labelFor(FORMAT_OPTIONS, format)} onClick={() => setSheet({ title: 'Format', options: FORMAT_OPTIONS, value: format, onSelect: setFormat })} />
+          <OptionRow label='Spoken language' value={labelFor(LANG_OPTIONS, language)} onClick={() => setSheet({ title: 'Spoken language', options: LANG_OPTIONS, value: language, onSelect: setLanguage })} />
+          <OptionRow label='Tone' value={labelFor(STORY_TONE_OPTIONS, tone)} onClick={() => setSheet({ title: 'Tone', options: STORY_TONE_OPTIONS, value: tone, onSelect: setTone })} />
+          <OptionRow label='Art style' value={labelFor(STYLE_OPTIONS, artStyle)} onClick={() => setSheet({ title: 'Art style', options: STYLE_OPTIONS, value: artStyle, onSelect: setArtStyle })} />
+          {artStyle === 'custom' && <input value={artStyleText} onChange={(e) => setArtStyleText(e.target.value)} placeholder='e.g. cinematic 3D, pastel colors' />}
+          <OptionRow label='Captions' value={captions ? 'On' : 'Off'} onClick={() => setSheet({ title: 'Captions', options: [[true, 'On'], [false, 'Off']], value: captions, onSelect: (v) => setCaptions(!!v) })} />
+          <OptionRow label='AI voiceover' value={voiceEnabled ? 'On (ElevenLabs)' : 'Off (captions only)'} onClick={() => setSheet({ title: 'AI voiceover', options: [[true, 'On (ElevenLabs)'], [false, 'Off (captions only)']], value: voiceEnabled, onSelect: (v) => setVoiceEnabled(!!v) })} />
+          {voiceEnabled && <OptionRow label='Voice' value={voiceLabel} onClick={openVoiceSheet} />}
         </div>
-        <div>
-          <label style={{ marginTop: 0 }}>{lengthKind === 'short' ? 'Seconds' : 'Minutes'}</label>
-          {lengthKind === 'short' ? (
-            <select value={shortLen} onChange={(e) => setShortLen(e.target.value)}>
-              <option value='30'>30 seconds</option>
-              <option value='60'>60 seconds</option>
-              <option value='90'>90 seconds</option>
-            </select>
-          ) : (
-            <select value={longLen} onChange={(e) => setLongLen(e.target.value)}>
-              <option value='180'>3 minutes</option>
-              <option value='300'>5 minutes</option>
-              <option value='600'>10 minutes</option>
-            </select>
-          )}
-        </div>
+
+        {!voiceEnabled && <p className='tiny' style={{ marginTop: 6, marginBottom: 0 }}>Captions only: scenes use estimated durations and no ElevenLabs characters are used.</p>}
+        {isLong && (
+          <div style={{ marginTop: 10, padding: 10, background: '#101014', border: '1px solid #2a2a2f', borderRadius: 10 }}>
+            <div className='tlabel' style={{ marginBottom: 4 }}>Estimated usage for {Math.round(lengthSec / 60)} min</div>
+            <div className='tiny'>Chapters: <b>{est.chapters}</b> · Images: <b style={{ color: overImages ? '#f6c36a' : '#ddd' }}>{est.images}</b> (~{est.neurons.toLocaleString()} Cloudflare neurons at {formatEst.width}×{formatEst.height}, ~{Math.round(formatEst.neurons)} each) · about <b>{cfRemainingImgs}</b> images left today (10,000 neurons/day free).</div>
+            {voiceEnabled ? (
+              <div className='tiny' style={{ marginTop: 4 }}>Voice: about <b style={{ color: overVoice ? '#f6c36a' : '#ddd' }}>{est.voiceChars.toLocaleString()}</b> ElevenLabs characters · <b>{voiceRemaining.toLocaleString()}</b> characters left this month (10,000/month free).</div>
+            ) : (
+              <div className='tiny' style={{ marginTop: 4 }}>Voice is off: captions only, 0 ElevenLabs characters.</div>
+            )}
+            {(overImages || overVoice) && (
+              <div className='warn' style={{ marginTop: 6, marginBottom: 0 }}>
+                {overImages ? 'Estimated images exceed today\'s free image budget; progress is saved per chapter/scene and can resume tomorrow. ' : ''}
+                {overVoice ? 'Estimated voice exceeds the remaining monthly free characters; turn voice off (captions only) or shorten the video.' : ''}
+              </div>
+            )}
+            <div className='tiny' style={{ marginTop: 6 }}>Long videos are built and rendered in chapters; progress is saved so an interrupted run can resume.</div>
+          </div>
+        )}
+        {error && <p className='err' style={{ marginTop: 8, marginBottom: 0 }}>{error}</p>}
+        <button className='btn block' style={{ marginTop: 12 }} onClick={start} disabled={busy || !ideaText.trim()}>{busy ? 'Starting...' : 'Start'}</button>
       </div>
-      <div className='field-grid'>
-        <div>
-          <label>Format</label>
-          <select value={format} onChange={(e) => setFormat(e.target.value)}>
-            {FORMAT_OPTIONS.map(([v, l]) => <option key={v} value={v}>{l}</option>)}
-          </select>
-        </div>
-        <div>
-          <label>Spoken language</label>
-          <select value={language} onChange={(e) => setLanguage(e.target.value)}>
-            {LANG_OPTIONS.map(([v, l]) => <option key={v} value={v}>{l}</option>)}
-          </select>
-        </div>
-      </div>
-      <label>Art style</label>
-      <select value={artStyle} onChange={(e) => setArtStyle(e.target.value)}>
-        {STYLE_OPTIONS.map(([v, l]) => <option key={v} value={v}>{l}</option>)}
-      </select>
-      {artStyle === 'custom' && <input style={{ marginTop: 6 }} value={artStyleText} onChange={(e) => setArtStyleText(e.target.value)} placeholder='e.g. cinematic 3D, pastel colors' />}
-      <div className='field-grid'>
-        <div>
-          <label>Captions</label>
-          <select value={captions ? 'on' : 'off'} onChange={(e) => setCaptions(e.target.value === 'on')}>
-            <option value='on'>On</option>
-            <option value='off'>Off</option>
-          </select>
-        </div>
-        <div>
-          <label>AI voiceover</label>
-          <select value={voiceEnabled ? 'on' : 'off'} onChange={(e) => setVoiceEnabled(e.target.value === 'on')}>
-            <option value='on'>On (ElevenLabs)</option>
-            <option value='off'>Off (captions only)</option>
-          </select>
-        </div>
-      </div>
-      {voiceEnabled && (
-        <div style={{ marginTop: 8 }}>
-          <label style={{ marginTop: 0 }}>Voice</label>
-          <select value={voiceMode} onChange={(e) => setVoiceMode(e.target.value)}>
-            <option value='auto'>Auto (AI picks)</option>
-            <option value='manual'>Choose a voice</option>
-          </select>
-          {voiceMode === 'manual' && (
-            <select style={{ marginTop: 6 }} value={voiceId} onChange={(e) => setVoiceId(e.target.value)}>
-              <option value=''>Select a voice...</option>
-              {voices.map((v) => <option key={v.id} value={v.id}>{v.name}{v.accent ? ` (${v.accent})` : ''}</option>)}
-            </select>
-          )}
-        </div>
-      )}
-      {!voiceEnabled && <p className='tiny' style={{ marginTop: 6, marginBottom: 0 }}>Captions only: scenes use estimated durations and no ElevenLabs characters are used.</p>}
-      {isLong && (
-        <div style={{ marginTop: 10, padding: 10, background: '#101014', border: '1px solid #2a2a2f', borderRadius: 10 }}>
-          <div className='tlabel' style={{ marginBottom: 4 }}>Estimated usage for {Math.round(lengthSec / 60)} min</div>
-          <div className='tiny'>Chapters: <b>{est.chapters}</b> · Images: <b style={{ color: overImages ? '#f6c36a' : '#ddd' }}>{est.images}</b> (~{est.neurons.toLocaleString()} Cloudflare neurons) · about <b>{cfRemainingImgs}</b> images left today (10,000 neurons/day free).</div>
-          {voiceEnabled ? (
-            <div className='tiny' style={{ marginTop: 4 }}>Voice: about <b style={{ color: overVoice ? '#f6c36a' : '#ddd' }}>{est.voiceChars.toLocaleString()}</b> ElevenLabs characters · <b>{voiceRemaining.toLocaleString()}</b> characters left this month (10,000/month free).</div>
-          ) : (
-            <div className='tiny' style={{ marginTop: 4 }}>Voice is off: captions only, 0 ElevenLabs characters.</div>
-          )}
-          {(overImages || overVoice) && (
-            <div className='warn' style={{ marginTop: 6, marginBottom: 0 }}>
-              {overImages ? 'Estimated images exceed today\'s free image budget; progress is saved per chapter/scene and can resume tomorrow. ' : ''}
-              {overVoice ? 'Estimated voice exceeds the remaining monthly free characters; turn voice off (captions only) or shorten the video.' : ''}
-            </div>
-          )}
-          <div className='tiny' style={{ marginTop: 6 }}>Long videos are built and rendered in chapters; progress is saved so an interrupted run can resume.</div>
-        </div>
-      )}
-    </ModeCard>
+      <PickerSheet sheet={sheet} onClose={() => setSheet(null)} />
+      <VoicePickerSheet
+        open={voiceSheet}
+        title='Voice'
+        voices={voices}
+        loading={voicesLoading}
+        error={voicesError}
+        onRetry={onRetryVoices}
+        value={voiceValue}
+        gender={voiceGender}
+        onGenderChange={handleVoiceGender}
+        allowAuto
+        autoLabel={'Auto' + (voiceGender && voiceGender !== 'all' ? ` (${voiceGender})` : ' (AI picks)')}
+        onSelect={(id) => {
+          if (!id) { setVoiceMode('auto'); setVoiceId(''); }
+          else { setVoiceMode('manual'); setVoiceId(id); }
+        }}
+        onClose={() => setVoiceSheet(false)}
+        onToast={toast}
+      />
+    </div>
   );
 }
 
 function NewProjectTab({ toast, onCreated, onGoLibrary }) {
-  const [voices, setVoices] = useState([]);
+  const [voices, setVoices] = useState(() => getCachedVoiceList() || mergeVoices([]));
+  const [voicesLoading, setVoicesLoading] = useState(false);
+  const [voicesError, setVoicesError] = useState('');
   const [usage, setUsage] = useState({ cfToday: 0, voiceMonth: 0, loaded: false });
+  const [selectedMode, setSelectedMode] = useState(null);
+
+  const loadVoices = useCallback(async (force = false) => {
+    setVoicesLoading(true);
+    setVoicesError('');
+    try {
+      const { data: { session } } = await supabase.auth.getSession();
+      const res = await fetchVoicesWithRetry(session?.access_token || '', { force, timeoutMs: 8000, retries: 1 });
+      if (res.voices && res.voices.length) setVoices(res.voices);
+      if (res.error) setVoicesError(res.error);
+    } catch (e) {
+      setVoicesError((e && e.message) || 'Could not load voices.');
+    }
+    setVoicesLoading(false);
+  }, []);
 
   useEffect(() => {
     let cancelled = false;
-    (async () => {
-      try {
-        const { data: { session } } = await supabase.auth.getSession();
-        const r = await fetch('/api/voices', { headers: { Authorization: 'Bearer ' + (session?.access_token || '') } });
-        const j = await r.json().catch(() => ({}));
-        if (!cancelled && r.ok) setVoices(Array.isArray(j.voices) ? j.voices : []);
-      } catch {}
-    })();
+    loadVoices();
     (async () => {
       try {
         const now = new Date();
@@ -1190,7 +1215,7 @@ function NewProjectTab({ toast, onCreated, onGoLibrary }) {
         for (const row of (data || [])) {
           const model = String(row.model || '');
           const val = Number(row.input_tokens != null ? row.input_tokens : row.prompt_tokens) || 0;
-          if (model === 'cloudflare-flux-1-schnell' && new Date(row.created_at) >= dayStart) cfToday += val;
+          if (STORY_CF_MODELS.includes(model) && new Date(row.created_at) >= dayStart) cfToday += val;
           if (model.startsWith('elevenlabs')) voiceMonth += val;
         }
         if (!cancelled) setUsage({ cfToday, voiceMonth, loaded: true });
@@ -1199,22 +1224,18 @@ function NewProjectTab({ toast, onCreated, onGoLibrary }) {
       }
     })();
     return () => { cancelled = true; };
-  }, []);
+  }, [loadVoices]);
+
+  const closeScreen = () => setSelectedMode(null);
 
   return (
-    <div>
-      <div className='card' style={{ padding: 16 }}>
-        <h2 className='section-title' style={{ marginBottom: 4 }}>What do you want to make?</h2>
-        <p className='muted' style={{ marginTop: 0, marginBottom: 0 }}>Pick a card and press Start. Each card only shows its own options.</p>
-      </div>
-      <div className='mode-grid'>
-        <VideoModeCard mode='captions' toast={toast} voices={voices} onDone={onCreated} />
-        <VideoModeCard mode='post' toast={toast} voices={voices} onDone={onCreated} />
-        <VideoModeCard mode='voiceover' toast={toast} voices={voices} onDone={onCreated} />
-        <VideoModeCard mode='long' toast={toast} voices={voices} onDone={onCreated} />
-        <VideoModeCard mode='story' toast={toast} voices={voices} onDone={onCreated} />
-        <IdeaVideoCard toast={toast} usage={usage} voices={voices} onDone={onCreated} />
-      </div>
+    <div className={selectedMode === null ? 'mode-grid' : ''}>
+      <VideoModeCard mode='captions' toast={toast} voices={voices} voicesLoading={voicesLoading} voicesError={voicesError} onRetryVoices={() => loadVoices(true)} onDone={onCreated} selectedMode={selectedMode} onOpen={() => setSelectedMode('captions')} onBack={closeScreen} />
+      <VideoModeCard mode='post' toast={toast} voices={voices} voicesLoading={voicesLoading} voicesError={voicesError} onRetryVoices={() => loadVoices(true)} onDone={onCreated} selectedMode={selectedMode} onOpen={() => setSelectedMode('post')} onBack={closeScreen} />
+      <VideoModeCard mode='voiceover' toast={toast} voices={voices} voicesLoading={voicesLoading} voicesError={voicesError} onRetryVoices={() => loadVoices(true)} onDone={onCreated} selectedMode={selectedMode} onOpen={() => setSelectedMode('voiceover')} onBack={closeScreen} />
+      <VideoModeCard mode='long' toast={toast} voices={voices} voicesLoading={voicesLoading} voicesError={voicesError} onRetryVoices={() => loadVoices(true)} onDone={onCreated} selectedMode={selectedMode} onOpen={() => setSelectedMode('long')} onBack={closeScreen} />
+      <VideoModeCard mode='story' toast={toast} voices={voices} voicesLoading={voicesLoading} voicesError={voicesError} onRetryVoices={() => loadVoices(true)} onDone={onCreated} selectedMode={selectedMode} onOpen={() => setSelectedMode('story')} onBack={closeScreen} />
+      <IdeaVideoCard toast={toast} usage={usage} voices={voices} voicesLoading={voicesLoading} voicesError={voicesError} onRetryVoices={() => loadVoices(true)} onDone={onCreated} selectedMode={selectedMode} onOpen={() => setSelectedMode('idea')} onBack={closeScreen} />
     </div>
   );
 }

@@ -9,6 +9,7 @@ import time
 import math
 import hashlib
 import base64
+import signal
 import threading
 from pathlib import Path
 
@@ -574,6 +575,475 @@ def normalize_lang_code(value):
 
 
 
+def _detect_lang_simple(text):
+    t = str(text or '')
+    if re.search(r'[\u0600-\u06FF]', t): return 'ar'
+    if re.search(r'[\u0400-\u04FF]', t): return 'ru'
+    if re.search(r'[\u0900-\u097F]', t): return 'hi'
+    if re.search(r'[\u3040-\u30FF]', t): return 'ja'
+    if re.search(r'[\uAC00-\uD7AF]', t): return 'ko'
+    if re.search(r'[\u4E00-\u9FFF]', t): return 'zh'
+    return 'en'
+
+
+# ---------- Narration normalization before TTS ----------
+_TTS_ABBREV_EN = [
+    (r'\be\.g\.', 'for example'), (r'\bi\.e\.', 'that is'),
+    (r'\betc\.', 'et cetera'), (r'\bvs\.', 'versus'),
+    (r'\bapprox\.', 'approximately'), (r'\bMr\.', 'Mister'),
+    (r'\bMrs\.', 'Missus'), (r'\bMs\.', 'Miss'), (r'\bDr\.', 'Doctor'),
+    (r'\bProf\.', 'Professor'), (r'\bJr\.', 'Junior'), (r'\bSr\.', 'Senior'),
+    (r'\bInc\.', 'Incorporated'), (r'\bLtd\.', 'Limited'), (r'\bCorp\.', 'Corporation'),
+    (r'\bDept\.', 'Department'), (r'\bGov\.', 'Governor'), (r'\bSen\.', 'Senator'),
+    (r'\bRep\.', 'Representative'), (r'\bAve\.', 'Avenue'),
+    (r'\bBlvd\.', 'Boulevard'), (r'\bRd\.', 'Road'),
+    (r'\bJan\.', 'January'), (r'\bFeb\.', 'February'), (r'\bMar\.', 'March'),
+    (r'\bApr\.', 'April'), (r'\bJun\.', 'June'), (r'\bJul\.', 'July'),
+    (r'\bAug\.', 'August'), (r'\bSep\.', 'September'), (r'\bSept\.', 'September'),
+    (r'\bOct\.', 'October'), (r'\bNov\.', 'November'), (r'\bDec\.', 'December'),
+    (r'\bMon\.', 'Monday'), (r'\bTue\.', 'Tuesday'), (r'\bTues\.', 'Tuesday'),
+    (r'\bWed\.', 'Wednesday'), (r'\bThu\.', 'Thursday'), (r'\bThur\.', 'Thursday'),
+    (r'\bFri\.', 'Friday'), (r'\bSat\.', 'Saturday'), (r'\bSun\.', 'Sunday'),
+    (r'\bU\.S\.A\.', 'United States of America'),
+    (r'\bU\.S\.', 'United States'), (r'\bUSA\b', 'United States of America'),
+    (r'\bUK\b', 'United Kingdom'), (r'\bOK\b', 'okay'),
+]
+_TTS_MONTHS = {
+    'en': ['January','February','March','April','May','June','July','August','September','October','November','December'],
+    'es': ['enero','febrero','marzo','abril','mayo','junio','julio','agosto','septiembre','octubre','noviembre','diciembre'],
+    'fr': ['janvier','février','mars','avril','mai','juin','juillet','août','septembre','octobre','novembre','décembre'],
+    'pt': ['janeiro','fevereiro','março','abril','maio','junho','julho','agosto','setembro','outubro','novembro','dezembro'],
+    'de': ['Januar','Februar','März','April','Mai','Juni','Juli','August','September','Oktober','November','Dezember'],
+    'tr': ['Ocak','Şubat','Mart','Nisan','Mayıs','Haziran','Temmuz','Ağustos','Eylül','Ekim','Kasım','Aralık'],
+    'id': ['Januari','Februari','Maret','April','Mei','Juni','Juli','Agustus','September','Oktober','November','Desember'],
+    'ru': ['января','февраля','марта','апреля','мая','июня','июля','августа','сентября','октября','ноября','декабря'],
+    'ar': ['يناير','فبراير','مارس','أبريل','مايو','يونيو','يوليو','أغسطس','سبتمبر','أكتوبر','نوفمبر','ديسمبر'],
+    'hi': ['जनवरी','फ़रवरी','मार्च','अप्रैल','मई','जून','जुलाई','अगस्त','सितंबर','अक्टूबर','नवंबर','दिसंबर'],
+    'sw': ['Januari','Februari','Machi','Aprili','Mei','Juni','Julai','Agosti','Septemba','Oktoba','Novemba','Desemba'],
+}
+_TTS_SYMBOLS = {
+    'percent': {'en':'percent','es':'por ciento','fr':'pour cent','pt':'por cento','de':'Prozent','tr':'yüzde','id':'persen','ru':'процентов','ar':'بالمئة','hi':'प्रतिशत','sw':'asilimia','ja':'パーセント','ko':'퍼센트','zh':'百分之'},
+    'and': {'en':'and','es':'y','fr':'et','pt':'e','de':'und','tr':'ve','id':'dan','ru':'и','ar':'و','hi':'और','sw':'na','ja':'と','ko':'그리고','zh':'和'},
+    'plus': {'en':'plus','es':'más','fr':'plus','pt':'mais','de':'plus','tr':'artı','id':'ditambah','ru':'плюс','ar':'زائد','hi':'प्लस','sw':'pamoja na','ja':'プラス','ko':'더하기','zh':'加'},
+    'equals': {'en':'equals','es':'igual a','fr':'égale','pt':'igual a','de':'gleich','tr':'eşittir','id':'sama dengan','ru':'равно','ar':'يساوي','hi':'बराबर','sw':'ni sawa na','ja':'イコール','ko':'같다','zh':'等于'},
+    'at': {'en':'at','es':'arroba','fr':'arobase','pt':'arroba','de':'at','tr':'et','id':'at','ru':'собака','ar':'آت','hi':'एट','sw':'at','ja':'アット','ko':'골뱅이','zh':'艾特'},
+    'number': {'en':'number','es':'número','fr':'numéro','pt':'número','de':'Nummer','tr':'numara','id':'nomor','ru':'номер','ar':'رقم','hi':'संख्या','sw':'nambari','ja':'番号','ko':'번호','zh':'号'},
+    'degrees': {'en':'degrees','es':'grados','fr':'degrés','pt':'graus','de':'Grad','tr':'derece','id':'derajat','ru':'градусов','ar':'درجات','hi':'डिग्री','sw':'digrii','ja':'度','ko':'도','zh':'度'},
+}
+_TTS_UNITS_EN = [
+    (r'(?<=\d)\s?km/h\b', ' kilometers per hour'),
+    (r'(?<=\d)\s?mph\b', ' miles per hour'),
+    (r'(?<=\d)\s?km\b', ' kilometers'),
+    (r'(?<=\d)\s?kg\b', ' kilograms'),
+    (r'(?<=\d)\s?cm\b', ' centimeters'),
+    (r'(?<=\d)\s?mm\b', ' millimeters'),
+    (r'(?<=\d)\s?ft\b', ' feet'),
+    (r'(?<=\d)\s?lbs\b', ' pounds'),
+    (r'(?<=\d)\s?oz\b', ' ounces'),
+    (r'(?<=\d)\s?GB\b', ' gigabytes'),
+    (r'(?<=\d)\s?MB\b', ' megabytes'),
+    (r'(?<=\d)\s?TB\b', ' terabytes'),
+    (r'(?<=\d)\s?hrs?\b', ' hours'),
+    (r'(?<=\d)\s?mins?\b', ' minutes'),
+    (r'(?<=\d)\s?secs?\b', ' seconds'),
+]
+_TTS_CURRENCIES = {
+    '$': {'en': ('dollars','cents'), 'es': ('dólares','centavos'), 'fr': ('dollars','cents'), 'pt': ('dólares','centavos'), 'de': ('Dollar','Cent'), 'tr': ('dolar','sent'), 'id': ('dolar','sen'), 'ru': ('долларов','центов'), 'ar': ('دولار','سنت'), 'hi': ('डॉलर','सेंट')},
+    '€': {'en': ('euros','cents'), 'es': ('euros','céntimos'), 'fr': ('euros','centimes'), 'pt': ('euros','cêntimos'), 'de': ('Euro','Cent'), 'tr': ('avro','sent'), 'id': ('euro','sen'), 'ru': ('евро','центов'), 'ar': ('يورو','سنت'), 'hi': ('यूरो','सेंट')},
+    '£': {'en': ('pounds','pence'), 'es': ('libras','peniques'), 'fr': ('livres','pence'), 'pt': ('libras','pence'), 'de': ('Pfund','Pence'), 'tr': ('sterlin','peni'), 'id': ('pound','pence'), 'ru': ('фунтов','пенсов'), 'ar': ('جنيه','بنس'), 'hi': ('पाउंड','पेंस')},
+    '¥': {'en': ('yen',''), 'es': ('yenes',''), 'fr': ('yens',''), 'pt': ('ienes',''), 'de': ('Yen',''), 'tr': ('yen',''), 'id': ('yen',''), 'ru': ('иен',''), 'ar': ('ين',''), 'hi': ('येन','')},
+}
+
+
+def _en_int_words(n):
+    n = int(n)
+    if n == 0:
+        return 'zero'
+    ones = ['', 'one','two','three','four','five','six','seven','eight','nine','ten','eleven','twelve','thirteen','fourteen','fifteen','sixteen','seventeen','eighteen','nineteen']
+    tens = ['', '', 'twenty','thirty','forty','fifty','sixty','seventy','eighty','ninety']
+    if n < 0:
+        return 'minus ' + _en_int_words(-n)
+    if n < 20:
+        return ones[n]
+    if n < 100:
+        return tens[n // 10] + (('-' + ones[n % 10]) if n % 10 else '')
+    if n < 1000:
+        return ones[n // 100] + ' hundred' + ((', ' + _en_int_words(n % 100)) if n % 100 else '')
+    for size, name in ((10**12, 'trillion'), (10**9, 'billion'), (10**6, 'million'), (1000, 'thousand')):
+        if n >= size:
+            return _en_int_words(n // size) + ' ' + name + ((', ' + _en_int_words(n % size)) if n % size else '')
+    return str(n)
+
+
+def _en_year_words(y):
+    y = int(y)
+    hi, lo = y // 100, y % 100
+    if y < 1000:
+        return _number_to_words(y, 'en')
+    if lo == 0:
+        return _number_to_words(hi, 'en') + ' hundred'
+    if lo < 10:
+        return _number_to_words(hi, 'en') + ' oh ' + _number_to_words(lo, 'en')
+    return _number_to_words(hi, 'en') + ' ' + _number_to_words(lo, 'en')
+
+
+def _number_to_words(value, lang='en', ordinal=False):
+    lang = normalize_lang_code(lang) or 'en'
+    try:
+        from num2words import num2words
+        lm = {'en':'en','ar':'ar','es':'es','fr':'fr','pt':'pt','de':'de','ru':'ru','tr':'tr','id':'id','ja':'ja','ko':'ko'}
+        target = lm.get(lang, lang)
+        out = num2words(float(value) if isinstance(value, float) else int(value), lang=target, to='ordinal' if ordinal else 'cardinal')
+        return str(out).replace('-', ' ')
+    except Exception:
+        pass
+    if lang != 'en':
+        # LLM proofread pass handles other languages; leave digits if no local converter.
+        return str(value)
+    if ordinal:
+        try:
+            n = int(value)
+            special = {1:'first',2:'second',3:'third',4:'fourth',5:'fifth',6:'sixth',7:'seventh',8:'eighth',9:'ninth',10:'tenth',11:'eleventh',12:'twelfth'}
+            if n in special: return special[n]
+            def ord_word(w):
+                m = {'one':'first','two':'second','three':'third','five':'fifth','eight':'eighth','nine':'ninth','twelve':'twelfth'}
+                if w in m: return m[w]
+                if w.endswith('y'): return w[:-1] + 'ieth'
+                return w + 'th'
+            base = _en_int_words(n).replace(',', '')
+            if '-' in base:
+                parts = base.split('-')
+                parts[-1] = ord_word(parts[-1])
+                return '-'.join(parts)
+            words = base.split(' ')
+            words[-1] = ord_word(words[-1])
+            return ' '.join(words)
+        except Exception:
+            return str(value)
+    if isinstance(value, float):
+        if abs(value - round(value)) < 1e-9:
+            return _en_int_words(int(round(value)))
+        whole = int(value)
+        frac = str(value).split('.', 1)[1]
+        return _en_int_words(whole) + ' point ' + ' '.join(_en_int_words(int(c)) for c in frac)
+    try:
+        return _en_int_words(int(value)).replace(',', '')
+    except Exception:
+        return str(value)
+
+
+def _parse_pronunciations(raw):
+    items = []
+    def add(term, say):
+        term = str(term or '').strip()
+        say = str(say or '').strip()
+        if term and say:
+            items.append((term, say))
+    if isinstance(raw, dict):
+        for k, v in raw.items():
+            add(k, v)
+    elif isinstance(raw, list):
+        for it in raw:
+            if isinstance(it, dict):
+                add(it.get('term') or it.get('from') or it.get('word') or it.get('grapheme'), it.get('say') or it.get('replacement') or it.get('to') or it.get('pronunciation') or it.get('alias'))
+            elif isinstance(it, str):
+                for sep in ('=>', '=', ':', '->'):
+                    if sep in it:
+                        a, b = it.split(sep, 1)
+                        add(a, b)
+                        break
+    elif isinstance(raw, str):
+        for line in raw.splitlines():
+            line = line.strip()
+            if not line or line.startswith('#'):
+                continue
+            for sep in ('=>', '=', ':', '->'):
+                if sep in line:
+                    a, b = line.split(sep, 1)
+                    add(a, b)
+                    break
+    # longest terms first to avoid partial overrides
+    items.sort(key=lambda x: len(x[0]), reverse=True)
+    return items
+
+
+def apply_pronunciation_list(text, pronunciations):
+    out = str(text or '')
+    for term, say in _parse_pronunciations(pronunciations):
+        try:
+            pattern = r'(?<!\w)' + re.escape(term) + r'(?!\w)'
+            out = re.sub(pattern, say, out, flags=re.IGNORECASE | re.UNICODE)
+        except Exception:
+            out = out.replace(term, say)
+    return out
+
+
+def _localize_word(table, lang, fallback=''):
+    return (table.get(lang) or table.get('en') or fallback)
+
+
+def normalize_narration_for_tts(text, language=None, pronunciations=None):
+    """Expand numbers, dates, currency, symbols and abbreviations into natural
+    spoken form for the chosen language before sending to TTS. The LLM
+    proofread pass also normalizes language-specific cases; this deterministic
+    pass is the safety net and applies the editable pronunciation list last."""
+    s = str(text or '').strip()
+    if not s:
+        return ''
+    lang = normalize_lang_code(language) or _detect_lang_simple(s)
+    months = _TTS_MONTHS.get(lang) or _TTS_MONTHS['en']
+
+    # URLs and emails -> readable
+    s = re.sub(r'https?://(\S+)', lambda m: re.sub(r'[./_-]+', ' ', m.group(1)), s)
+    s = re.sub(r'\b([A-Za-z0-9._%+-]+)@([A-Za-z0-9.-]+)\.[A-Za-z]{2,}\b', lambda m: m.group(1).replace('.', ' ') + ' at ' + m.group(2).replace('.', ' ') + ' dot ' + m.group(0).rsplit('.', 1)[-1], s)
+
+    # Dates: YYYY-MM-DD
+    def date_ymd(m):
+        y, mo, d = int(m.group(1)), int(m.group(2)), int(m.group(3))
+        if not (1 <= mo <= 12 and 1 <= d <= 31):
+            return m.group(0)
+        if lang == 'en':
+            d_txt = _number_to_words(d, lang, ordinal=True)
+            return f"{months[mo-1]} {d_txt}, {_en_year_words(y)}"
+        return f"{_number_to_words(d, lang)} {months[mo-1]} {_number_to_words(y, lang)}"
+    s = re.sub(r'\b(\d{4})-(\d{1,2})-(\d{1,2})\b', date_ymd, s)
+
+    # Dates: MM/DD/YYYY (en) or DD/MM/YYYY (other)
+    def date_slash(m):
+        a, b, y = int(m.group(1)), int(m.group(2)), int(m.group(3))
+        if lang == 'en':
+            mo, d = a, b
+        else:
+            d, mo = a, b
+        if not (1 <= mo <= 12 and 1 <= d <= 31):
+            return m.group(0)
+        if lang == 'en':
+            return f"{months[mo-1]} {_number_to_words(d, lang, ordinal=True)}, {_en_year_words(y)}"
+        return f"{_number_to_words(d, lang)} {months[mo-1]} {_number_to_words(y, lang)}"
+    s = re.sub(r'\b(\d{1,2})/(\d{1,2})/(\d{4})\b', date_slash, s)
+
+    # Times: HH:MM
+    def time_hm(m):
+        h, mi = int(m.group(1)), int(m.group(2))
+        if h > 23 or mi > 59:
+            return m.group(0)
+        suffix = ''
+        h12 = h
+        if lang == 'en':
+            ampm = 'AM' if h < 12 else 'PM'
+            h12 = h % 12 or 12
+            suffix = ' ' + ampm
+        htxt = _number_to_words(h12, lang)
+        if mi == 0:
+            return htxt + " o'clock" + suffix if lang == 'en' else f"{htxt} {suffix}".strip()
+        return f"{htxt} {_number_to_words(mi, lang)}{suffix}"
+    s = re.sub(r'\b(\d{1,2}):(\d{2})\b', time_hm, s)
+
+    # Currency values
+    def money(m):
+        sym, raw = m.group(1), m.group(2).replace(',', '')
+        try:
+            val = float(raw)
+        except Exception:
+            return m.group(0)
+        cur = _TTS_CURRENCIES.get(sym, {})
+        names = _localize_word(cur, lang, ('', '')) if cur else None
+        if isinstance(names, tuple):
+            major, minor = names
+        else:
+            major, minor = ('', '')
+        whole = int(val)
+        frac = int(round((val - whole) * 100))
+        if lang == 'en':
+            out = _number_to_words(whole, lang) + ' ' + (major or 'units')
+            if frac:
+                out += ' and ' + _number_to_words(frac, lang) + ' ' + (minor or 'cents')
+            return out
+        # For other languages, LLM pass normally handles this. Spoken-friendly fallback:
+        return f"{_number_to_words(whole, lang)} {major}".strip()
+    s = re.sub(r'([$€£¥])\s?(\d[\d,]*(?:\.\d{1,2})?)', money, s)
+
+    # Percent
+    percent_word = _localize_word(_TTS_SYMBOLS['percent'], lang, 'percent')
+    def pct(m):
+        num = m.group(1).replace(',', '')
+        try:
+            val = float(num) if '.' in num else int(num)
+            return _number_to_words(val, lang) + ' ' + percent_word
+        except Exception:
+            return m.group(0)
+    if lang == 'en':
+        s = re.sub(r'(\d[\d,]*(?:\.\d+)?)\s?%', pct, s)
+    else:
+        def pct_other(m):
+            raw = m.group(1).replace(',', '')
+            try:
+                val = float(raw) if '.' in raw else int(raw)
+                return _number_to_words(val, lang) + ' ' + percent_word
+            except Exception:
+                return m.group(1) + ' ' + percent_word
+        s = re.sub(r'(\d[\d,]*(?:\.\d+)?)\s?%', pct_other, s)
+
+    # Abbreviations (language-specific map for English; LLM handles others)
+    if lang == 'en':
+        s = re.sub(r'\bSt\.\s+(?=[A-Z])', 'Saint ', s)
+        s = re.sub(r'\bSt\.', 'Street', s)
+        for pat, repl in _TTS_ABBREV_EN:
+            s = re.sub(pat, repl, s, flags=re.IGNORECASE if pat not in (r'\bOK\b', r'\bUK\b', r'\bUSA\b') else 0)
+        for pat, repl in _TTS_UNITS_EN:
+            s = re.sub(pat, repl, s, flags=re.IGNORECASE)
+    else:
+        # Common unit expansions in Latin/other scripts; LLM proofread covers native forms.
+        s = re.sub(r'(?<=\d)\s?km\b', ' ' + _localize_word({'en':'kilometers','es':'kilómetros','fr':'kilomètres','pt':'quilômetros','de':'Kilometer','tr':'kilometre','id':'kilometer','ru':'километров'}, lang, 'km'), s, flags=re.IGNORECASE)
+
+    # Symbols
+    s = s.replace('&', ' ' + _localize_word(_TTS_SYMBOLS['and'], lang, 'and') + ' ')
+    s = s.replace('+', ' ' + _localize_word(_TTS_SYMBOLS['plus'], lang, 'plus') + ' ')
+    s = s.replace('=', ' ' + _localize_word(_TTS_SYMBOLS['equals'], lang, 'equals') + ' ')
+    s = s.replace('@', ' ' + _localize_word(_TTS_SYMBOLS['at'], lang, 'at') + ' ')
+    s = s.replace('°', ' ' + _localize_word(_TTS_SYMBOLS['degrees'], lang, 'degrees') + ' ')
+    s = re.sub(r'#\s?(?=\d)', _localize_word(_TTS_SYMBOLS['number'], lang, 'number') + ' ', s)
+
+    # Remaining numbers / ordinals
+    def ordinal_repl(m):
+        return _number_to_words(int(m.group(1)), lang, ordinal=True)
+    s = re.sub(r'\b(\d{1,4})(?:st|nd|rd|th)\b', ordinal_repl, s, flags=re.IGNORECASE)
+    def number_repl(m):
+        raw = m.group(0).replace(',', '')
+        if re.fullmatch(r'\d{1,3}(?:,\d{3})+', m.group(0)) or re.fullmatch(r'\d+', m.group(0)) or re.fullmatch(r'\d+\.\d+', m.group(0)):
+            try:
+                if '.' in raw:
+                    return _number_to_words(float(raw), lang)
+                if len(raw) == 4 and 1900 <= int(raw) <= 2099 and lang == 'en':
+                    # years read naturally: twenty twenty-four
+                    y = int(raw)
+                    hi, lo = y // 100, y % 100
+                    if lo == 0:
+                        return _number_to_words(hi, lang) + ' hundred'
+                    if lo < 10:
+                        return _number_to_words(hi, lang) + ' oh ' + _number_to_words(lo, lang)
+                    return _number_to_words(hi, lang) + ' ' + _number_to_words(lo, lang)
+                return _number_to_words(int(raw), lang)
+            except Exception:
+                return m.group(0)
+        return m.group(0)
+    s = re.sub(r'\b\d{1,3}(?:,\d{3})+(?:\.\d+)?\b|\b\d+\.\d+\b|\b\d+\b', number_repl, s)
+
+    # Currency words for non-English where symbol was replaced but number remained? handled above.
+    # Clean spacing around punctuation
+    s = re.sub(r'\s+', ' ', s)
+    s = re.sub(r'\s+([,.;:!?])', r'\1', s)
+    s = re.sub(r'([(\[])\s+', r'\1', s)
+    s = re.sub(r'\s+([)\]])', r'\1', s)
+    s = s.strip()
+    # Editable pronunciation list always wins at the very end.
+    s = apply_pronunciation_list(s, pronunciations)
+    return re.sub(r'\s+', ' ', s).strip()
+
+
+ELEVEN_VOICE_SETTINGS = {
+    'stability': 0.5,
+    'similarity_boost': 0.8,
+    'style': 0.0,
+    'use_speaker_boost': True,
+    'speed': 1.0,
+}
+ELEVEN_MODEL_V4 = 'eleven_v4'
+ELEVEN_MODEL_PRIORITY = ['eleven_v4', 'eleven_v3', 'eleven_multilingual_v2', 'eleven_flash_v2_5']
+_ELEVEN_MODEL_CACHE = {'key': None, 'at': 0.0, 'data': None}
+
+
+def _eleven_settings_for_model(model_id):
+    # Keep settings explicit and stable across every scene/request.
+    if str(model_id or '').startswith('eleven_v4'):
+        return {'stability': ELEVEN_VOICE_SETTINGS['stability'], 'similarity_boost': ELEVEN_VOICE_SETTINGS['similarity_boost']}
+    return dict(ELEVEN_VOICE_SETTINGS)
+
+
+def _eleven_models_available():
+    """Cache /v1/models + /v1/user/subscription so we pick the best model
+    actually available on the account's plan."""
+    key = elevenlabs_key()
+    if not key:
+        return []
+    now = time.time()
+    if _ELEVEN_MODEL_CACHE.get('key') == key and _ELEVEN_MODEL_CACHE.get('data') is not None and now - float(_ELEVEN_MODEL_CACHE.get('at') or 0) < 3600:
+        return _ELEVEN_MODEL_CACHE['data']
+    out = []
+    try:
+        r = requests.get('https://api.elevenlabs.io/v1/models', headers={'xi-api-key': key}, timeout=15)
+        if r.ok:
+            models = r.json()
+            if isinstance(models, list):
+                for m in models:
+                    if not isinstance(m, dict):
+                        continue
+                    if m.get('can_do_text_to_speech') is False:
+                        continue
+                    if m.get('requires_alpha_access'):
+                        continue
+                    out.append(m)
+    except Exception as e:
+        log('elevenlabs models lookup failed: ' + safe_msg(e))
+    # Subscription lookup is best-effort; used to log plan/tier and avoid paid-only gating surprises.
+    tier = ''
+    try:
+        sr = requests.get('https://api.elevenlabs.io/v1/user/subscription', headers={'xi-api-key': key}, timeout=10)
+        if sr.ok:
+            tier = str((sr.json() or {}).get('tier') or '')
+    except Exception:
+        pass
+    if tier:
+        log('elevenlabs plan tier=' + tier)
+    # Extract model ids
+    ids = [str(m.get('model_id') or '') for m in out if m.get('model_id')]
+    _ELEVEN_MODEL_CACHE.update({'key': key, 'at': now, 'data': out, 'ids': ids, 'tier': tier})
+    return out
+
+
+def elevenlabs_model_candidates(language=None):
+    """Priority-ordered model ids, best available on the plan first."""
+    lang = normalize_lang_code(language)
+    models = _eleven_models_available()
+    by_id = {str(m.get('model_id') or ''): m for m in models if isinstance(m, dict)}
+    ordered = []
+    def supports_lang(m):
+        if not lang:
+            return True
+        langs = m.get('languages') if isinstance(m.get('languages'), list) else None
+        if not langs:
+            return True
+        ids = set()
+        for l in langs:
+            if isinstance(l, dict):
+                v = str(l.get('language_id') or '').strip().lower()
+                if v:
+                    ids.add(v)
+            elif isinstance(l, str):
+                ids.add(l.strip().lower())
+        return not ids or lang in ids or lang.split('-')[0] in ids
+    for mid in ELEVEN_MODEL_PRIORITY:
+        if by_id:
+            if mid in by_id and supports_lang(by_id[mid]):
+                ordered.append(mid)
+        else:
+            ordered.append(mid)
+    # If language filtering removed everything, fall back to priority models that exist.
+    if not ordered:
+        for mid in ELEVEN_MODEL_PRIORITY:
+            if not by_id or mid in by_id:
+                ordered.append(mid)
+    return ordered or ['eleven_multilingual_v2']
+
+
+def elevenlabs_best_model(language=None, preferred=None):
+    lang = normalize_lang_code(language)
+    candidates = elevenlabs_model_candidates(lang)
+    if preferred and preferred not in candidates:
+        candidates = [preferred] + candidates
+    return candidates[0] if candidates else 'eleven_multilingual_v2'
+
+
 def elevenlabs_key():
     return (cfg.get('elevenlabsKey') or os.environ.get('ELEVENLABS_API_KEY') or '').strip()
 
@@ -614,8 +1084,10 @@ def _map_voice_for_pick(v):
     labels = (v or {}).get('labels') or {}
     if not isinstance(labels, dict): labels = {}
     def g(k): return str(labels.get(k) or labels.get(k.lower()) or '').strip()
+    vid = str(v.get('voice_id') or '').strip()
     return {
-        'id': str(v.get('voice_id') or '').strip(),
+        'id': vid,
+        'voice_id': vid,
         'name': str(v.get('name') or '').strip(),
         'gender': g('gender'),
         'age': g('age'),
@@ -626,59 +1098,133 @@ def _map_voice_for_pick(v):
         'is_owner': bool(v.get('is_owner')),
     }
 
-def elevenlabs_pick_premade_fallback(voices):
+def _norm_voice_gender(value):
+    s = str(value or '').strip().lower()
+    if s in ('male', 'm', 'man', 'masculine', 'boy'):
+        return 'male'
+    if s in ('female', 'f', 'woman', 'feminine', 'girl'):
+        return 'female'
+    return ''
+
+
+def elevenlabs_pick_premade_fallback(voices, gender=None):
+    req_g = _norm_voice_gender(gender)
     mapped = [_map_voice_for_pick(v) for v in voices if _voice_allowed_for_app(v)]
+    if req_g:
+        mapped = [v for v in mapped if _norm_voice_gender(v.get('gender')) == req_g]
     premade = [v for v in mapped if v.get('category') == 'premade']
     pool = premade or mapped
     if not pool:
+        if req_g:
+            # Guaranteed premade defaults when the account voice list is missing/empty.
+            defaults = {
+                'male': {'id': 'pNInz6obpgDQGcFmaJgB', 'voice_id': 'pNInz6obpgDQGcFmaJgB', 'name': 'Adam', 'gender': 'male', 'category': 'premade'},
+                'female': {'id': '21m00Tcm4TlvDq8ikWAM', 'voice_id': '21m00Tcm4TlvDq8ikWAM', 'name': 'Rachel', 'gender': 'female', 'category': 'premade'},
+            }
+            return defaults.get(req_g)
         return None
     preferred_names = ['Rachel', 'Adam', 'Sarah', 'Charlie', 'Matilda', 'Brian', 'Daniel']
+    if req_g == 'male':
+        preferred_names = ['Adam', 'Brian', 'George', 'Daniel', 'Charlie', 'Josh', 'Antoni', 'Arnold']
+    elif req_g == 'female':
+        preferred_names = ['Rachel', 'Sarah', 'Bella', 'Charlotte', 'Lily', 'Alice', 'Matilda', 'Elli']
     by_name = {v['name'].lower(): v for v in pool}
     for name in preferred_names:
         if name.lower() in by_name:
             return by_name[name.lower()]
     return pool[0]
 
-def elevenlabs_tts_bytes(text, voice_id, model_id='eleven_multilingual_v2', output_format='mp3_44100_128'):
+def elevenlabs_tts_bytes(text, voice_id, model_id=None, output_format='mp3_44100_128', language_code=None, voice_settings=None, timeout=120):
     key = elevenlabs_key()
     if not key:
         raise RuntimeError('Missing ELEVENLABS_API_KEY')
+    mid = model_id or globals().get('DUB_ELEVEN_MODEL') or 'eleven_multilingual_v2'
+    lang = normalize_lang_code(language_code) or (str(language_code).strip().lower() if language_code and str(language_code).strip().lower() not in ('auto','detect','automatic','none','null','unknown') else None)
     url = f'https://api.elevenlabs.io/v1/text-to-speech/{voice_id}'
     headers = {'xi-api-key': key, 'Content-Type': 'application/json', 'Accept': 'audio/mpeg'}
-    payload = {'text': text, 'model_id': model_id}
-    r = requests.post(url, headers=headers, params={'output_format': output_format}, json=payload, timeout=120)
+    payload = {
+        'text': text,
+        'model_id': mid,
+        'apply_text_normalization': 'on',
+    }
+    if lang:
+        payload['language_code'] = lang
+    settings = voice_settings if isinstance(voice_settings, dict) and voice_settings else _eleven_settings_for_model(mid)
+    if settings:
+        payload['voice_settings'] = settings
+    r = requests.post(url, headers=headers, params={'output_format': output_format}, json=payload, timeout=timeout)
+    # Some older models reject language_code / newer settings fields; retry without them.
+    if not r.ok and r.status_code in (400, 422):
+        low = (r.text or '').lower()
+        changed = False
+        p2 = dict(payload)
+        if 'language_code' in low and 'language_code' in p2:
+            p2.pop('language_code', None); changed = True
+        if ('voice_settings' in low or 'speed' in low or 'style' in low) and isinstance(p2.get('voice_settings'), dict):
+            vs = dict(p2['voice_settings'])
+            for k in ('speed', 'style', 'use_speaker_boost'):
+                if k in low and k in vs:
+                    vs.pop(k, None); changed = True
+            if changed:
+                p2['voice_settings'] = vs
+        if changed:
+            r = requests.post(url, headers=headers, params={'output_format': output_format}, json=p2, timeout=timeout)
     if not r.ok:
         err = RuntimeError(f'ElevenLabs TTS error ({r.status_code}): {r.text[:400]}')
         err.status_code = r.status_code
+        err.status = r.status_code
         err.detail = r.text[:400]
         raise err
     return r.content
 
-def elevenlabs_tts_with_fallback(text, voice_id, voices_cache, model_id='eleven_multilingual_v2'):
+def elevenlabs_tts_with_fallback(text, voice_id, voices_cache, model_id=None, language_code=None, voice_settings=None, gender=None):
     warning = None
     chosen = voice_id
-    try:
-        audio = elevenlabs_tts_bytes(text, chosen, model_id=model_id)
-        name = ''
-        for v in voices_cache:
-            if str(v.get('voice_id') or '') == chosen:
-                name = str(v.get('name') or '')
-                break
-        return audio, chosen, name, warning
-    except Exception as e:
-        detail = safe_msg(getattr(e, 'detail', '') or str(e))
-        status = getattr(e, 'status_code', None)
-        if status in (400, 401, 402, 403, 404, 422):
-            fb = elevenlabs_pick_premade_fallback(voices_cache)
-            if fb and fb.get('id') and fb.get('id') != chosen:
-                try:
-                    audio = elevenlabs_tts_bytes(text, fb['id'], model_id=model_id)
-                    warning = f"Selected voice was not available on your ElevenLabs plan; used premade voice '{fb.get('name')}' instead."
-                    log(warning)
-                    return audio, fb['id'], fb.get('name') or '', warning
-                except Exception as e2:
-                    raise RuntimeError(f'ElevenLabs TTS failed and fallback also failed: {safe_msg(e2)[:300]} | original: {detail[:200]}')
-        raise
+    lang = normalize_lang_code(language_code)
+    candidates = []
+    if model_id:
+        candidates.append(model_id)
+    for mid in elevenlabs_model_candidates(lang):
+        if mid not in candidates:
+            candidates.append(mid)
+    if not candidates:
+        candidates = ['eleven_multilingual_v2']
+    last_err = None
+    for mid in candidates:
+        settings = voice_settings or _eleven_settings_for_model(mid)
+        try:
+            audio = elevenlabs_tts_bytes(text, chosen, model_id=mid, language_code=lang, voice_settings=settings)
+            name = ''
+            for v in (voices_cache or []):
+                if str((v or {}).get('voice_id') or '') == chosen:
+                    name = str((v or {}).get('name') or '')
+                    break
+            return audio, chosen, name, warning
+        except Exception as e:
+            last_err = e
+            detail = safe_msg(getattr(e, 'detail', '') or str(e))
+            status = getattr(e, 'status_code', None) or getattr(e, 'status', None)
+            low = detail.lower()
+            if status in (400, 402, 403, 404, 422) and any(w in low for w in ('model', 'plan', 'subscription', 'not available', 'unsupported', 'not allowed')):
+                log(f'elevenlabs model {mid} unavailable on plan, trying next: {detail[:180]}')
+                continue
+            if status in (400, 401, 402, 403, 404, 422):
+                fb = elevenlabs_pick_premade_fallback(voices_cache or [], gender=gender)
+                if fb and fb.get('id') and fb.get('id') != chosen:
+                    try:
+                        audio = elevenlabs_tts_bytes(text, fb['id'], model_id=mid, language_code=lang, voice_settings=settings)
+                        warning = f"Selected voice was not available on your ElevenLabs plan; used premade voice '{fb.get('name')}' instead."
+                        log(warning)
+                        return audio, fb['id'], fb.get('name') or '', warning
+                    except Exception as e2:
+                        last_err = e2
+                        continue
+            if status in (429, 500, 502, 503, 504) or status is None:
+                raise
+            last_err = e
+    if last_err:
+        raise last_err
+    raise RuntimeError('ElevenLabs TTS failed')
 
 def _voice_cache_key(voice_id, text, model_id, settings):
     raw = json.dumps({'v': voice_id, 't': text, 'm': model_id, 's': settings or {}}, ensure_ascii=False, sort_keys=True)
@@ -769,18 +1315,22 @@ def fit_audio_to_duration(in_path, out_path, target_sec):
     try: os.remove(tmp)
     except Exception: pass
 
-def pick_voice_with_llm(voices, *, video_summary, topics, language, clip_tone, caption_language):
+def pick_voice_with_llm(voices, *, video_summary, topics, language, clip_tone, caption_language, gender=None):
     """Pick best ElevenLabs voice via one LLM call. Uses llm() which tries DeepSeek first, then OpenRouter chain."""
+    req_g = _norm_voice_gender(gender)
     allowed = []
     for v in (voices or []):
         if not isinstance(v, dict) or not v.get('voice_id'):
             continue
         labels = v.get('labels') or {}
+        g = str(labels.get('gender') or '').strip()
+        if req_g and _norm_voice_gender(g) != req_g:
+            continue
         allowed.append({
             'id': v.get('voice_id'),
             'name': v.get('name') or '',
             'category': v.get('category') or '',
-            'gender': (labels.get('gender') or ''),
+            'gender': g,
             'age': (labels.get('age') or ''),
             'accent': (labels.get('accent') or ''),
             'use_case': (labels.get('use_case') or labels.get('use case') or ''),
@@ -789,13 +1339,14 @@ def pick_voice_with_llm(voices, *, video_summary, topics, language, clip_tone, c
     # keep prompt small
     allowed = allowed[:80]
     if not allowed:
-        return None, '', 'No voices available for auto selection.', None
+        return None, '', ('No ' + req_g + ' voices available for auto selection.' if req_g else 'No voices available for auto selection.'), None
 
     prompt = (
         'Choose the best ElevenLabs voice for this video voiceover. '
         'Return ONLY valid JSON: {"voice_id":"...","reason":"short reason"}. '
         'Pick from the provided voices only. Prefer a natural voice that matches language, tone, and audience. '
         'Never pick or suggest a real-person imitation.\n'
+        + ('Required voice gender: ' + req_g + ' (you MUST pick a ' + req_g + ' voice).\n' if req_g else '')
         + 'Video summary: ' + str(video_summary or '')[:800] + '\n'
         + 'Topics: ' + ', '.join([str(t) for t in (topics or [])][:12]) + '\n'
         + 'Language: ' + str(language or 'unknown') + '\n'
@@ -816,6 +1367,10 @@ def pick_voice_with_llm(voices, *, video_summary, topics, language, clip_tone, c
             reason = str(obj.get('reason') or '').strip()[:300]
             ids = {str(v.get('id') or '') for v in allowed}
             if vid and vid in ids:
+                if req_g:
+                    hit = next((v for v in allowed if str(v.get('id')) == vid), None)
+                    if not hit or _norm_voice_gender(hit.get('gender')) != req_g:
+                        return None, '', 'AI voice selection did not match the required gender; using default premade voice.', 'gender_mismatch'
                 name = ''
                 for v in allowed:
                     if str(v.get('id')) == vid:
@@ -831,7 +1386,9 @@ def pick_voice_with_llm(voices, *, video_summary, topics, language, clip_tone, c
 def synthesize_voiceover_track(segments, clip_start, clip_end, voice_id, voice_name, options, clip_idx):
     # Build one voice track for a clip. segments are [{s,e,t}] in original/source timeline.
     vo_opts = (options or {}).get('voiceover') or {}
-    model_id = 'eleven_multilingual_v2'
+    vo_gender = vo_opts.get('gender') or vo_opts.get('voiceGender') or (options or {}).get('voiceGender')
+    vo_lang = normalize_lang_code((options or {}).get('captionLanguage') or (options or {}).get('language') or (options or {}).get('language_code'))
+    model_id = elevenlabs_best_model(vo_lang)
     warnings = []
     used_voice_id = voice_id
     used_voice_name = voice_name or ''
@@ -879,7 +1436,7 @@ def synthesize_voiceover_track(segments, clip_start, clip_end, voice_id, voice_n
             cache_hits += 1
         else:
             try:
-                audio_bytes, new_voice_id, new_voice_name, warn = elevenlabs_tts_with_fallback(text, used_voice_id, voices_cache, model_id=model_id)
+                audio_bytes, new_voice_id, new_voice_name, warn = elevenlabs_tts_with_fallback(text, used_voice_id, voices_cache, model_id=model_id, language_code=vo_lang, gender=vo_gender)
                 if warn:
                     warnings.append(warn)
                 if new_voice_id and new_voice_id != used_voice_id:
@@ -3067,6 +3624,7 @@ def resolve_voiceover_config(options, *, language, caption_language, segs, picke
         warnings.append('Could not load ElevenLabs voices: ' + safe_msg(e)[:180])
 
     mode = str(vo.get('mode') or 'auto').strip().lower()
+    gender = _norm_voice_gender(vo.get('gender') or vo.get('voiceGender') or (options or {}).get('voiceGender'))
     voice_id = str(vo.get('voiceId') or vo.get('voice_id') or '').strip() or None
     voice_name = str(vo.get('voiceName') or vo.get('voice_name') or '').strip() or None
     reason = str(vo.get('reason') or '').strip() or None
@@ -3077,7 +3635,7 @@ def resolve_voiceover_config(options, *, language, caption_language, segs, picke
         if voices_raw:
             ids = {str(v.get('voice_id') or '') for v in voices_raw}
             if voice_id not in ids:
-                fb = elevenlabs_pick_premade_fallback(voices_raw)
+                fb = elevenlabs_pick_premade_fallback(voices_raw, gender=gender)
                 if fb:
                     warnings.append(f'Selected voice is not available on this plan/account; fell back to premade voice "{fb.get("name") or fb.get("voice_id")}".')
                     voice_id = fb.get('voice_id')
@@ -3111,11 +3669,12 @@ def resolve_voiceover_config(options, *, language, caption_language, segs, picke
         language=language,
         clip_tone=clip_tone,
         caption_language=caption_language,
+        gender=gender,
     )
     if picked_id:
         return True, picked_id, picked_name or picked_id, picked_reason or 'Selected by AI.', warnings
     # fallback
-    fb = elevenlabs_pick_premade_fallback(voices_raw)
+    fb = elevenlabs_pick_premade_fallback(voices_raw, gender=gender)
     if fb:
         if picked_reason:
             warnings.append(picked_reason)
@@ -3569,37 +4128,16 @@ def _cached_tts_put(key, data):
         pass
 
 
-def elevenlabs_tts_bytes(text, voice_id, model_id=DUB_ELEVEN_MODEL, timeout=120):
-    key = elevenlabs_key()
-    if not key:
-        raise RuntimeError('Missing ELEVENLABS_API_KEY')
-    url = f"https://api.elevenlabs.io/v1/text-to-speech/{voice_id}"
-    headers = {
-        'xi-api-key': key,
-        'Accept': 'audio/mpeg',
-        'Content-Type': 'application/json',
-    }
-    payload = {
-        'text': text,
-        'model_id': model_id,
-    }
-    r = requests.post(url, headers=headers, json=payload, timeout=timeout)
-    if r.status_code in (401, 402, 403):
-        err = RuntimeError(f'ElevenLabs TTS {r.status_code}: {r.text[:300]}')
-        err.status = r.status_code
-        raise err
-    if r.status_code == 429:
-        err = RuntimeError('ElevenLabs rate limited (429)')
-        err.status = 429
-        raise err
-    if not r.ok:
-        raise RuntimeError(f'ElevenLabs TTS {r.status_code}: {r.text[:300]}')
-    return r.content
+# elevenlabs_tts_bytes is defined once near the top of this module so story,
+# voiceover and dub requests all share stable settings/language/model logic.
 
 
-def synthesize_dub_segment(text, voice_id, model_id=DUB_ELEVEN_MODEL, max_retries=5):
-    settings = {'model': model_id}
-    key = _dub_cache_key(voice_id, text, model_id, settings)
+def synthesize_dub_segment(text, voice_id, model_id=DUB_ELEVEN_MODEL, max_retries=5, language_code=None):
+    lang = normalize_lang_code(language_code)
+    spoken = normalize_narration_for_tts(text, lang, None) if lang else text
+    voice_settings = _eleven_settings_for_model(model_id)
+    settings = {'model': model_id, 'lang': lang or '', 'voice_settings': voice_settings}
+    key = _dub_cache_key(voice_id, spoken, model_id, settings)
     cached = _cached_tts_get(key)
     if cached:
         return cached, True
@@ -3607,7 +4145,7 @@ def synthesize_dub_segment(text, voice_id, model_id=DUB_ELEVEN_MODEL, max_retrie
     last = None
     for attempt in range(max_retries):
         try:
-            audio = elevenlabs_tts_bytes(text, voice_id, model_id=model_id)
+            audio = elevenlabs_tts_bytes(spoken, voice_id, model_id=model_id, language_code=lang, voice_settings=voice_settings)
             if audio and len(audio) > 1000:
                 _cached_tts_put(key, audio)
                 return audio, False
@@ -3723,6 +4261,7 @@ def _resolve_dub_voice(target_lang_code, dub_cfg, source_lang=None):
     voices_cfg = (dub_cfg.get('voices') or {}) if isinstance(dub_cfg, dict) else {}
     vcfg = voices_cfg.get(target_lang_code) or {}
     mode = str(vcfg.get('mode') or 'auto').strip().lower()
+    req_gender = _norm_voice_gender(vcfg.get('gender') or vcfg.get('voiceGender'))
     requested_id = str(vcfg.get('voiceId') or '').strip()
     requested_name = str(vcfg.get('voiceName') or '').strip()
     if mode == 'manual' and requested_id:
@@ -3733,6 +4272,9 @@ def _resolve_dub_voice(target_lang_code, dub_cfg, source_lang=None):
     except Exception as e:
         return '', '', 'Could not load voices: ' + safe_msg(e), []
     if not voices:
+        fb = elevenlabs_pick_premade_fallback([], gender=req_gender)
+        if fb:
+            return fb.get('id') or '', fb.get('name') or '', 'Default premade voice used.', []
         return '', '', 'No ElevenLabs voices available.', []
 
     allowed = []
@@ -3743,6 +4285,8 @@ def _resolve_dub_voice(target_lang_code, dub_cfg, source_lang=None):
         if not vid:
             continue
         labels = v.get('labels') or {}
+        if req_gender and _norm_voice_gender(labels.get('gender')) != req_gender:
+            continue
         allowed.append({
             'id': vid,
             'name': str(v.get('name') or ''),
@@ -3751,6 +4295,17 @@ def _resolve_dub_voice(target_lang_code, dub_cfg, source_lang=None):
         })
         if len(allowed) >= 60:
             break
+    if req_gender and not allowed:
+        fb = elevenlabs_pick_premade_fallback(voices, gender=req_gender)
+        if fb:
+            return fb.get('id') or '', fb.get('name') or '', 'Default ' + req_gender + ' premade voice used.', []
+        for v in voices:
+            if not _voice_allowed_for_app(v):
+                continue
+            labels = v.get('labels') or {}
+            if _norm_voice_gender(labels.get('gender')) == req_gender:
+                allowed.append({'id': str(v.get('voice_id') or ''), 'name': str(v.get('name') or ''), 'category': str(v.get('category') or ''), 'labels': {k: str(labels.get(k) or '') for k in ['accent', 'gender', 'age', 'use_case', 'language'] if labels.get(k)}})
+                break
     lang_name = dub_lang_name(target_lang_code).lower()
     lang_code = normalize_lang_code(target_lang_code) or target_lang_code
     def score_voice(v):
@@ -3766,7 +4321,8 @@ def _resolve_dub_voice(target_lang_code, dub_cfg, source_lang=None):
         prompt = (
             f"Choose the best ElevenLabs voice for a full-video dub in {lang_name} ({lang_code}). "
             f"The source language is {dub_lang_name(source_lang) if source_lang else 'unknown'}. "
-            f"Pick one voice id from this JSON list. Prefer a natural voice that fits general narration and the target language/accent when possible. "
+            + (f"Required voice gender: {req_gender}. Pick a {req_gender} voice. " if req_gender else "")
+            + f"Pick one voice id from this JSON list. Prefer a natural voice that fits general narration and the target language/accent when possible. "
             f"Return JSON {{\"voice_id\":\"...\",\"reason\":\"short reason\"}}.\n" + json.dumps(allowed_sorted[:40], ensure_ascii=False)
         )
         res = llm(prompt, system='You select a TTS voice. Reply with ONLY valid JSON.', tag='dub-voice-pick', temperature=0.2, json_mode=True)
@@ -3774,7 +4330,11 @@ def _resolve_dub_voice(target_lang_code, dub_cfg, source_lang=None):
         reason = str((res or {}).get('reason') or '').strip()
         by_id = {v['id']: v for v in allowed_sorted}
         if vid and vid in by_id:
-            return vid, by_id[vid].get('name') or vid, reason or 'Auto-selected for target language.', []
+            if req_gender and _norm_voice_gender((by_id[vid].get('labels') or {}).get('gender')) != req_gender:
+                if pick:
+                    return pick['id'], pick.get('name') or pick['id'], 'Auto-selected default ' + req_gender + ' voice.', []
+            else:
+                return vid, by_id[vid].get('name') or vid, reason or 'Auto-selected for target language.', []
         if pick:
             return pick['id'], pick.get('name') or pick['id'], 'Auto-selected default voice (LLM pick unavailable).', []
     except Exception as e:
@@ -4048,6 +4608,8 @@ def run_dub_main():
             _persist_dub_results(dub_results, dub_cfg)
             continue
 
+        # Use the best ElevenLabs multilingual model available on the plan for the target language.
+        dub_model = elevenlabs_best_model(lang)
         # synthesize per segment (parallel, 3-4 at a time)
         step(base_prog + 2, f'Generating {lang_name} voice ({li+1}/{total_langs})', 'rendering')
         pieces = []
@@ -4059,7 +4621,7 @@ def run_dub_main():
         def synth_one(idx_seg):
             idx, seg = idx_seg
             text = str(seg.get('t') or '').strip()
-            audio_bytes, cached = synthesize_dub_segment(text, voice_id, model_id=DUB_ELEVEN_MODEL)
+            audio_bytes, cached = synthesize_dub_segment(text, voice_id, model_id=dub_model, language_code=lang)
             return idx, seg, text, audio_bytes, cached
 
         # First pass: synthesize all
@@ -4082,7 +4644,7 @@ def run_dub_main():
                             idx2 = idx
                             seg2 = translated[idx2]
                             text2 = str(seg2.get('t') or '').strip()
-                            audio_bytes2, cached2 = synthesize_dub_segment(text2, voice_id, model_id=DUB_ELEVEN_MODEL)
+                            audio_bytes2, cached2 = synthesize_dub_segment(text2, voice_id, model_id=dub_model, language_code=lang)
                             seg_results[idx2] = {'seg': seg2, 'text': text2, 'audio': audio_bytes2, 'cached': cached2}
                         except Exception as e2:
                             warnings.append(f'Segment {idx+1} failed: {safe_msg(e2)[:180]}')
@@ -4125,7 +4687,7 @@ def run_dub_main():
                 shorter = shorten_for_dub(text, lang, max_chars)
                 if shorter and shorter != text:
                     try:
-                        audio2, cached2 = synthesize_dub_segment(shorter, voice_id, model_id=DUB_ELEVEN_MODEL)
+                        audio2, cached2 = synthesize_dub_segment(shorter, voice_id, model_id=dub_model, language_code=lang)
                         src_mp3.write_bytes(audio2)
                         if cached2: cache_hits += 1
                         total_chars += len(shorter)
@@ -5583,67 +6145,166 @@ def story_hash(*parts):
     return hashlib.sha256(raw.encode('utf-8')).hexdigest()
 
 
-def story_estimate_neurons(steps, tiles=4):
-    # FLUX.1 Schnell pricing: 4.80 neurons per 512x512 tile + 9.60 neurons per step.
-    # A 1024x1024 image is 4 tiles.
-    return (4.80 * float(tiles)) + (9.60 * float(steps))
+# Cloudflare Workers AI image model for Story studio.
+# FLUX.1 [schnell] only accepts prompt + steps and always returns 1024x1024.
+# FLUX.2 [klein] 4B accepts native width/height (multipart form data), runs
+# 4 steps, and costs 26.05 neurons per 512x512 output tile.
+STORY_IMAGE_MODEL = '@cf/black-forest-labs/flux-2-klein-4b'
+STORY_IMAGE_MODEL_KEY = 'cloudflare-flux-2-klein-4b'
+STORY_IMAGE_LEGACY_MODEL_KEY = 'cloudflare-flux-1-schnell'
+STORY_NEURONS_PER_OUTPUT_TILE = 26.05
+STORY_IMAGE_FORMAT_DIMS = {
+    '9:16': (720, 1280),
+    '16:9': (1280, 720),
+    '1:1': (1024, 1024),
+    '4:5': (864, 1080),
+}
+STORY_FRAME_INSTRUCTIONS = {
+    '9:16': 'Vertical 9:16 portrait frame. Compose specifically for a tall vertical frame: full head, face and hair completely inside the frame with generous headroom above; do not crop heads, faces, hands or feet; leave clean space in the lower third for captions.',
+    '16:9': 'Widescreen 16:9 landscape frame. Compose specifically for a wide cinematic frame with the subject on a rule-of-thirds point; keep heads and faces fully inside the frame with headroom, never cut off at the top edge.',
+    '1:1': 'Square 1:1 frame. Compose a balanced centered subject with the full head and face inside the frame and comfortable headroom; do not crop heads.',
+    '4:5': 'Portrait 4:5 frame. Compose a medium shot with the full head and face inside the frame, generous headroom, and the subject centered slightly above the vertical midpoint; no cropped heads; leave room for captions at the bottom.',
+}
+
+
+def story_format(fmt):
+    f = str(fmt or '9:16').strip()
+    return f if f in STORY_IMAGE_FORMAT_DIMS else '9:16'
+
+
+def story_image_dimensions(fmt):
+    """Native generation size matching the selected video aspect ratio."""
+    return STORY_IMAGE_FORMAT_DIMS[story_format(fmt)]
+
+
+def story_frame_dimensions(fmt, quality='preview'):
+    """Uploaded preview / render frame dimensions for the selected format."""
+    f = story_format(fmt)
+    if f == '16:9':
+        return (1280, 720) if quality == 'preview' else (1920, 1080)
+    if f == '1:1':
+        return (1080, 1080)
+    if f == '4:5':
+        return (864, 1080) if quality != 'preview' else (768, 960)
+    return (720, 1280) if quality == 'preview' else (1080, 1920)
+
+
+def story_frame_instruction(fmt):
+    return STORY_FRAME_INSTRUCTIONS[story_format(fmt)]
+
+
+def story_estimate_neurons(width, height=None):
+    """Neuron estimate for FLUX.2 [klein] 4B: 26.05 per 512x512 output tile.
+    Also accepts a format string (e.g. '9:16') for convenience."""
+    if height is None and isinstance(width, str) and width in STORY_IMAGE_FORMAT_DIMS:
+        width, height = story_image_dimensions(width)
+    if height is None:
+        # Legacy signature story_estimate_neurons(steps, tiles) is not used for billing anymore.
+        return STORY_NEURONS_PER_OUTPUT_TILE
+    w = max(1, int(width or 0))
+    h = max(1, int(height or 0))
+    tiles = int(math.ceil(w / 512.0)) * int(math.ceil(h / 512.0))
+    return STORY_NEURONS_PER_OUTPUT_TILE * tiles
 
 
 def story_today_neurons_used():
-    # Sum from ai_logs for this user today (UTC) with model='cloudflare-flux-1-schnell'
+    # Sum from ai_logs for this user today (UTC), including legacy FLUX.1 logs.
     try:
         today = time.strftime('%Y-%m-%dT00:00:00')
-        rows = rest("ai_logs?user_id=eq." + cfg['userId'] + "&created_at=gte." + today + "&model=eq.cloudflare-flux-1-schnell&select=input_tokens", 'GET')
         total = 0.0
-        for r in (rows or []):
-            try: total += float(r.get('input_tokens') or 0)
-            except Exception: pass
+        for model_key in (STORY_IMAGE_MODEL_KEY, STORY_IMAGE_LEGACY_MODEL_KEY):
+            rows = rest("ai_logs?user_id=eq." + cfg['userId'] + "&created_at=gte." + today + "&model=eq." + model_key + "&select=input_tokens,prompt_tokens,raw", 'GET')
+            for r in (rows or []):
+                try:
+                    v = r.get('input_tokens')
+                    if v is None:
+                        v = r.get('prompt_tokens')
+                    if v is None and isinstance(r.get('raw'), dict):
+                        v = r['raw'].get('neurons')
+                    total += float(v or 0)
+                except Exception:
+                    pass
         return total
     except Exception as e:
         log('neuron count lookup failed: ' + safe_msg(e))
         return 0.0
 
 
-def story_log_neurons(neurons, meta=None):
+def story_log_neurons(neurons, meta=None, model_key=None):
+    tokens = int(round(neurons))
+    model_key = model_key or STORY_IMAGE_MODEL_KEY
+    row = {
+        'user_id': cfg.get('userId'),
+        'project_id': cfg.get('projectId'),
+        'provider': 'cloudflare',
+        'model': model_key,
+        'input_tokens': tokens,
+        'output_tokens': 0,
+        'prompt_tokens': tokens,
+        'success': True,
+        'raw': meta or {},
+    }
     try:
-        insert('ai_logs', {
-            'user_id': cfg['userId'],
-            'project_id': cfg['projectId'],
-            'provider': 'cloudflare',
-            'model': 'cloudflare-flux-1-schnell',
-            'input_tokens': int(round(neurons)),
-            'output_tokens': 0,
-            'raw': meta or {},
-        })
+        insert('ai_logs', row)
     except Exception as e:
         log('neuron log failed: ' + safe_msg(e))
+        # Retry with the original schema columns so usage still shows up.
+        try:
+            insert('ai_logs', {
+                'project_id': cfg.get('projectId'),
+                'model': model_key,
+                'prompt_tokens': tokens,
+                'completion_tokens': 0,
+                'success': True,
+                'error': ('neurons=' + str(tokens))[:280],
+            })
+        except Exception as e2:
+            log('neuron log fallback failed: ' + safe_msg(e2))
 
 
-def cf_generate_image(prompt, steps=4, seed=None, timeout=120):
+def cf_generate_image(prompt, width=1024, height=1024, seed=None, guidance=3.5, timeout=120):
     account_id = (cfg.get('cloudflareAccountId') or '').strip()
     token = (cfg.get('cloudflareApiToken') or '').strip()
     if not account_id or not token:
         raise RuntimeError('Missing CLOUDFLARE_ACCOUNT_ID or CLOUDFLARE_API_TOKEN')
-    url = f"https://api.cloudflare.com/client/v4/accounts/{account_id}/ai/run/@cf/black-forest-labs/flux-1-schnell"
-    body = {'prompt': str(prompt)[:2048], 'steps': max(1, min(8, int(steps or 4)))}
+    url = f"https://api.cloudflare.com/client/v4/accounts/{account_id}/ai/run/{STORY_IMAGE_MODEL}"
+    try:
+        w = max(256, min(2048, int(width or 1024)))
+        h = max(256, min(2048, int(height or 1024)))
+    except Exception:
+        w, h = 1024, 1024
+    fields = {
+        'prompt': str(prompt)[:2048],
+        'width': str(w),
+        'height': str(h),
+        'guidance': str(guidance),
+    }
     if seed is not None:
         try:
-            body['seed'] = int(seed) % 2147483647
+            fields['seed'] = str(int(seed) % 2147483647)
         except Exception:
             pass
     last_err = None
     for attempt in range(4):
         try:
-            r = requests.post(url, headers={'Authorization': 'Bearer ' + token, 'Content-Type': 'application/json'}, json=body, timeout=timeout)
+            # FLUX.2 models take multipart form data, not JSON.
+            r = requests.post(url, headers={'Authorization': 'Bearer ' + token}, data=fields, timeout=timeout)
             txt = r.text
             if r.status_code == 429 or r.status_code >= 500:
                 last_err = f'Cloudflare {r.status_code}: {txt[:300]}'
                 sleep(min(30, 3 * (2 ** attempt)))
                 continue
-            if not r.ok and 'seed' in txt.lower() and 'additional' in txt.lower() and 'seed' in body:
-                body2 = dict(body); body2.pop('seed', None)
-                r = requests.post(url, headers={'Authorization': 'Bearer ' + token, 'Content-Type': 'application/json'}, json=body2, timeout=timeout)
-                txt = r.text
+            if not r.ok:
+                low = txt.lower()
+                retry_fields = dict(fields)
+                changed = False
+                for key in ('seed', 'guidance'):
+                    if key in retry_fields and key in low:
+                        retry_fields.pop(key, None)
+                        changed = True
+                if changed:
+                    r = requests.post(url, headers={'Authorization': 'Bearer ' + token}, data=retry_fields, timeout=timeout)
+                    txt = r.text
             if not r.ok:
                 raise RuntimeError(f'Cloudflare image error {r.status_code}: {txt[:400]}')
             j = r.json()
@@ -5660,7 +6321,8 @@ def cf_generate_image(prompt, steps=4, seed=None, timeout=120):
 
 
 def story_make_square_bg(src_path, out_path, w, h):
-    # Place image on a blurred, zoomed copy of itself for non-square formats.
+    # Place the full uncropped image on a blurred, zoomed copy of itself.
+    # Used only when an older/source image does not already match the frame.
     run_cmd([
         ffmpeg_bin(), '-y', '-i', src_path,
         '-filter_complex',
@@ -5671,20 +6333,32 @@ def story_make_square_bg(src_path, out_path, w, h):
     ], capture=True, check=True)
 
 
+def _story_probe_image_aspect(path):
+    try:
+        code, out, err = run_cmd([ffprobe_bin(), '-v', 'error', '-select_streams', 'v:0', '-show_entries', 'stream=width,height', '-of', 'json', path])
+        if code == 0 and out:
+            j = json.loads(out)
+            st = (j.get('streams') or [{}])[0]
+            w = float(st.get('width') or 0)
+            h = float(st.get('height') or 0)
+            if w > 0 and h > 0:
+                return w / h
+    except Exception:
+        pass
+    return None
+
+
 def story_prepare_scene_image(src_path, out_path, fmt, quality='preview'):
-    # FLUX.1 Schnell has no width/height params; output is square. Compose to target format.
-    if fmt == '16:9':
-        W,H = (1280,720) if quality=='preview' else (1920,1080)
-    elif fmt == '1:1':
-        W,H = (1024,1024)
-    elif fmt == '4:5':
-        W,H = (864,1080) if quality!='preview' else (720,900)
-    else: # 9:16
-        W,H = (1080,1920) if quality!='preview' else (720,1280)
-    if W == H:
-        # just resize
+    W, H = story_frame_dimensions(fmt, quality=quality)
+    target_ar = W / float(H)
+    src_ar = _story_probe_image_aspect(src_path)
+    if src_ar and abs(src_ar - target_ar) <= 0.03:
+        # Native-aspect generation: resize to the frame without cropping anything.
+        run_cmd([ffmpeg_bin(), '-y', '-i', src_path, '-vf', f'scale={W}:{H}', out_path], capture=True, check=True)
+    elif W == H and src_ar and abs(src_ar - 1.0) <= 0.03:
         run_cmd([ffmpeg_bin(), '-y', '-i', src_path, '-vf', f'scale={W}:{H}', out_path], capture=True, check=True)
     else:
+        # Legacy/off-ratio image: contain it uncropped over a blurred backdrop.
         story_make_square_bg(src_path, out_path, W, H)
     return out_path, W, H
 
@@ -5761,9 +6435,10 @@ def story_script_main():
     angle_text = str(story.get('angleText') or '').strip()
     length_sec = int(story.get('lengthSec') or 60)
     language = str(story.get('language') or options.get('language') or 'auto')
+    tone = str(story.get('tone') or 'cinematic').strip().lower()
     art_style = str(story.get('artStyle') or 'bold_cartoon')
     art_style_text = str(story.get('artStyleText') or '').strip()
-    fmt = str(story.get('format') or '9:16')
+    fmt = story_format(story.get('format') or '9:16')
 
     angle_map = {
         '60s_story': 'a punchy story with a clear beginning, middle, and end',
@@ -5780,9 +6455,30 @@ def story_script_main():
         'flat_vector': 'flat vector illustration, clean shapes, minimal shading, modern colors',
         'custom': art_style_text or 'cinematic illustration',
     }
+    tone_map = {
+        'cinematic': 'CINEMATIC: dramatic and visual, suspenseful pacing, punchy short sentences, vivid sensory detail, movie-trailer energy.',
+        'emotional': 'EMOTIONAL: warm and heartfelt, personal stakes, sincere and vulnerable, let key moments breathe, moving payoff.',
+        'funny': 'FUNNY: witty and playful with surprising punchlines and natural comedic timing; charming, never cringe or forced.',
+        'documentary': 'DOCUMENTARY: authoritative, clear, measured and engaging; explain evidence/context plainly and stay strictly factual.',
+    }
+    if tone not in tone_map:
+        tone = 'cinematic'
+    tone_desc = tone_map[tone]
     art_desc = art_map.get(art_style, art_map['bold_cartoon'])
     angle_desc = angle_map.get(angle, angle_map['60s_story'])
-    system = 'You are a world-class short-form story writer. Reply with ONLY valid JSON.'
+    is_explainer = bool(
+        angle in ('5_facts', 'simple')
+        or tone == 'documentary'
+        or any(k in (angle_text or '').lower() for k in ('explain', 'fact', 'educational', 'tutorial', 'how to', 'history of'))
+    )
+    fact_rule = (
+        '- FACTUAL ACCURACY (EXPLAINER): Never invent facts, statistics, numbers, dates, names, quotes or events that are not in the SOURCE/TOPIC. '
+        'If the source does not support a detail, leave it out or stay general. Do not exaggerate or speculate. Every factual claim must be traceable to the source.\n'
+        if is_explainer else
+        '- Stay grounded in the SOURCE/TOPIC. Do not invent fake quotes, statistics or claims presented as real facts.\n'
+    )
+    system = 'You are a world-class professional short-form scriptwriter and story editor. Reply with ONLY valid JSON.'
+    critic_system = 'You are a demanding professional script doctor and fact-checking editor. Reply with ONLY valid JSON.'
 
     def _story_sb(raw, fallback_desc=art_desc):
         raw = raw if isinstance(raw, dict) else {}
@@ -5798,10 +6494,19 @@ def story_script_main():
             return None
         nar = str(sc.get('narration') or sc.get('text') or '').strip()
         img = str(sc.get('image_prompt') or sc.get('prompt') or '').strip()
+        shot = str(sc.get('shot_type') or sc.get('shot') or '').strip()
+        light = str(sc.get('lighting') or sc.get('light') or '').strip()
         if not nar:
             return None
         if not img:
             img = nar
+        extras = []
+        if shot and shot.lower() not in img.lower():
+            extras.append(f'Shot type: {shot}.')
+        if light and light.lower() not in img.lower():
+            extras.append(f'Lighting: {light}.')
+        if extras:
+            img = ' '.join(extras) + ' ' + img
         try:
             dur = float(sc.get('duration_est') or sc.get('duration') or 4.0)
         except Exception:
@@ -5811,6 +6516,8 @@ def story_script_main():
             'id': f's{idx+1}',
             'chapter': chapter_idx,
             'narration': nar[:700],
+            'shot_type': shot[:120],
+            'lighting': light[:160],
             'image_prompt': img[:1800],
             'duration_est': dur,
             'image_path': None,
@@ -5819,8 +6526,141 @@ def story_script_main():
             'duration_actual': None,
         }
 
+    def _script_shape():
+        return json.dumps({
+            'language_code': 'en',
+            'title': '...',
+            'style_bible': {
+                'characters': 'detailed fixed character descriptions (age, hair, clothing, distinguishing features; exact wording reused everywhere)',
+                'color_palette': '...',
+                'art_style': '...',
+                'mood': '...',
+            },
+            'scenes': [{
+                'narration': 'one or two short, vivid, natural spoken sentences',
+                'shot_type': 'e.g. close-up / medium shot / wide establishing shot / over-the-shoulder',
+                'lighting': 'e.g. golden-hour rim light / soft window light / moody neon / dramatic overhead',
+                'image_prompt': 'detailed prompt: shot type + lighting + action/emotion + exact repeated character/style details',
+                'duration_est': 5.0,
+            }],
+        }, indent=2)
+
+    def _script_rules(chapter_info=''):
+        return f"""- Professional scriptwriting craft: open with a strong hook in the very first scene that grabs attention in the first 3 seconds (a bold statement, mystery, surprising question, or high-stakes image). No slow throat-clearing intro.
+- Clear arc: setup -> rising tension or discovery -> a turn -> payoff ending in the final scene that resolves the promise (or lands a memorable final line). Every scene must move the story forward.
+- Create real emotion and stakes; make the audience feel something.
+- Write vivid but natural spoken lines: short sentences, concrete images, rhythm for the ear. Read-aloud friendly, no stiff essay prose, no cliches, no filler.
+- Each narration is one or two short spoken sentences. Keep the script tight: 6 to 14 scenes total (or 6 to 10 per chapter for long stories).
+- Image prompts MUST include: (1) explicit shot type, (2) explicit lighting, (3) action and emotion, (4) the SAME exact character description from the style bible repeated so characters look consistent across every scene, (5) art style and palette, (6) frame composition.
+- No on-image text, captions, logos or watermarks in the image prompt.
+- Frame composition (must be respected in every image_prompt): {story_frame_instruction(fmt)}
+{fact_rule}- Tone: {tone_desc}
+- Angle: {angle_desc}.
+- Art style: {art_desc}.
+- Spoken language: {language} (if auto, match the source language). Return language_code (ISO 639-1) for the narration.
+- Format: {fmt}.
+{chapter_info}"""
+
+    def _parse_script_out(out, fallback_style=None, fallback_title=None):
+        if not isinstance(out, dict):
+            return None
+        raw_scenes = out.get('scenes')
+        if not isinstance(raw_scenes, list) or len(raw_scenes) == 0:
+            return None
+        title = str(out.get('title') or fallback_title or '').strip()[:200]
+        sb_raw = out.get('style_bible') if isinstance(out.get('style_bible'), dict) else {}
+        return {
+            'language_code': normalize_lang_code(out.get('language_code') or out.get('language')) or None,
+            'title': title,
+            'style_bible': sb_raw,
+            'chapter_title': str(out.get('chapter_title') or '').strip()[:120],
+            'raw_scenes': raw_scenes,
+        }
+
+    def _critique_script(draft, tag, chapter_info=''):
+        critique_prompt = f"""Critique this draft script before publication. Be demanding and specific.
+Return ONLY valid JSON:
+{{"hook_score":0,"arc_score":0,"emotion_score":0,"spoken_score":0,"payoff_score":0,"image_prompt_score":0,"factual_risk":"low","issues":["..."],"must_fix":["..."],"rewrite_instructions":["..."]}}
+
+Check:
+- Does scene 1 hook immediately in the first 3 seconds?
+- Is there a clear arc (setup, rising tension, turn, payoff ending) with no filler scenes?
+- Is there genuine emotion/stakes and a satisfying payoff in the last scene?
+- Are lines vivid and natural spoken language rather than stiff written prose?
+- Tone match: {tone_desc}
+{fact_rule.strip()}
+- Does every image_prompt explicitly name shot type, lighting, and repeat consistent character/style details?
+- Does every narration stay concise and match the target duration?
+{chapter_info}
+Draft JSON:
+{json.dumps(draft, ensure_ascii=False)[:14000]}
+"""
+        try:
+            out = story_llm_json(critique_prompt, critic_system, tag=tag)
+            return out if isinstance(out, dict) else {}
+        except Exception as e:
+            log('story critique failed (continuing): ' + safe_msg(e))
+            return {}
+
+    def _rewrite_script(draft, critique, tag, chapter_info=''):
+        rewrite_prompt = f"""Rewrite this draft script using the editor's critique. Return the complete final script in the same JSON schema.
+Make it stronger: irresistible opening hook, clear arc, emotion, vivid natural spoken lines, and a payoff ending. Keep all facts accurate.
+
+Return ONLY valid JSON with this shape:
+{_script_shape()}
+
+Rules:
+{_script_rules(chapter_info)}
+
+Editor critique JSON:
+{json.dumps(critique, ensure_ascii=False)[:6000]}
+
+Draft JSON:
+{json.dumps(draft, ensure_ascii=False)[:14000]}
+
+SOURCE/TOPIC (use for factual grounding only):
+{transcript_text[:12000]}
+"""
+        try:
+            out = story_llm_json(rewrite_prompt, system, tag=tag)
+            parsed = _parse_script_out(out, fallback_style=draft.get('style_bible'), fallback_title=draft.get('title'))
+            if parsed and parsed['raw_scenes']:
+                if not parsed.get('style_bible'):
+                    parsed['style_bible'] = draft.get('style_bible') or {}
+                if not parsed.get('title'):
+                    parsed['title'] = draft.get('title') or ''
+                if not parsed.get('chapter_title'):
+                    parsed['chapter_title'] = draft.get('chapter_title') or ''
+                if not parsed.get('language_code'):
+                    parsed['language_code'] = draft.get('language_code')
+                return parsed
+        except Exception as e:
+            log('story rewrite failed, using draft: ' + safe_msg(e))
+        return draft
+
+    def _write_critique_rewrite(prompt, write_tag, critique_tag, rewrite_tag, chapter_info='', fallback_title=None):
+        draft_out = story_llm_json(prompt, system, tag=write_tag)
+        draft = _parse_script_out(draft_out, fallback_title=fallback_title)
+        if not draft:
+            return None, {}, None
+        draft['style_bible'] = draft.get('style_bible') if draft.get('style_bible') else {}
+        critique = _critique_script(draft, critique_tag, chapter_info=chapter_info)
+        final = _rewrite_script(draft, critique, rewrite_tag, chapter_info=chapter_info)
+        return final, critique, draft
+
     existing_sb = project.get('storyboard') if isinstance(project.get('storyboard'), dict) else {}
     is_long = length_sec >= 180
+    resolved_language = normalize_lang_code(language)
+    last_critique = {}
+
+    def _meta_long():
+        return {
+            'angle': angle, 'angleText': angle_text, 'tone': tone, 'lengthSec': length_sec,
+            'format': fmt, 'artStyle': art_style, 'language': language,
+            'resolvedLanguage': resolved_language or language, 'explainer': is_explainer,
+            'longForm': True, 'chapterCount': chapter_count,
+            'scriptReview': last_critique,
+        }
 
     if is_long:
         # Long generated videos are built chapter by chapter. Each scripted
@@ -5842,38 +6682,32 @@ def story_script_main():
             story_step(pct, f'Writing chapter {ci+1}/{chapter_count}', 'scripting')
             prev_text = ' '.join(str(sc.get('narration') or '') for sc in scenes[-8:])[:1500]
             sb_text = json.dumps(sb) if sb else 'not set yet - invent it now and repeat it in every image_prompt'
-            prompt = f"""Create chapter {ci+1} of {chapter_count} for a long illustrated story video.
+            chapter_info = f'- This is chapter {ci+1} of {chapter_count}. Keep continuity with previous chapters and carry the overall arc forward. Target about {per_chapter} seconds for this chapter.\n- Previous scenes (do not repeat; continue from them): {prev_text or "none - this is the beginning"}\n- Style bible to repeat in every image_prompt: {sb_text}'
+            prompt = f"""Create chapter {ci+1} of {chapter_count} for a long illustrated story video. You are a professional scriptwriter.
 Return ONLY valid JSON with this shape:
-{{
-  "chapter_title": "...",
-  "title": "... (only needed on chapter 1)",
-  "style_bible": {{"characters":"detailed fixed character descriptions (or 'no recurring character')","color_palette":"...","art_style":"...","mood":"..."}},
-  "scenes": [
-    {{"narration":"short spoken sentence(s)","image_prompt":"detailed image prompt that repeats style bible and character details","duration_est":8.0}}
-  ]
-}}
+{_script_shape()}
 
 Rules:
-- 6 to 10 scenes for THIS chapter, target about {per_chapter} seconds (sum of duration_est close to this).
-- This is chapter {ci+1} of {chapter_count}; keep continuity with previous chapters.
-- First scene of chapter 1 MUST be a strong hook.
-- Each narration is short and spoken.
-- Each image_prompt must repeat the same character/style details so characters look consistent across scenes.
-- No on-image text instructions.
-- Angle: {angle_desc}.
-- Art style: {art_desc}.
-- Spoken language: {language} (if auto, match the source language).
-- Format: {fmt}.
-- Style bible to repeat in every image_prompt: {sb_text}
-- Previous scenes (do not repeat): {prev_text or 'none - this is the beginning'}
+{_script_rules(chapter_info)}
+- 6 to 10 scenes for THIS chapter (sum of duration_est close to {per_chapter} seconds).
+- Chapter 1 first scene MUST be the strongest hook. Final chapter must land the payoff ending.
+- Keep character/style details exactly consistent with the style bible.
 
 SOURCE/TOPIC:
 {transcript_text[:12000]}
 """
-            out = story_llm_json(prompt, system, tag=f'story-script-ch{ci+1}')
-            raw_scenes = out.get('scenes') if isinstance(out, dict) else None
+            final, critique, draft = _write_critique_rewrite(
+                prompt, f'story-script-ch{ci+1}', f'story-critique-ch{ci+1}', f'story-script-rewrite-ch{ci+1}',
+                chapter_info=chapter_info, fallback_title=title,
+            )
+            out = final or draft
+            if not out:
+                raise RuntimeError(f'Story script generation failed for chapter {ci+1}: invalid scenes')
+            raw_scenes = out.get('raw_scenes') if isinstance(out, dict) else None
             if not isinstance(raw_scenes, list) or len(raw_scenes) == 0:
                 raise RuntimeError(f'Story script generation failed for chapter {ci+1}: invalid scenes')
+            if not resolved_language and out.get('language_code'):
+                resolved_language = out.get('language_code')
             if not sb:
                 sb = _story_sb(out.get('style_bible'), art_desc)
             for sc in raw_scenes[:12]:
@@ -5885,13 +6719,15 @@ SOURCE/TOPIC:
                 ch['title'] = str(out.get('chapter_title')).strip()[:120]
             if (not title or title in ('Story', 'Story video')) and out.get('title'):
                 title = str(out.get('title')).strip()[:200]
+            if critique:
+                last_critique = {k: critique.get(k) for k in ('hook_score','arc_score','emotion_score','spoken_score','payoff_score','image_prompt_score','factual_risk') if k in critique}
             storyboard = {
                 'version': 1,
                 'title': title,
                 'style_bible': sb,
                 'scenes': scenes,
                 'chapters': chapters,
-                'meta': {'angle': angle, 'lengthSec': length_sec, 'format': fmt, 'artStyle': art_style, 'language': language, 'longForm': True, 'chapterCount': chapter_count},
+                'meta': _meta_long(),
             }
             story_save_project({'storyboard': storyboard, 'status': 'scripting', 'title': title, 'error': None})
         if not scenes:
@@ -5904,43 +6740,35 @@ SOURCE/TOPIC:
             'style_bible': sb,
             'scenes': scenes,
             'chapters': chapters,
-            'meta': {'angle': angle, 'lengthSec': length_sec, 'format': fmt, 'artStyle': art_style, 'language': language, 'longForm': True, 'chapterCount': chapter_count},
+            'meta': _meta_long(),
         }
         story_step(90, 'Storyboard ready', 'storyboard_ready')
         story_save_project({'storyboard': storyboard, 'status': 'storyboard_ready', 'error': None, 'title': title or project.get('title')})
         patch('jobs', 'id=eq.' + cfg['jobId'], {'status': 'done', 'progress': 100, 'stage': 'Storyboard ready'})
         return storyboard
 
-    prompt = f"""Create a short illustrated story video plan.
+    prompt = f"""Create a short illustrated story video plan. You are a professional scriptwriter.
 Return ONLY valid JSON with this shape:
-{{
-  "title": "...",
-  "style_bible": {{"characters":"detailed fixed character descriptions (or 'no recurring character' if not needed)","color_palette":"...","art_style":"...","mood":"..."}},
-  "scenes": [
-    {{"narration":"short spoken sentence(s)","image_prompt":"detailed image prompt that repeats style bible and character details","duration_est":4.5}}
-  ]
-}}
+{_script_shape()}
 
 Rules:
+{_script_rules()}
 - 6 to 14 scenes total.
 - Target total duration about {length_sec} seconds (sum of duration_est close to this).
-- First scene MUST be a strong hook.
-- Each narration is short and spoken.
-- Each image_prompt must repeat the same character/style details so characters look consistent across scenes.
-- No on-image text instructions.
-- Angle: {angle_desc}.
-- Art style: {art_desc}.
-- Spoken language: {language} (if auto, match the source language).
-- Format: {fmt}.
+- The last scene must deliver the payoff ending.
 
 SOURCE/TOPIC:
 {transcript_text[:12000]}
 """
-    out = story_llm_json(prompt, system, tag='story-script')
-    raw_scenes = out.get('scenes') if isinstance(out, dict) else None
+    final, critique, draft = _write_critique_rewrite(prompt, 'story-script', 'story-critique', 'story-script-rewrite')
+    out = final or draft
+    if not out:
+        raise RuntimeError('Story script generation failed: invalid scenes')
+    raw_scenes = out.get('raw_scenes') if isinstance(out, dict) else None
     if not isinstance(raw_scenes, list) or len(raw_scenes) < 3:
         raise RuntimeError('Story script generation failed: invalid scenes')
-
+    if not resolved_language and out.get('language_code'):
+        resolved_language = out.get('language_code')
     norm = []
     for sc in raw_scenes[:14]:
         item = _story_norm_scene(sc, len(norm), 0)
@@ -5948,14 +6776,20 @@ SOURCE/TOPIC:
             norm.append(item)
     if len(norm) < 3:
         raise RuntimeError('Story script generation produced too few valid scenes')
-
     sb = _story_sb(out.get('style_bible') if isinstance(out, dict) else {}, art_desc)
+    if critique:
+        last_critique = {k: critique.get(k) for k in ('hook_score','arc_score','emotion_score','spoken_score','payoff_score','image_prompt_score','factual_risk') if k in critique}
     storyboard = {
         'version': 1,
         'title': str((out.get('title') if isinstance(out, dict) else '') or project.get('title') or 'Story').strip()[:200],
         'style_bible': sb,
         'scenes': norm,
-        'meta': {'angle': angle, 'lengthSec': length_sec, 'format': fmt, 'artStyle': art_style, 'language': language, 'longForm': False},
+        'meta': {
+            'angle': angle, 'angleText': angle_text, 'tone': tone, 'lengthSec': length_sec,
+            'format': fmt, 'artStyle': art_style, 'language': language,
+            'resolvedLanguage': resolved_language or language, 'explainer': is_explainer,
+            'longForm': False, 'scriptReview': last_critique,
+        },
     }
 
     story_step(90, 'Storyboard ready', 'storyboard_ready')
@@ -5973,8 +6807,10 @@ def story_images_main():
     if not scenes:
         raise RuntimeError('No storyboard scenes found. Create a storyboard first.')
 
-    fmt = str(story.get('format') or storyboard.get('meta', {}).get('format') or '9:16')
+    fmt = story_format(story.get('format') or storyboard.get('meta', {}).get('format') or '9:16')
     style_bible = storyboard.get('style_bible') if isinstance(storyboard.get('style_bible'), dict) else {}
+    gen_w, gen_h = story_image_dimensions(fmt)
+    frame_instruction = story_frame_instruction(fmt)
     # fixed seed per project
     seed_base = 0
     for ch in str(cfg.get('projectId') or ''):
@@ -5983,14 +6819,14 @@ def story_images_main():
     today_used = story_today_neurons_used()
     daily_limit = 10000.0
     remaining = max(0.0, daily_limit - today_used)
-    # estimate: 4 steps preview, 4 tiles
-    est_per_image = story_estimate_neurons(4, 4)
+    # FLUX.2 [klein] 4B: 4 fixed steps, native aspect dimensions, 26.05 neurons/output tile.
+    est_per_image = story_estimate_neurons(gen_w, gen_h)
     need = 0
     for sc in scenes:
         if not (isinstance(sc, dict) and sc.get('image_path')):
             need += 1
     plan_neurons = need * est_per_image
-    log(f'neuron budget: used_today={today_used:.1f} remaining={remaining:.1f} plan={plan_neurons:.1f} need_images={need}')
+    log(f'neuron budget: used_today={today_used:.1f} remaining={remaining:.1f} plan={plan_neurons:.1f} need_images={need} model={STORY_IMAGE_MODEL_KEY} size={gen_w}x{gen_h}')
     if need > 0 and plan_neurons > remaining:
         # save warning but try as many as possible; if none possible, stop
         if remaining < est_per_image:
@@ -6022,15 +6858,25 @@ def story_images_main():
         pct = 30 + int((i / max(1, total)) * 55)
         story_step(pct, f'Generating image {i+1}/{total}', 'imaging')
         prompt = str(scene.get('image_prompt') or scene.get('narration') or 'illustration').strip()
-        # reinforce style bible
+        # reinforce style bible and frame composition so heads are never cropped
         sb = style_bible
-        style_prefix = f"{sb.get('art_style','')}. {sb.get('mood','')}. Palette: {sb.get('color_palette','')}. Characters: {sb.get('characters','')}. "
+        shot = str(scene.get('shot_type') or '').strip()
+        light = str(scene.get('lighting') or '').strip()
+        detail_bits = []
+        if shot and shot.lower() not in prompt.lower():
+            detail_bits.append(f"Shot type: {shot}.")
+        if light and light.lower() not in prompt.lower():
+            detail_bits.append(f"Lighting: {light}.")
+        style_prefix = (
+            f"{sb.get('art_style','')}. {sb.get('mood','')}. Palette: {sb.get('color_palette','')}. "
+            f"Characters: {sb.get('characters','')}. {' '.join(detail_bits)} {frame_instruction} "
+        )
         full_prompt = (style_prefix + prompt).strip()
         if len(full_prompt) > 2000: full_prompt = full_prompt[:2000]
         seed = (seed_base + i * 101) % 2147483647
-        steps = 4  # preview/low step count first
+        neurons = story_estimate_neurons(gen_w, gen_h)
 
-        cache_key = story_hash(full_prompt, seed, steps, 'v1')
+        cache_key = story_hash(full_prompt, seed, STORY_IMAGE_MODEL_KEY, gen_w, gen_h, 'v2')
         cache_local = Path('.img_cache'); cache_local.mkdir(exist_ok=True)
         cache_file = cache_local / f'{cache_key}.jpg'
         img_bytes = None
@@ -6040,8 +6886,8 @@ def story_images_main():
 
         if img_bytes is None:
             try:
-                img_bytes = cf_generate_image(full_prompt, steps=steps, seed=seed)
-                story_log_neurons(story_estimate_neurons(steps, 4), {'scene': i+1, 'seed': seed, 'steps': steps})
+                img_bytes = cf_generate_image(full_prompt, width=gen_w, height=gen_h, seed=seed, guidance=3.5)
+                story_log_neurons(neurons, {'scene': i+1, 'seed': seed, 'model': STORY_IMAGE_MODEL_KEY, 'width': gen_w, 'height': gen_h, 'neurons_per_tile': STORY_NEURONS_PER_OUTPUT_TILE, 'format': fmt})
                 try: cache_file.write_bytes(img_bytes)
                 except Exception: pass
             except Exception as e:
@@ -6049,8 +6895,8 @@ def story_images_main():
                 # retry once
                 try:
                     sleep(2)
-                    img_bytes = cf_generate_image(full_prompt, steps=steps, seed=seed)
-                    story_log_neurons(story_estimate_neurons(steps, 4), {'scene': i+1, 'seed': seed, 'steps': steps, 'retry': True})
+                    img_bytes = cf_generate_image(full_prompt, width=gen_w, height=gen_h, seed=seed, guidance=3.5)
+                    story_log_neurons(neurons, {'scene': i+1, 'seed': seed, 'model': STORY_IMAGE_MODEL_KEY, 'width': gen_w, 'height': gen_h, 'neurons_per_tile': STORY_NEURONS_PER_OUTPUT_TILE, 'format': fmt, 'retry': True})
                 except Exception as e2:
                     log(f'scene {i+1} image retry failed: {safe_msg(e2)}')
                     if last_good_path:
@@ -6059,9 +6905,9 @@ def story_images_main():
                         scenes[i]['image_note'] = 'Reused previous scene image after generation failure.'
                         warnings.append(f'Scene {i+1}: image generation failed, reused previous scene image.')
                     else:
-                        # create a plain placeholder
+                        # create a plain placeholder at the target frame size
                         placeholder = Path(f'scene_{i+1}_placeholder.jpg')
-                        run_cmd([ffmpeg_bin(), '-y', '-f', 'lavfi', '-i', f'color=c=#1a1a2e:s=1024x1024:d=1', '-frames:v', '1', str(placeholder)], capture=True)
+                        run_cmd([ffmpeg_bin(), '-y', '-f', 'lavfi', '-i', f'color=c=#1a1a2e:s={gen_w}x{gen_h}:d=1', '-frames:v', '1', str(placeholder)], capture=True)
                         img_bytes = placeholder.read_bytes() if placeholder.exists() else None
                     if img_bytes is None:
                         storyboard['scenes'] = scenes
@@ -6082,7 +6928,10 @@ def story_images_main():
             scene['image_path'] = stored_path
             scene['image_url'] = public_url
             scene['image_seed'] = seed
-            scene['image_steps'] = steps
+            scene['image_model'] = STORY_IMAGE_MODEL_KEY
+            scene['image_width'] = gen_w
+            scene['image_height'] = gen_h
+            scene['image_neurons'] = neurons
             last_good_path = stored_path
             last_good_url = public_url
         except Exception as e:
@@ -6127,16 +6976,159 @@ def story_images_main():
     return storyboard
 
 
-def _story_scene_audio(scene, scene_index, voice_id, voice_name, options, project, total_scenes):
+def _story_word_count(text):
+    return len(re.findall(r'\S+', str(text or '')))
+
+
+def _story_resolved_language(project, options, story, storyboard):
+    candidates = [
+        (storyboard.get('meta') or {}).get('resolvedLanguage') if isinstance(storyboard.get('meta'), dict) else None,
+        (storyboard.get('meta') or {}).get('language') if isinstance(storyboard.get('meta'), dict) else None,
+        story.get('language'),
+        options.get('language'),
+        project.get('language') if isinstance(project, dict) else None,
+    ]
+    for c in candidates:
+        code = normalize_lang_code(c)
+        if code:
+            return code
+    # Last resort: use transcript/source language if known.
+    if isinstance(project, dict) and project.get('source_type') != 'idea':
+        try:
+            t = story_get_transcript()
+            if isinstance(t, dict):
+                code = normalize_lang_code(t.get('language'))
+                if code:
+                    return code
+        except Exception:
+            pass
+    return None
+
+
+def _story_source_context(project, options, story):
+    idea = str((story or {}).get('ideaText') or (options or {}).get('ideaText') or '').strip()
+    if project.get('source_type') == 'idea' or not project.get('source_type'):
+        return idea
+    try:
+        t = story_get_transcript()
+        if isinstance(t, dict):
+            txt = str(t.get('full_text') or '').strip()
+            if not txt:
+                segs = t.get('segments') or []
+                txt = ' '.join(str((sg or {}).get('t') or (sg or {}).get('text') or '').strip() for sg in segs if isinstance(sg, dict)).strip()
+            if txt:
+                return txt[:12000]
+    except Exception:
+        pass
+    return idea
+
+
+def _story_proofread_scenes(project, options, story, storyboard, scenes):
+    """Second LLM pass before TTS: copy-edit every narration, verify it does not
+    invent facts, and normalize numbers/dates/symbols/abbreviations into natural
+    spoken form for the chosen language. Cached by a signature so resume/retry
+    does not repeat or change already-proofread narrations."""
+    language = _story_resolved_language(project, options, story, storyboard)
+    tone = str(story.get('tone') or 'cinematic')
+    angle = str(story.get('angle') or '60s_story')
+    angle_text = str(story.get('angleText') or '').strip()
+    source_type = project.get('source_type') or 'idea'
+    narrations = [str(sc.get('narration') or '') for sc in scenes if isinstance(sc, dict)]
+    pron = _parse_pronunciations((storyboard or {}).get('pronunciations') or (story or {}).get('pronunciations') or (options or {}).get('pronunciations'))
+    keep_terms = [p[0] for p in pron][:60]
+    sig = story_hash('proofread-v2', language or 'auto', tone, angle, angle_text, source_type, '|'.join(narrations), '|'.join(keep_terms))
+    if storyboard.get('proofread_signature') == sig:
+        log('story proofreading already up to date; skipping LLM pass')
+        return scenes, language
+    source_text = _story_source_context(project, options, story)
+    lang_label = language or 'auto'
+    items = [{'index': i, 'narration': str(sc.get('narration') or '')} for i, sc in enumerate(scenes) if isinstance(sc, dict)]
+    no_invent = ''
+    if source_type == 'idea' or angle in ('5_facts', 'simple'):
+        no_invent = (
+            'CRITICAL: This is an explainer/fact-based video on a topic the user supplied. '
+            'Never invent facts, statistics, names, dates, quotes or events that are not present in the source/topic. '
+            'Only fix wording, grammar and spoken clarity; if a claim is not in the source, remove or keep it unchanged without adding new ones.\n'
+        )
+    prompt = f'''You are a meticulous copy editor and TTS script proofreader. Proofread the scene narrations of an illustrated short video before they are sent to text-to-speech.
+Return ONLY valid JSON: {{"language_code":"en","scenes":[{{"index":0,"narration":"..."}}]}}
+
+Rules:
+- Return every scene in the same order and with the same index; do not merge, split, add or remove scenes.
+- Keep the same meaning and facts. {no_invent}
+- Fix grammar, typos, punctuation, repetition and awkward phrasing. Keep lines vivid but natural to speak aloud.
+- Keep each scene about the same length as the original (one or two short spoken sentences); do not pad it.
+- Expand numbers, dates, times, currency, percentages, units, symbols and abbreviations into natural spoken words for language {lang_label}. Example (English): "$42.50 on 2024-03-05" -> "forty-two dollars and fifty cents on March fifth, twenty twenty-four". Use the natural reading conventions of the target language.
+- Do not add stage directions, speaker labels, markdown or bracketed audio tags.
+- Keep these terms spelled exactly as written so the pronunciation list can match them: {json.dumps(keep_terms, ensure_ascii=False) if keep_terms else 'none'}
+- Tone: {tone}. Story angle: {angle}{(' — ' + angle_text) if angle_text else ''}.
+- Spoken language: {lang_label}.
+
+Source/topic facts:
+{(source_text or '(not provided)')[:6000]}
+
+Scenes JSON:
+{json.dumps(items, ensure_ascii=False)[:12000]}
+'''
+    proofread_ok = False
+    try:
+        out = story_llm_json(prompt, 'You are a careful script proofreader for spoken narration. Reply with ONLY valid JSON.', tag='story-proofread')
+        edited = {}
+        raw_list = out.get('scenes') if isinstance(out, dict) else None
+        if isinstance(raw_list, list):
+            proofread_ok = True
+        if not language and isinstance(out, dict):
+            detected = normalize_lang_code(out.get('language_code') or out.get('language'))
+            if detected:
+                language = detected
+        if isinstance(raw_list, list):
+            for item in raw_list:
+                if not isinstance(item, dict):
+                    continue
+                try:
+                    idx = int(item.get('index', item.get('i', -1)))
+                except Exception:
+                    continue
+                txt = str(item.get('narration') or item.get('text') or '').strip()
+                if 0 <= idx < len(scenes) and txt:
+                    edited[idx] = txt[:700]
+        changed = 0
+        for idx, txt in edited.items():
+            if isinstance(scenes[idx], dict) and scenes[idx].get('narration') != txt:
+                scenes[idx]['narration'] = txt
+                changed += 1
+        log(f'story proofread pass updated {changed} scene narration(s)')
+    except Exception as e:
+        log('story proofread failed, keeping original narration: ' + safe_msg(e))
+    if proofread_ok:
+        storyboard['proofread_signature'] = sig
+        storyboard['proofread_version'] = 2
+    try:
+        meta = dict(storyboard.get('meta') or {}) if isinstance(storyboard.get('meta'), dict) else {}
+        if language:
+            meta['resolvedLanguage'] = language
+        storyboard['meta'] = meta
+    except Exception:
+        pass
+    return scenes, language
+
+
+def _story_scene_audio(scene, scene_index, voice_id, voice_name, options, project, total_scenes, language=None, pronunciations=None, model_id=None, gender=None):
     """Synthesize one scene's voice and return (audio_path, duration_seconds, chars_used)."""
-    narration = str(scene.get('narration') or '').strip()
-    if not narration:
+    raw_narration = str(scene.get('narration') or '').strip()
+    if not raw_narration:
         return None, float(scene.get('duration_est') or 4.0), 0
-    model_id = 'eleven_multilingual_v2'
-    key = _voice_cache_key(voice_id, narration, model_id, {'story': True})
+    if not language:
+        language = _story_resolved_language(project, options, {}, {})
+    spoken_text = normalize_narration_for_tts(raw_narration, language, pronunciations)
+    if not spoken_text:
+        spoken_text = raw_narration
+    model_id = model_id or elevenlabs_best_model(language)
+    settings = _eleven_settings_for_model(model_id)
+    key = _voice_cache_key(voice_id, spoken_text, model_id, {'story': True, 'lang': normalize_lang_code(language), 'settings': settings})
     cached = maybe_get_cached_voice_bytes(key)
     audio_bytes = None
-    chars_used = len(narration)
+    chars_used = len(spoken_text)
     if cached:
         audio_bytes = cached
         chars_used = 0
@@ -6144,22 +7136,32 @@ def _story_scene_audio(scene, scene_index, voice_id, voice_name, options, projec
         voices_cache = []
         try: voices_cache = elevenlabs_fetch_voices()
         except Exception: pass
-        audio_bytes, used_voice_id, used_voice_name, warn = elevenlabs_tts_with_fallback(narration, voice_id, voices_cache, model_id=model_id)
+        audio_bytes, used_voice_id, used_voice_name, warn = elevenlabs_tts_with_fallback(
+            spoken_text, voice_id, voices_cache, model_id=model_id,
+            language_code=language, voice_settings=settings, gender=gender,
+        )
         maybe_store_cached_voice_bytes(key, audio_bytes)
+        if warn:
+            log('story tts warning: ' + str(warn))
+        if scene is not None:
+            scene['_voice_model'] = model_id
+            scene['_tts_language'] = normalize_lang_code(language) or ''
     raw_path = f'story_scene_{scene_index+1}_voice.mp3'
     with open(raw_path, 'wb') as f: f.write(audio_bytes)
     dur = ffprobe_duration(raw_path)
     if dur <= 0.1:
         dur = max(2.0, float(scene.get('duration_est') or 4.0))
-    # add 0.3s padding
+    # Add a short silent tail so AAC encoding never clips the final syllable.
+    # Video, captions and scene duration all use this same measured duration.
     padded = f'story_scene_{scene_index+1}_voice_padded.mp3'
-    pad = 0.3
+    pad = 0.25
     code, _, _ = run_cmd([ffmpeg_bin(), '-y', '-i', raw_path, '-af', f'apad=pad_dur={pad:.3f}', '-t', f'{dur+pad:.3f}', '-ar', '44100', '-ac', '2', padded], capture=True)
-    if code != 0 or not os.path.exists(padded):
+    if code != 0 or not os.path.exists(padded) or os.path.getsize(padded) <= 0:
         padded = raw_path
         dur_padded = dur
     else:
-        dur_padded = dur + pad
+        measured = ffprobe_duration(padded)
+        dur_padded = measured if measured > 0.1 else (dur + pad)
     return padded, dur_padded, chars_used
 
 
@@ -6244,7 +7246,7 @@ ScaledBorderAndShadow: yes
 
 [V4+ Styles]
 Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding
-Style: Default,Arial,{base},&H00FFFFFF,&H0000D7FF,&H00000000,&H80000000,-1,0,0,0,100,100,0,0,1,4,1,2,60,60,{margin_v},1
+Style: Default,Noto Sans,{base},&H00FFFFFF,&H0000D7FF,&H00000000,&H80000000,-1,0,0,0,100,100,0,0,1,4,1,2,60,60,{margin_v},1
 
 [Events]
 Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
@@ -6271,8 +7273,15 @@ def _story_download_clip(storage_path, local_path):
     try:
         if os.path.exists(local_path) and os.path.getsize(local_path) > 1000:
             return True
-        url = cfg['supabaseUrl'] + '/storage/v1/object/clips/' + storage_path
-        r = requests.get(url, headers={'apikey': cfg['supabaseKey'], 'Authorization': 'Bearer ' + cfg['jwt']}, timeout=180)
+        p = str(storage_path)
+        if p.startswith('http://') or p.startswith('https://'):
+            r = requests.get(p, timeout=180)
+        else:
+            url = cfg['supabaseUrl'].rstrip('/') + '/storage/v1/object/clips/' + p.lstrip('/')
+            r = requests.get(url, headers={'apikey': cfg['supabaseKey'], 'Authorization': 'Bearer ' + cfg['jwt']}, timeout=180)
+            if not r.ok:
+                pub = cfg['supabaseUrl'].rstrip('/') + '/storage/v1/object/public/clips/' + p.lstrip('/')
+                r = requests.get(pub, timeout=180)
         if r.ok and len(r.content) > 1000:
             with open(local_path, 'wb') as f:
                 f.write(r.content)
@@ -6293,9 +7302,9 @@ def _story_upload_video_file(local_path, storage_path):
 
 
 def _story_ensure_image(scene, global_index):
-    img_local = f'story_img_{global_index+1}.jpg'
+    p = str(scene.get('image_path') or scene.get('image_url') or '')
+    img_local = f'story_img_{global_index+1}_{story_hash(p)[:8]}.jpg'
     if not os.path.exists(img_local) or os.path.getsize(img_local) <= 1000:
-        p = scene.get('image_path') or ''
         if not p:
             raise RuntimeError(f'Scene {global_index+1} has no image')
         ok = False
@@ -6379,6 +7388,65 @@ def _story_join_chapters(files, out_name):
     return out_name
 
 
+def _story_scene_render_key(sc, g, fmt, captions_on, caption_size, hook_overlay, voice_enabled, voice_id, tts_sig=''):
+    dur = sc.get('duration_actual')
+    if dur is None:
+        dur = sc.get('duration_est')
+    return story_hash(
+        'v2',
+        str(sc.get('narration') or ''),
+        str(sc.get('image_path') or sc.get('image_url') or ''),
+        f'{float(dur or 0):.3f}',
+        str(fmt),
+        'cap' if captions_on else 'nocap',
+        str(caption_size or ''),
+        'hook' if (hook_overlay and g == 0) else '',
+        'voice' if voice_enabled else 'novoice',
+        str(voice_id or ''),
+        str(tts_sig or ''),
+    )
+
+
+def _story_render_scene_segment(scene, g, duration, fmt, captions_on, caption_size, hook_overlay, out_path):
+    """Render one scene (Ken Burns motion + its measured voice + captions) to a standalone MP4."""
+    duration = max(0.5, float(duration or 1.0))
+    _story_ensure_image(scene, g)
+    kb_path = f'story_seg_{g+1}_kb.mp4'
+    story_make_kenburns(scene['_img_local'], kb_path, duration, fmt, g)
+
+    vf_parts = []
+    if captions_on:
+        ass_path = f'story_scene_{g+1}_{int(round(duration * 1000))}.ass'
+        with open(ass_path, 'w', encoding='utf-8') as f:
+            f.write(story_build_ass([{**scene, 'duration_actual': duration}], fmt, caption_size))
+        vf_parts.append(f"subtitles={escape_filter_path(ass_path)}:fontsdir={fonts_dir_arg()}")
+    if hook_overlay and g == 0:
+        hook = str(scene.get('narration') or '').strip()[:60]
+        hook = hook.replace('\\', ' ').replace("'", '').replace(':', ' ').replace(',', ' ').replace('\n', ' ')
+        if hook:
+            vf_parts.append(
+                f"drawtext=text='{hook}':fontcolor=white:fontsize=56:borderw=3:bordercolor=black:"
+                "x=(w-text_w)/2:y=h*0.12:enable='between(t,0,3)'"
+            )
+
+    audio_path = scene.get('audio_path') if (scene.get('audio_path') and os.path.exists(scene.get('audio_path'))) else None
+    cmd = [ffmpeg_bin(), '-y', '-i', kb_path]
+    if audio_path:
+        cmd += ['-i', audio_path]
+    else:
+        cmd += ['-f', 'lavfi', '-i', 'anullsrc=r=44100:cl=stereo']
+    cmd += ['-map', '0:v:0', '-map', '1:a:0']
+    if vf_parts:
+        cmd += ['-vf', ','.join(vf_parts), '-c:v', 'libx264', '-preset', 'veryfast', '-crf', '23', '-pix_fmt', 'yuv420p']
+    else:
+        cmd += ['-c:v', 'copy']
+    cmd += ['-c:a', 'aac', '-b:a', '128k', '-t', f'{duration:.3f}', '-movflags', '+faststart', out_path]
+    code, out, err = run_cmd(cmd, capture=True, timeout=max(120, int(duration * 30)))
+    if code != 0 or not os.path.exists(out_path) or os.path.getsize(out_path) <= 0:
+        raise RuntimeError('scene ffmpeg failed: ' + safe_msg((err or out)[-500:]))
+    return out_path
+
+
 def story_render_main():
     project = story_get_project()
     options = project.get('options') if isinstance(project.get('options'), dict) else {}
@@ -6388,7 +7456,7 @@ def story_render_main():
     if not scenes:
         raise RuntimeError('No storyboard scenes found.')
 
-    fmt = str(story.get('format') or storyboard.get('meta', {}).get('format') or '9:16')
+    fmt = story_format(story.get('format') or storyboard.get('meta', {}).get('format') or '9:16')
     captions_on = bool(story.get('captions', True))
     caption_size = str(story.get('captionSize') or options.get('captionSize') or 'large')
     hook_overlay = bool(options.get('hookOverlay'))
@@ -6399,13 +7467,32 @@ def story_render_main():
     if missing:
         raise RuntimeError('Some scenes have no images yet. Generate images first.')
 
+    # Proofread + language-aware normalization pass (second LLM pass) before TTS.
+    storyboard['scenes'] = scenes
+    scenes, resolved_language = _story_proofread_scenes(project, options, story, storyboard, scenes)
+    storyboard['scenes'] = scenes
+    try:
+        story_save_project({'storyboard': storyboard})
+    except Exception:
+        pass
+    pronunciations = (storyboard.get('pronunciations') or story.get('pronunciations') or options.get('pronunciations'))
+    tts_model = elevenlabs_best_model(resolved_language) if voice_enabled else ''
+    tts_sig = story_hash(
+        'tts-v2',
+        resolved_language or 'auto',
+        tts_model,
+        json.dumps(_parse_pronunciations(pronunciations), ensure_ascii=False),
+        json.dumps(_eleven_settings_for_model(tts_model) if tts_model else {}, sort_keys=True),
+    ) if voice_enabled else 'novoice'
+
     # Group scenes into chapters. Long storyboards have explicit chapters;
     # short ones render as a single chapter.
     chapters_meta = storyboard.get('chapters') if isinstance(storyboard.get('chapters'), list) else []
     groups = []
     if chapters_meta:
         for ch in chapters_meta:
-            if not isinstance(ch, dict): continue
+            if not isinstance(ch, dict):
+                continue
             ci = int(ch.get('index') if ch.get('index') is not None else len(groups))
             items = [(gi, sc) for gi, sc in enumerate(scenes) if isinstance(sc, dict) and int(sc.get('chapter') or 0) == ci]
             if items:
@@ -6414,43 +7501,96 @@ def story_render_main():
         groups = [{'index': 0, 'meta': None, 'items': list(enumerate(scenes))}]
     multi_chapter = len(groups) > 1
 
-    # Voice per scene (resume-friendly: cached audio is reused).
+    total_scenes = max(1, len(scenes))
+
+    # Resolve voice once so resume keys stay stable between Retry attempts.
+    voice_id = ''
+    voice_name = ''
     total_chars = 0
+    voice_gender = _norm_voice_gender(voiceover_cfg.get('gender') or voiceover_cfg.get('voiceGender') or story.get('voiceGender') or story.get('voice_gender'))
     if voice_enabled:
-        story_step(42, 'Creating voiceover', 'voicing')
+        story_step(3, 'Preparing voiceover', 'voicing')
         story_save_project({'status': 'voicing'})
-        voice_id = str(voiceover_cfg.get('voiceId') or story.get('voiceId') or '').strip()
+        voice_id = str(voiceover_cfg.get('voiceId') or story.get('voiceId') or voiceover_cfg.get('selectedVoiceId') or '').strip()
         voice_name = str(voiceover_cfg.get('voiceName') or '').strip()
-        if (voiceover_cfg.get('mode') or story.get('voiceMode') or 'auto') != 'manual' or not voice_id:
-            try:
-                voices_cache = elevenlabs_fetch_voices()
-                pick_id, reason, pick_name, _ = pick_voice_with_llm(voices_cache, video_summary=project.get('title') or '', topics=[], language=options.get('language') or 'auto', clip_tone='story narration', caption_language=options.get('language') or 'auto')
-                if pick_id:
-                    voice_id = pick_id; voice_name = pick_name or voice_name
-                if not voice_id:
-                    fb = elevenlabs_pick_premade_fallback(voices_cache)
-                    if fb: voice_id = fb.get('id', ''); voice_name = fb.get('name', '')
-            except Exception as e:
-                log('voice pick failed: ' + safe_msg(e))
+        manual = (voiceover_cfg.get('mode') or story.get('voiceMode') or 'auto') == 'manual'
+        if not manual or not voice_id:
+            if voiceover_cfg.get('selectedVoiceId'):
+                voice_id = str(voiceover_cfg.get('selectedVoiceId'))
+                voice_name = str(voiceover_cfg.get('selectedVoiceName') or voice_name)
+                if voice_gender:
+                    try:
+                        _vc = elevenlabs_fetch_voices()
+                        _hit = next((v for v in _vc if str(v.get('voice_id') or '') == voice_id), None)
+                        if _hit and _norm_voice_gender((_hit.get('labels') or {}).get('gender')) != voice_gender:
+                            voice_id = ''
+                            voice_name = ''
+                    except Exception:
+                        pass
+            if not voice_id:
+                try:
+                    voices_cache = elevenlabs_fetch_voices()
+                    pick_id, reason, pick_name, _ = pick_voice_with_llm(
+                        voices_cache,
+                        video_summary=project.get('title') or '',
+                        topics=[],
+                        language=resolved_language or options.get('language') or 'auto',
+                        clip_tone='story narration, tone: ' + str(story.get('tone') or 'cinematic'),
+                        caption_language=resolved_language or options.get('language') or 'auto',
+                        gender=voice_gender,
+                    )
+                    if pick_id:
+                        voice_id = pick_id
+                        voice_name = pick_name or voice_name
+                    if not voice_id:
+                        fb = elevenlabs_pick_premade_fallback(voices_cache, gender=voice_gender)
+                        if fb:
+                            voice_id = fb.get('id', '')
+                            voice_name = fb.get('name', '')
+                except Exception as e:
+                    log('voice pick failed: ' + safe_msg(e))
         if not voice_id:
-            voice_id = '21m00Tcm4TlvDq8ikWAM'
-            voice_name = voice_name or 'Rachel'
-        for i, sc in enumerate(scenes):
-            story_step(42 + int((i / max(1, len(scenes))) * 16), f'Voicing scene {i+1}/{len(scenes)}', 'voicing')
+            fb = elevenlabs_pick_premade_fallback([], gender=voice_gender)
+            voice_id = (fb or {}).get('id') or ('pNInz6obpgDQGcFmaJgB' if voice_gender == 'male' else '21m00Tcm4TlvDq8ikWAM')
+            voice_name = voice_name or (fb or {}).get('name') or ('Adam' if voice_gender == 'male' else 'Rachel')
+
+    scene_keys = {}
+    # Voice stage: reusable rendered scenes are skipped to make Retry resume.
+    for i, sc in enumerate(scenes):
+        if not isinstance(sc, dict):
+            continue
+        expected = _story_scene_render_key(sc, i, fmt, captions_on, caption_size, hook_overlay, voice_enabled, voice_id, tts_sig)
+        if sc.get('render_path') and sc.get('render_key') == expected and sc.get('duration_actual'):
+            scene_keys[i] = expected
+            log(f'scene {i+1}: reusable rendered checkpoint, skipping voice')
+            if voice_enabled:
+                story_step(3 + int(30 * (i + 1) / total_scenes), f'Voice ready {i+1}/{len(scenes)}', 'voicing')
+            continue
+        if voice_enabled:
+            story_step(3 + int(30 * i / total_scenes), f'Voicing scene {i+1}/{len(scenes)}', 'voicing')
             try:
-                audio_path, dur_actual, chars = _story_scene_audio(sc, i, voice_id, voice_name, options, project, len(scenes))
+                audio_path, dur_actual, chars = _story_scene_audio(sc, i, voice_id, voice_name, options, project, len(scenes), language=resolved_language, pronunciations=pronunciations, model_id=tts_model, gender=voice_gender)
                 sc['audio_path'] = audio_path
                 sc['duration_actual'] = dur_actual
                 total_chars += chars
             except Exception as e:
-                log(f'voice failed for scene {i+1}: {safe_msg(e)}')
+                log(f'voice failed for scene {i+1}: ' + safe_msg(e))
                 sc['audio_path'] = None
                 sc['duration_actual'] = float(sc.get('duration_est') or 4.0)
+            story_step(3 + int(30 * (i + 1) / total_scenes), f'Voiced scene {i+1}/{len(scenes)}', 'voicing')
+        else:
+            sc['duration_actual'] = float(sc.get('duration_est') or 4.0)
+            sc['audio_path'] = None
+        scene_keys[i] = _story_scene_render_key(sc, i, fmt, captions_on, caption_size, hook_overlay, voice_enabled, voice_id, tts_sig)
+
+    if voice_enabled:
         try:
             opts2 = dict(options)
             vo2 = dict(voiceover_cfg)
             vo2['selectedVoiceId'] = voice_id
             vo2['selectedVoiceName'] = voice_name
+            if voice_gender:
+                vo2['gender'] = voice_gender
             vo2['lastCharsUsed'] = total_chars
             opts2['voiceover'] = vo2
             story_save_project({'options': opts2})
@@ -6464,107 +7604,125 @@ def story_render_main():
                     'prompt_tokens': int(total_chars),
                     'completion_tokens': int(len(scenes)),
                     'success': True,
-                    'error': (f"chars={total_chars} scenes={len(scenes)} voice={voice_name or voice_id}")[:280],
+                    'error': (f"chars={total_chars} scenes={len(scenes)} voice={voice_name or voice_id} model={tts_model} lang={resolved_language or ''}")[:280],
                 })
             except Exception:
                 pass
-    else:
-        for sc in scenes:
-            sc['duration_actual'] = float(sc.get('duration_est') or 4.0)
-            sc['audio_path'] = None
 
     storyboard['scenes'] = scenes
     story_save_project({'storyboard': storyboard, 'status': 'rendering'})
-    story_step(62, 'Rendering chapters', 'rendering')
+    story_step(36, 'Rendering scenes', 'rendering')
 
+    # Render scene by scene, checkpointing each finished scene to storage.
+    local_scene_files = {}
+    for g, sc in enumerate(scenes):
+        if not isinstance(sc, dict):
+            continue
+        dur = max(0.5, float(sc.get('duration_actual') or sc.get('duration_est') or 4.0))
+        key = scene_keys.get(g) or _story_scene_render_key(sc, g, fmt, captions_on, caption_size, hook_overlay, voice_enabled, voice_id, tts_sig)
+        scene_keys[g] = key
+        local_seg = f'story_scene_{g+1}_{key[:10]}.mp4'
+        reused = False
+        if sc.get('render_path') and sc.get('render_key') == key and sc.get('duration_actual'):
+            if _story_download_clip(sc.get('render_path') or sc.get('render_url'), local_seg):
+                reused = True
+                log(f'scene {g+1}: reused rendered scene')
+        if not reused:
+            story_step(36 + int(48 * g / total_scenes), f'Rendering scene {g+1}/{len(scenes)}', 'rendering')
+            tmp_seg = f'story_scene_{g+1}_{key[:10]}_new.mp4'
+            try:
+                _story_render_scene_segment(sc, g, dur, fmt, captions_on, caption_size, hook_overlay, tmp_seg)
+            except Exception as e:
+                raise RuntimeError(f'Scene {g+1} render failed: {safe_msg(e)[:500]}')
+            storage_path = f"{cfg['userId']}/{cfg['projectId']}/story_scenes/scene_{g+1}_{key[:10]}.mp4"
+            try:
+                url = _story_upload_video_file(tmp_seg, storage_path)
+            except Exception as e:
+                raise RuntimeError(f'Scene {g+1} upload failed: {safe_msg(e)[:300]}')
+            try:
+                os.replace(tmp_seg, local_seg)
+            except Exception:
+                shutil.copyfile(tmp_seg, local_seg)
+            sc['render_path'] = storage_path
+            sc['render_url'] = url
+            sc['render_key'] = key
+            sc['rendered_at'] = int(time.time())
+        local_scene_files[g] = local_seg
+        storyboard['scenes'] = scenes
+        story_save_project({'storyboard': storyboard, 'status': 'rendering'})
+        story_step(36 + int(48 * (g + 1) / total_scenes), f'Rendered scene {g+1}/{len(scenes)}', 'rendering')
+
+    # Join scenes per chapter (concat, no overlap -> every scene keeps its full narration).
     chapter_files = []
-    total_groups = len(groups)
+    total_groups = max(1, len(groups))
     for gi_order, group in enumerate(groups):
         ch_idx = int(group['index'])
         ch_meta = group['meta']
         items = group['items']
-        chapter_scenes = [sc for _, sc in items]
-        ch_local = f'story_chapter_{ch_idx+1}.mp4'
+        item_keys = [scene_keys.get(g) or '' for g, _ in items]
+        chapter_key = story_hash(
+            'v2', str(fmt), 'cap' if captions_on else 'nocap', str(caption_size or ''),
+            'hook' if hook_overlay else '', '|'.join(item_keys),
+        )
+        ch_local = f'story_chapter_{ch_idx+1}_{chapter_key[:10]}.mp4'
+        if isinstance(ch_meta, dict):
+            checkpoint = ch_meta
+        elif not multi_chapter:
+            checkpoint = storyboard.get('single_render') if isinstance(storyboard.get('single_render'), dict) else {}
+        else:
+            checkpoint = {}
         reused = False
-        if multi_chapter and isinstance(ch_meta, dict) and ch_meta.get('render_path'):
-            if _story_download_clip(ch_meta.get('render_path'), ch_local):
+        if checkpoint.get('render_key') == chapter_key and checkpoint.get('render_path'):
+            if _story_download_clip(checkpoint.get('render_path') or checkpoint.get('render_url'), ch_local):
                 reused = True
                 log(f'chapter {ch_idx+1}: reused saved render')
-        if reused:
-            chapter_files.append(ch_local)
-            continue
 
-        story_step(62 + int((gi_order / max(1, total_groups)) * 22), f'Rendering chapter {gi_order+1}/{total_groups}', 'rendering')
-        scene_videos = []
-        for g, sc in items:
-            dur = max(1.0, float(sc.get('duration_actual') or sc.get('duration_est') or 4.0))
-            _story_ensure_image(sc, g)
-            out_seg = f'story_seg_{g+1}.mp4'
-            story_make_kenburns(sc['_img_local'], out_seg, dur, fmt, g)
-            final_seg = f'story_seg_{g+1}_av.mp4'
-            if sc.get('audio_path') and os.path.exists(sc['audio_path']):
-                run_cmd([ffmpeg_bin(), '-y', '-i', out_seg, '-i', sc['audio_path'], '-map', '0:v:0', '-map', '1:a:0', '-c:v', 'copy', '-c:a', 'aac', '-b:a', '128k', '-t', f'{dur:.3f}', '-movflags', '+faststart', final_seg], capture=True, check=True)
+        if not reused:
+            story_step(86 + int(5 * gi_order / total_groups), f'Joining chapter {gi_order+1}/{total_groups}', 'rendering')
+            files = [local_scene_files[g] for g, _ in items if g in local_scene_files]
+            if not files:
+                raise RuntimeError(f'Chapter {ch_idx+1} has no rendered scenes')
+            if len(files) == 1:
+                shutil.copyfile(files[0], ch_local)
             else:
-                run_cmd([ffmpeg_bin(), '-y', '-i', out_seg, '-f', 'lavfi', '-i', 'anullsrc=r=44100:cl=stereo', '-map', '0:v:0', '-map', '1:a:0', '-c:v', 'copy', '-c:a', 'aac', '-b:a', '96k', '-t', f'{dur:.3f}', '-shortest', '-movflags', '+faststart', final_seg], capture=True, check=True)
-            scene_videos.append({'path': final_seg, 'duration': dur})
-
-        chapter_video = _story_join_xfade(scene_videos, f'story_chapter_{ch_idx+1}_joined.mp4')
-
-        if captions_on:
-            ass_path = f'story_chapter_{ch_idx+1}.ass'
-            with open(ass_path, 'w', encoding='utf-8') as f:
-                f.write(story_build_ass(chapter_scenes, fmt, caption_size))
-            captioned = f'story_chapter_{ch_idx+1}_cap.mp4'
-            code, out, err = run_cmd([ffmpeg_bin(), '-y', '-i', chapter_video, '-vf', f"ass={ass_path}", '-c:v', 'libx264', '-preset', 'veryfast', '-crf', '23', '-c:a', 'copy', '-pix_fmt', 'yuv420p', '-movflags', '+faststart', captioned], capture=True)
-            if code == 0 and os.path.exists(captioned) and os.path.getsize(captioned) > 0:
-                chapter_video = captioned
-            else:
-                log('caption burn failed, continuing without burned captions: ' + safe_msg((err or out)[-300:]))
-
-        if hook_overlay and gi_order == 0:
-            hook = str(scenes[0].get('narration') or project.get('title') or 'Story').strip()[:60]
-            hook = hook.replace("'", '').replace(':', ' ').replace('\\', ' ')
-            overlay_out = f'story_chapter_{ch_idx+1}_hook.mp4'
-            cmd = [ffmpeg_bin(), '-y', '-i', chapter_video, '-vf', f"drawtext=text='{hook}':fontcolor=white:fontsize=56:borderw=3:bordercolor=black:x=(w-text_w)/2:y=h*0.12:enable='between(t,0,3)'", '-c:v', 'libx264', '-preset', 'veryfast', '-crf', '23', '-c:a', 'copy', '-pix_fmt', 'yuv420p', '-movflags', '+faststart', overlay_out]
-            code, out, err = run_cmd(cmd, capture=True)
-            if code == 0 and os.path.exists(overlay_out) and os.path.getsize(overlay_out) > 0:
-                chapter_video = overlay_out
-
-        os.replace(chapter_video, ch_local)
-        if multi_chapter:
+                _story_join_chapters(files, ch_local)
+            storage_path_ch = f"{cfg['userId']}/{cfg['projectId']}/story_chapters/chapter_{ch_idx+1}_{chapter_key[:10]}.mp4"
             try:
-                storage_path_ch = f"{cfg['userId']}/{cfg['projectId']}/story_chapters/chapter_{ch_idx+1}.mp4"
                 pub = _story_upload_video_file(ch_local, storage_path_ch)
-                if not isinstance(ch_meta, dict):
-                    ch_meta = {'index': ch_idx}
-                    if not isinstance(storyboard.get('chapters'), list):
-                        storyboard['chapters'] = []
-                    storyboard['chapters'].append(ch_meta)
-                    group['meta'] = ch_meta
-                ch_meta['render_path'] = storage_path_ch
-                ch_meta['render_url'] = pub
-                ch_meta['status'] = 'rendered'
+                if isinstance(ch_meta, dict):
+                    ch_meta['render_path'] = storage_path_ch
+                    ch_meta['render_url'] = pub
+                    ch_meta['render_key'] = chapter_key
+                    ch_meta['status'] = 'rendered'
+                else:
+                    storyboard['single_render'] = {
+                        'render_path': storage_path_ch,
+                        'render_url': pub,
+                        'render_key': chapter_key,
+                    }
                 storyboard['scenes'] = scenes
                 story_save_project({'storyboard': storyboard, 'status': 'rendering'})
             except Exception as e:
                 log('chapter upload failed (will still try final): ' + safe_msg(e))
         chapter_files.append(ch_local)
 
-    story_step(84, 'Joining chapters', 'rendering')
+    story_step(91, 'Joining chapters', 'rendering')
     storyboard['scenes'] = scenes
     storyboard['render_progress'] = {'chapters': len(chapter_files), 'total': total_groups}
     story_save_project({'storyboard': storyboard, 'status': 'rendering'})
-    final_video = _story_join_chapters(chapter_files, 'story_joined.mp4')
+    if len(chapter_files) == 1:
+        final_video = chapter_files[0]
+    else:
+        final_video = _story_join_chapters(chapter_files, 'story_joined.mp4')
 
     story_step(94, 'Saving result', 'rendering')
-    # upload final video
     size = os.path.getsize(final_video)
     try:
         import uuid as _uuid
         clip_id = str(_uuid.uuid4())
     except Exception:
         clip_id = story_hash(cfg.get('projectId'), time.time())[:24]
-    storage_path = f"{cfg['userId']}/{cfg['projectId']}/{clip_id}_{fmt.replace(':','x')}.mp4"
+    storage_path = f"{cfg['userId']}/{cfg['projectId']}/{clip_id}_{fmt.replace(':', 'x')}.mp4"
     public_url = None
     blob_url = None
 
@@ -6589,7 +7747,6 @@ def story_render_main():
             public_url = cfg['supabaseUrl'] + '/storage/v1/object/public/clips/' + storage_path
 
     out_url = blob_url or public_url
-    # thumbnail from first scene image
     thumb_path = None
     thumb_url = None
     try:
@@ -6598,13 +7755,18 @@ def story_render_main():
         run_cmd([ffmpeg_bin(), '-y', '-i', scenes[0]['_img_local'], '-vf', 'scale=640:-2', thumb_local], capture=True)
         if os.path.exists(thumb_local):
             thumb_path = f"{cfg['userId']}/{cfg['projectId']}/story_thumb_{clip_id[:8]}.jpg"
-            with open(thumb_local, 'rb') as f: td = f.read()
+            with open(thumb_local, 'rb') as f:
+                td = f.read()
             requests.post(cfg['supabaseUrl'] + '/storage/v1/object/clips/' + thumb_path, headers={'apikey': cfg['supabaseKey'], 'Authorization': 'Bearer ' + cfg['jwt'], 'Content-Type': 'image/jpeg', 'x-upsert': 'true'}, data=td, timeout=60)
             thumb_url = cfg['supabaseUrl'] + '/storage/v1/object/public/clips/' + thumb_path
     except Exception:
         pass
 
-    duration_total = sum(float(sc.get('duration_actual') or sc.get('duration_est') or 0) for sc in scenes)
+    duration_sum = sum(float(sc.get('duration_actual') or sc.get('duration_est') or 0) for sc in scenes if isinstance(sc, dict))
+    final_dur = get_duration(final_video)
+    duration_total = final_dur if final_dur > 0.1 else duration_sum
+    if final_dur > 0.1 and abs(final_dur - duration_sum) > 0.35:
+        log(f'warning: final duration {final_dur:.2f}s differs from scene total {duration_sum:.2f}s')
     clip_row = {
         'project_id': cfg['projectId'],
         'title': (storyboard.get('title') or project.get('title') or 'Story video')[:200],
@@ -6680,6 +7842,16 @@ def story_main():
 def main():
     job_type = cfg.get('jobType') or 'process_video'
     stage = str(cfg.get('stage') or '')
+    # Any older running job for this project is stale (Retry/restart supersedes it).
+    try:
+        if cfg.get('jobId'):
+            patch(
+                'jobs',
+                'project_id=eq.' + cfg['projectId'] + '&status=eq.running&id=neq.' + str(cfg['jobId']),
+                {'status': 'failed', 'error': 'Superseded by a newer run.'},
+            )
+    except Exception:
+        pass
     if job_type == 'fetch':
         fetch_main()
     elif job_type == 'story' or stage.startswith('story_'):
@@ -6687,7 +7859,47 @@ def main():
     else:
         generate_main()
 
+def _fail_run(full):
+    """Mark the job/project/clips failed so a crashed run never appears stuck."""
+    try:
+        patch('jobs', 'id=eq.' + cfg['jobId'], {'status': 'failed', 'error': full})
+    except Exception:
+        pass
+    try:
+        patch('projects', 'id=eq.' + cfg['projectId'], {'status': 'failed', 'error': full})
+    except Exception:
+        pass
+    # Never leave clips stuck in "rendering" after a failed run.
+    try:
+        patch(
+            'clips',
+            'project_id=eq.' + cfg['projectId'] + '&status=eq.rendering',
+            {'status': 'failed', 'error': full[:500]},
+        )
+    except Exception:
+        try:
+            patch(
+                'clips',
+                'project_id=eq.' + cfg['projectId'] + '&status=eq.rendering',
+                {'status': 'failed'},
+            )
+        except Exception as clip_err:
+            log('failed to mark stuck clips as failed: ' + safe_msg(clip_err))
+
+
+def _handle_signal(signum, _frame):
+    full = f'Run stopped by signal {signum}'
+    log('FATAL: ' + full)
+    _fail_run(full)
+    os._exit(1)
+
+
 if __name__ == '__main__':
+    try:
+        signal.signal(signal.SIGTERM, _handle_signal)
+        signal.signal(signal.SIGINT, _handle_signal)
+    except Exception:
+        pass
     try:
         log('pipeline start')
         log('project=' + str(cfg.get('projectId')) + ' job=' + str(cfg.get('jobId')) + ' type=' + str(cfg.get('jobType')))
@@ -6698,31 +7910,7 @@ if __name__ == '__main__':
         detail = safe_msg(getattr(e, 'detail', '') or '')[:500]
         full = msg + ((' | detail: ' + detail) if detail else '')
         log('FATAL: ' + full)
-        try:
-            patch('jobs', 'id=eq.' + cfg['jobId'], {'status': 'failed', 'error': full})
-        except Exception:
-            pass
-        try:
-            patch('projects', 'id=eq.' + cfg['projectId'], {'status': 'failed', 'error': full})
-        except Exception:
-            pass
-        # Never leave clips stuck in "rendering" after a failed run.
-        # Keep raw error text out of the user-facing clip description.
-        try:
-            patch(
-                'clips',
-                'project_id=eq.' + cfg['projectId'] + '&status=eq.rendering',
-                {'status': 'failed', 'error': full[:500]},
-            )
-        except Exception:
-            try:
-                patch(
-                    'clips',
-                    'project_id=eq.' + cfg['projectId'] + '&status=eq.rendering',
-                    {'status': 'failed'},
-                )
-            except Exception as clip_err:
-                log('failed to mark stuck clips as failed: ' + safe_msg(clip_err))
+        _fail_run(full)
     finally:
         stop_sandbox()
         time.sleep(0.5)
