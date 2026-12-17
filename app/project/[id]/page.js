@@ -683,7 +683,7 @@ export default function ProjectPage() {
                   <div>
                     <label>Output size</label>
                     <select value={outputMode} onChange={(e) => setOutputMode(e.target.value)}>
-                      <option value='single'>Fit in one file (under 48 MB)</option>
+                      <option value='single'>Fit in one file (&lt; 48 MB)</option>
                       <option value='parts'>Split into parts</option>
                     </select>
                     <p className='tiny' style={{ marginTop: 6 }}>{outputMode === 'parts' ? 'Long videos are split into playable parts under 45 MB. The player advances to the next part automatically.' : 'Long videos are compressed to fit Supabase’s free 50 MB file limit, upgrade Supabase to remove the limit.'}</p>
@@ -692,7 +692,7 @@ export default function ProjectPage() {
                     <label>Keep source for re-runs</label>
                     <select value={keepSource ? 'on' : 'off'} onChange={(e) => toggleKeepSource(e.target.value === 'on')}>
                       <option value='on'>On</option>
-                      <option value='off'>Off (delete source after a successful generation)</option>
+                      <option value='off'>Off (delete after generation)</option>
                     </select>
                   </div>
                 </div>
@@ -948,8 +948,8 @@ export default function ProjectPage() {
                     <div>
                       <label>Long form mode</label>
                       <select value={genLongMode} onChange={(e) => setGenLongMode(e.target.value)}>
-                        <option value='best_segment'>Best segment (one continuous stretch)</option>
-                        <option value='highlights_reel'>Highlights reel (stitched moments)</option>
+                        <option value='best_segment'>Best segment (continuous)</option>
+                        <option value='highlights_reel'>Highlights reel (stitched)</option>
                       </select>
                     </div>
                     <p className='tiny' style={{ gridColumn: '1 / -1', margin: 0 }}>Long form is 16:9 only, limited to 3 outputs per run, and lasts 10–15 min.</p>
@@ -1150,7 +1150,7 @@ export default function ProjectPage() {
                           <div>
                             <label>Mix mode</label>
                             <select value={genVoiceover.mix || 'duck'} onChange={(e) => setGenVoiceover((v) => ({ ...v, mix: e.target.value }))}>
-                              <option value='duck'>Add voice and lower original audio (duck)</option>
+                              <option value='duck'>Add voice (duck original)</option>
                               <option value='replace'>Replace original audio</option>
                             </select>
                           </div>

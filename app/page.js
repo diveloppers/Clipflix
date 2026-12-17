@@ -1100,7 +1100,12 @@ function SourceFields({ source, setSource }) {
         <div>
           <label style={{ marginTop: 0 }}>Video file</label>
           <input type='file' accept='video/*,audio/*' onChange={(e) => upd({ file: e.target.files && e.target.files[0] ? e.target.files[0] : null })} />
-          {s.file && <p className='tiny' style={{ marginTop: 6, marginBottom: 0 }}>{s.file.name} · {fmtBytes(s.file.size)}</p>}
+          {s.file ? (
+            <div className='file-meta'>
+              <span className='file-meta-name'>{s.file.name}</span>
+              <span className='file-meta-size'>{fmtBytes(s.file.size) || '0 KB'}</span>
+            </div>
+          ) : <p className='tiny' style={{ marginTop: 6, marginBottom: 0 }}>Choose a video or audio file to upload.</p>}
         </div>
       )}
       {tab === 'link' && (
