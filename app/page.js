@@ -4,6 +4,7 @@ import { useEffect, useState, useCallback, useRef } from 'react';
 import Link from 'next/link';
 import { supabase } from '../lib/supabase';
 import { getStorageUsage, uploadSourceParts, SOURCE_PART_BYTES, STORAGE_LIMIT_BYTES } from '../lib/storage';
+import { getOrphanObjects, removeOrphanObjects } from '../lib/storageDelete';
 import { THEMES, DEFAULT_THEME, getStoredTheme, applyTheme, THEME_KEY } from '../lib/theme';
 import { VoicePickerSheet } from './components/VoicePicker';
 import { CaptionFontPreviewBlock } from './components/CaptionPreview';
@@ -253,6 +254,7 @@ function Dashboard() {
   const [confirm, setConfirm] = useState(null); // {type, project}
   const [busyAction, setBusyAction] = useState(false);
   const [confirmError, setConfirmError] = useState('');
+  const [cleanup, setCleanup] = useState(null);
   const { items: toasts, push: toast } = useToasts();
 
   useBackLayer(tab !== 'home', (state) => {
@@ -341,6 +343,51 @@ function Dashboard() {
   const localBytes = projects.reduce((n, p) => n + (Array.isArray(p.source_parts) && p.source_parts.length && p.source_size ? Number(p.source_size) : 0), 0);
   const storageBytes = storageUsage ? storageUsage.userBytes : localBytes;
   const storageLimitBytes = storageUsage ? storageUsage.limitBytes : STORAGE_LIMIT_BYTES;
+
+  async function openCleanup() {
+    try {
+      const items = await getOrphanObjects(supabase);
+      const bytes = items.reduce((n, f) => n + Number(f.size || 0), 0);
+      if (!items.length) {
+        toast('No unused files to clean up', 'success');
+        return;
+      }
+      setCleanup({ items, count: items.length, bytes, busy: false, progress: null, error: '', remaining: null, removedCount: 0, removedBytes: 0, failed: [] });
+    } catch (e) {
+      toast('Could not scan storage: ' + ((e && e.message) || String(e)), 'error');
+    }
+  }
+
+  async function runCleanup(items) {
+    setCleanup((c) => (c ? { ...c, busy: true, error: '', progress: { percent: 0, label: 'Starting cleanup...' }, remaining: null } : c));
+    try {
+      const initialBytes = items.reduce((n, f) => n + Number(f.size || 0), 0);
+      const res = await removeOrphanObjects(supabase, items, {
+        onProgress: (p) => setCleanup((c) => (c ? { ...c, progress: { percent: p.percent || 0, label: `Removing ${p.done || 0} of ${p.total || items.length} files...` } } : c)),
+      });
+      const left = await getOrphanObjects(supabase);
+      const leftKey = new Set(left.map((f) => f.bucket_id + ':' + f.name));
+      let stillThereBytes = 0;
+      let stillThereCount = 0;
+      for (const f of items) {
+        if (leftKey.has(f.bucket_id + ':' + f.name)) { stillThereBytes += Number(f.size || 0); stillThereCount += 1; }
+      }
+      setCleanup((c) => (c ? {
+        ...c,
+        busy: false,
+        progress: null,
+        remaining: left,
+        removedCount: Math.max(0, items.length - stillThereCount),
+        removedBytes: Math.max(0, initialBytes - stillThereBytes),
+        failed: res.failed || [],
+      } : c));
+      await load();
+    } catch (e) {
+      const msg = (e && e.message) || String(e);
+      setCleanup((c) => (c ? { ...c, busy: false, progress: null, error: msg } : c));
+      toast(msg, 'error');
+    }
+  }
 
   async function retryProject(p) {
     try {
@@ -435,16 +482,16 @@ function Dashboard() {
         </div>
       )}
 
-      {tab === 'home' && <HomeTab projects={recent} all={projects} loading={loading} onNew={() => goTab('create')} onSeeAll={() => goTab('projects')} onDelete={(p) => setConfirm({ type: 'delete_project', project: p })} onRetry={retryProject} onOpenProcessing={() => goTab('processing')} onOpenTemplates={() => goTab('templates')} />}
-      {tab === 'create' && <NewProjectTab toast={toast} projects={projects} storageBytes={storageBytes} storageLimitBytes={storageLimitBytes} onFreeSpace={() => setConfirm({ type: 'free_space' })} onBack={() => backOne(() => setTab('home'))} onCreated={() => { goTab('projects'); load(); }} onGoLibrary={() => goTab('projects')} />}
+      {tab === 'home' && <HomeTab projects={recent} all={projects} loading={loading} onNew={() => goTab('create')} onSeeAll={() => goTab('projects')} onDelete={(p) => { setConfirmError(''); setConfirm({ type: 'delete_project', project: p }); }} onRetry={retryProject} onOpenProcessing={() => goTab('processing')} onOpenTemplates={() => goTab('templates')} />}
+      {tab === 'create' && <NewProjectTab toast={toast} projects={projects} storageBytes={storageBytes} storageLimitBytes={storageLimitBytes} onFreeSpace={() => { setConfirmError(''); setConfirm({ type: 'free_space' }); }} onCleanup={openCleanup} onBack={() => backOne(() => setTab('home'))} onCreated={() => { goTab('projects'); load(); }} onGoLibrary={() => goTab('projects')} />}
       {tab === 'processing' && <ProcessingPage projects={projects} loading={loading} onBack={() => backOne(() => setTab('home'))} onOpenProject={(id) => window.location.assign('/project/' + id)} />}
-      {tab === 'projects' && <LibraryTab projects={projects} loading={loading} onBack={() => backOne(() => setTab('home'))} onNew={() => goTab('create')} onDelete={(p) => setConfirm({ type: 'delete_project', project: p })} onDeleteFailed={() => setConfirm({ type: 'delete_failed' })} onFreeSpace={() => setConfirm({ type: 'free_space' })} storageBytes={storageBytes} storageLimitBytes={storageLimitBytes} onRetry={retryProject} />}
+      {tab === 'projects' && <LibraryTab projects={projects} loading={loading} onBack={() => backOne(() => setTab('home'))} onNew={() => goTab('create')} onDelete={(p) => { setConfirmError(''); setConfirm({ type: 'delete_project', project: p }); }} onDeleteFailed={() => { setConfirmError(''); setConfirm({ type: 'delete_failed' }); }} onFreeSpace={() => { setConfirmError(''); setConfirm({ type: 'free_space' }); }} storageBytes={storageBytes} storageLimitBytes={storageLimitBytes} onRetry={retryProject} onCleanup={openCleanup} />}
       {tab === 'templates' && <TemplatesPage onUse={(mode) => { goTab('create'); toast(mode + ' selected. Configure it in Create.', 'success'); }} onBack={() => backOne(() => setTab('home'))} />}
       {tab === 'tools' && <ToolsPage onUse={(mode) => { goTab('create'); toast(mode + ' selected. Configure it in Create.', 'success'); }} onBack={() => backOne(() => setTab('home'))} />}
       {tab === 'analytics' && <AnalyticsPage projects={projects} loading={loading} onBack={() => backOne(() => setTab('home'))} />}
       {tab === 'notifications' && <NotificationsPage projects={projects} loading={loading} onBack={() => backOne(() => setTab('home'))} />}
       {tab === 'plans' && <PlansPage onBack={() => backOne(() => setTab('home'))} />}
-      {tab === 'account' && <AccountTab projects={projects} storageBytes={storageBytes} storageLimitBytes={storageLimitBytes} onFreeSpace={() => setConfirm({ type: 'free_space' })} onBack={() => backOne(() => setTab('home'))} onSignOut={() => setConfirm({ type: 'sign_out' })} />}
+      {tab === 'account' && <AccountTab projects={projects} storageBytes={storageBytes} storageLimitBytes={storageLimitBytes} onFreeSpace={() => { setConfirmError(''); setConfirm({ type: 'free_space' }); }} onCleanup={openCleanup} onBack={() => backOne(() => setTab('home'))} onSignOut={() => setConfirm({ type: 'sign_out' })} />}
 
       {confirm && confirm.type === 'delete_project' && (
         <ConfirmSheet
@@ -489,6 +536,52 @@ function Dashboard() {
           onRetry={confirmError ? doConfirm : undefined}
           onConfirm={doConfirm}
           onCancel={() => { if (!busyAction) { setConfirmError(''); setConfirm(null); } }}
+        />
+      )}
+      {cleanup && cleanup.remaining && cleanup.remaining.length === 0 && (
+        <ConfirmSheet
+          title='Storage cleaned'
+          description={`Freed ${fmtBytes(cleanup.removedBytes) || '0 MB'}, 0 files left.`}
+          confirmLabel='Done'
+          onConfirm={() => setCleanup(null)}
+          onCancel={() => setCleanup(null)}
+        />
+      )}
+      {cleanup && cleanup.remaining && cleanup.remaining.length > 0 && (
+        <ConfirmSheet
+          title='Some files could not be removed'
+          description={`Freed ${fmtBytes(cleanup.removedBytes) || '0 MB'}, ${cleanup.remaining.length} file${cleanup.remaining.length === 1 ? '' : 's'} left.`}
+          details={(
+            <div style={{ maxHeight: 180, overflow: 'auto', fontSize: 12 }}>
+              {cleanup.remaining.slice(0, 50).map((f) => (
+                <div key={f.bucket_id + ':' + f.name} style={{ padding: '3px 0', overflowWrap: 'anywhere' }}>{f.bucket_id}/{f.name}</div>
+              ))}
+              {cleanup.remaining.length > 50 ? <div>…and {cleanup.remaining.length - 50} more</div> : null}
+            </div>
+          )}
+          confirmLabel='Close'
+          busy={cleanup.busy}
+          progress={cleanup.progress}
+          error={cleanup.error || 'Unused files are still present in storage.'}
+          onRetry={() => runCleanup(cleanup.remaining)}
+          onConfirm={() => setCleanup(null)}
+          onCancel={() => !cleanup.busy && setCleanup(null)}
+        />
+      )}
+      {cleanup && !cleanup.remaining && (
+        <ConfirmSheet
+          title='Clean up storage?'
+          description='These files are in Supabase Storage but no clip or project references them. They will be removed through the Storage API in batches and verified afterwards.'
+          fileCount={cleanup.count}
+          bytes={cleanup.bytes}
+          confirmLabel='Clean up'
+          danger
+          busy={cleanup.busy}
+          progress={cleanup.progress}
+          error={cleanup.error}
+          onRetry={cleanup.error ? () => runCleanup(cleanup.items) : undefined}
+          onConfirm={() => runCleanup(cleanup.items)}
+          onCancel={() => !cleanup.busy && setCleanup(null)}
         />
       )}
       {confirm && confirm.type === 'sign_out' && (
@@ -675,7 +768,7 @@ function HomeTab({ projects, all, loading, onNew, onSeeAll, onDelete, onRetry, o
   );
 }
 
-function LibraryTab({ projects, loading, onBack, onNew, onDelete, onDeleteFailed, onFreeSpace, storageBytes, storageLimitBytes, onRetry }) {
+function LibraryTab({ projects, loading, onBack, onNew, onDelete, onDeleteFailed, onFreeSpace, storageBytes, storageLimitBytes, onRetry, onCleanup }) {
   const [query, setQuery] = useState('');
   const [filter, setFilter] = useState('all');
   const [view, setView] = useState('grid');
@@ -716,7 +809,11 @@ function LibraryTab({ projects, loading, onBack, onNew, onDelete, onDeleteFailed
             <div className='muted' style={{ fontSize: 13 }}>{fmtBytes(used)} of {fmtBytes(limit)} used in Supabase Storage</div>
           </div>
           <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
-            {onFreeSpace && <button className='btn ghost small' onClick={onFreeSpace}>Free space</button>}
+            <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
+              {onCleanup && <button className='btn ghost small' onClick={onCleanup}>Clean up storage</button>}
+              {onFreeSpace && <button className='btn ghost small' onClick={onFreeSpace}>Free space</button>}
+            </div>
+            {onCleanup && <button className='btn ghost small' onClick={onCleanup}>Clean up storage</button>}
             {failed > 0 && <button className='btn ghost small' onClick={onDeleteFailed}>Delete failed ({failed})</button>}
           </div>
         </div>
@@ -1019,7 +1116,7 @@ function PlansPage({ onBack }) {
   );
 }
 
-function AccountTab({ projects, storageBytes, storageLimitBytes, onFreeSpace, onBack, onSignOut }) {
+function AccountTab({ projects, storageBytes, storageLimitBytes, onFreeSpace, onCleanup, onBack, onSignOut }) {
   const [email, setEmail] = useState('');
   const [theme, setTheme] = useState(DEFAULT_THEME);
   const [health, setHealth] = useState(null);
@@ -1105,7 +1202,10 @@ function AccountTab({ projects, storageBytes, storageLimitBytes, onFreeSpace, on
         <div style={{ marginTop: 14 }}>
           <div style={{ display: 'flex', justifyContent: 'space-between', gap: 10, alignItems: 'center', flexWrap: 'wrap' }}>
             <div className='muted' style={{ fontSize: 13 }}>Supabase Storage: <b>{fmtBytes(storageBytes) || '0 MB'}</b> of {fmtBytes(storageLimitBytes || STORAGE_LIMIT_BYTES)} used</div>
-            {onFreeSpace && <button className='btn ghost small' onClick={onFreeSpace}>Free space</button>}
+            <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
+              {onCleanup && <button className='btn ghost small' onClick={onCleanup}>Clean up storage</button>}
+              {onFreeSpace && <button className='btn ghost small' onClick={onFreeSpace}>Free space</button>}
+            </div>
           </div>
           <div className='bar' style={{ marginTop: 8 }}><div style={{ width: Math.min(100, Math.round((Number(storageBytes || 0) / Math.max(1, Number(storageLimitBytes || STORAGE_LIMIT_BYTES))) * 100)) + '%' }} /></div>
           <p className='tiny' style={{ marginTop: 6, marginBottom: 0 }}>New uploads are blocked once you pass 900 MB. Free space deletes only stored source videos.</p>
@@ -1774,7 +1874,7 @@ function IdeaVideoCard({ toast, usage, voices, voicesLoading, voicesError, onRet
   );
 }
 
-function NewProjectTab({ toast, projects = [], storageBytes, storageLimitBytes, onFreeSpace, onCreated, onGoLibrary, onBack }) {
+function NewProjectTab({ toast, projects = [], storageBytes, storageLimitBytes, onFreeSpace, onCleanup, onCreated, onGoLibrary, onBack }) {
   const [voices, setVoices] = useState(() => getCachedVoiceList() || mergeVoices([]));
   const [voicesLoading, setVoicesLoading] = useState(false);
   const [voicesError, setVoicesError] = useState('');
@@ -1845,6 +1945,7 @@ function NewProjectTab({ toast, projects = [], storageBytes, storageLimitBytes, 
                 <div className='muted' style={{ fontSize: 13 }}>{fmtBytes(storageUsed) || '0 MB'} of {fmtBytes(storageLimit)} used in Supabase Storage</div>
               </div>
               {onFreeSpace && hasSources && <button className='btn ghost small' onClick={onFreeSpace}>Free space</button>}
+              {onCleanup && <button className='btn ghost small' onClick={onCleanup}>Clean up storage</button>}
             </div>
             <div className='bar' style={{ marginTop: 8 }}><div style={{ width: Math.min(100, Math.round((storageUsed / Math.max(1, storageLimit)) * 100)) + '%' }} /></div>
             <p className='tiny' style={{ marginTop: 6, marginBottom: 0 }}>Uploads are blocked once storage passes 900 MB. Large videos are split into 32 MB parts automatically.</p>
