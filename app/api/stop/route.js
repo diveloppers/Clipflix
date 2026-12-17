@@ -6,7 +6,8 @@ export async function POST(req) {
   if (!token) return Response.json({ error: 'Not signed in' }, { status: 401 });
   const sb = userClient(token);
   const { data, error } = await sb.auth.getUser(token);
-  if (error || !data.user) return Response.json({ error: 'Not signed in' }, { status: 401 });
+  const user = data && data.user;
+  if (error || !user) return Response.json({ error: 'Not signed in' }, { status: 401 });
   try {
     const { sandboxId, reason, projectId, jobId } = await req.json();
     console.log('[stop] requested', JSON.stringify({ sandboxId, reason: reason || 'unspecified', projectId: projectId || null, jobId: jobId || null, userId: user.id, at: new Date().toISOString() }));

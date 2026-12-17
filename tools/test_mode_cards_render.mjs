@@ -52,6 +52,9 @@ Module._load = function (request, parent, isMain) {
     PREMADE_VOICES: [], mergeVoices: () => [], getCachedVoiceList: () => null,
     fetchVoicesWithRetry: async () => ({ voices: [] }), normalizeGender: () => '',
   };
+  if (request === './components/ConfirmSheet') return {
+    ConfirmSheet: () => null, default: () => null,
+  };
   if (request === './components/AppShell') return {
     AppShell: ({ children, topRight }) => React.createElement('div', null, topRight, children),
   };
