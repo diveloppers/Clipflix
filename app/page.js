@@ -234,6 +234,7 @@ function Dashboard() {
   const [loading, setLoading] = useState(true);
   const [health, setHealth] = useState(null);
   const [storageUsage, setStorageUsage] = useState(null);
+  const [email, setEmail] = useState(null);
   const [confirm, setConfirm] = useState(null); // {type, project}
   const [busyAction, setBusyAction] = useState(false);
   const { items: toasts, push: toast } = useToasts();
@@ -264,6 +265,7 @@ function Dashboard() {
     if (!error) setProjects(data || []);
     const { data: authData } = await supabase.auth.getUser();
     const uid = authData?.user?.id || '';
+    setEmail(authData?.user?.email || '');
     setStorageUsage(await getStorageUsage(supabase, uid));
     setLoading(false);
   }, []);
@@ -346,11 +348,15 @@ function Dashboard() {
     setBusyAction(false);
   }
 
+  const avatarLetter = email && email.trim() ? email.trim().charAt(0).toUpperCase() : '?';
   const topRight = (
     <>
       <button className='btn ghost small hidden-mobile' onClick={() => goTab('create')}>+ New project</button>
       <button className='btn ghost small' aria-label='Notifications' title='Notifications' onClick={() => goTab('notifications')} style={{ minWidth: 44, padding: '9px 10px' }}>
         <span aria-hidden='true'>◌</span>
+      </button>
+      <button type='button' className='avatar-btn' aria-label='Open account' title={email || 'Account'} onClick={() => goTab('account')}>
+        {avatarLetter}
       </button>
     </>
   );
