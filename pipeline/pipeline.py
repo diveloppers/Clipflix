@@ -1133,15 +1133,48 @@ def caption_font_for_text(text, options):
                 font_path = FONT_DIR / BUNDLED_FONT_FILES['latin']
     return {'script': script, 'font_path': font_path, 'family': family, 'rtl': script_is_rtl(script)}
 
-def caption_style_opts(options, font_family=None, rtl=False):
+def caption_size_px(caption_size, out_w, out_h):
+    # Base sizes are tuned for 1080x1920 (9:16). Large = ~120px as requested.
+    portrait_base = {'small': 72, 'medium': 96, 'large': 120, 'xl': 150}
+    landscape_base = {'small': 48, 'medium': 64, 'large': 80, 'xl': 100}
+    size_name = str(caption_size or 'large').lower()
+    if size_name not in portrait_base:
+        size_name = 'large'
+    if out_w > out_h:
+        # Landscape (e.g. 1920x1080): scale from 1920x1080 reference.
+        ref = 1080.0
+        return max(28, int(round(landscape_base[size_name] * (out_h / ref))))
+    # Portrait/square: scale from 1080x1920 reference by height, then clamp a bit by width.
+    ref_h = 1920.0
+    px = portrait_base[size_name] * (out_h / ref_h)
+    # Slight width-based dampening for very narrow renders (safety).
+    if out_w < 1080:
+        px *= (out_w / 1080.0) ** 0.15
+    return max(28, int(round(px)))
+
+def caption_style_opts(options, font_family=None, rtl=False, out_w=1080, out_h=1920):
     style = (options or {}).get('captionStyle') or 'bold'
+    caption_size = (options or {}).get('captionSize') or 'large'
+    size = caption_size_px(caption_size, out_w, out_h)
+    # Outline scales with font size; large at 1080x1920 => ~8px.
+    outline = max(2, int(round(size * 0.066)))
+    shadow = 0 if style == 'minimal' else max(1, int(round(size * 0.03)))
+    # Keep captions inside safe area: above bottom UI zone on 9:16.
+    if out_h > out_w:
+        margin_v = max(90, int(round(out_h * (0.24 if style == 'clean' else 0.22))))
+    elif out_w == out_h:
+        margin_v = max(70, int(round(out_h * 0.18)))
+    else:
+        margin_v = max(50, int(round(out_h * 0.12)))
+    if style == 'minimal':
+        margin_v = max(margin_v, int(round(out_h * (0.20 if out_h >= out_w else 0.10))))
     # default font families by style (Latin)
     if style == 'minimal':
-        base = {'font': font_family or 'Noto Sans', 'size': 58, 'primary': '&H00FFFFFF&', 'outline': '&H00000000&', 'border': 3, 'shadow': 0, 'bold': 0, 'marginV': 420, 'highlight': None}
+        base = {'font': font_family or 'Noto Sans', 'size': size, 'primary': '&H00FFFFFF&', 'outline': '&H00000000&', 'border': max(2, outline - 2), 'shadow': 0, 'bold': 0, 'marginV': margin_v, 'highlight': None}
     elif style == 'clean':
-        base = {'font': font_family or 'Noto Sans', 'size': 68, 'primary': '&H00FFFFFF&', 'outline': '&H00000000&', 'border': 5, 'shadow': 1, 'bold': -1, 'marginV': 620, 'highlight': None}
+        base = {'font': font_family or 'Noto Sans', 'size': size, 'primary': '&H00FFFFFF&', 'outline': '&H00000000&', 'border': outline, 'shadow': shadow, 'bold': -1, 'marginV': margin_v, 'highlight': None}
     else:
-        base = {'font': font_family or 'Anton', 'size': 84, 'primary': '&H00FFFFFF&', 'outline': '&H00000000&', 'border': 7, 'shadow': 3, 'bold': 0, 'marginV': 640, 'highlight': '&H00D4FF&'}
+        base = {'font': font_family or 'Anton', 'size': size, 'primary': '&H00FFFFFF&', 'outline': '&H00000000&', 'border': outline, 'shadow': shadow, 'bold': 0, 'marginV': margin_v, 'highlight': '&H00D4FF&'}
     # For RTL scripts we keep same size/colors but don't rely on Anton
     if rtl and not font_family:
         base['font'] = 'Noto Sans Arabic'
@@ -1167,24 +1200,148 @@ def normalize_formats(v):
             out.append(s)
     return out or ['9:16']
 
+def _load_font_for_measure(font_path, size):
+    try:
+        from PIL import ImageFont
+    except Exception:
+        return None
+    if not font_path:
+        return None
+    try:
+        p = Path(font_path)
+        if p.exists():
+            return ImageFont.truetype(str(p), size=max(10, int(size)))
+    except Exception:
+        return None
+    return None
+
+def _measure_text_width(text, font, font_size):
+    if not text:
+        return 0
+    if font is not None:
+        try:
+            # getlength is available on modern Pillow; fallback to getbbox
+            if hasattr(font, 'getlength'):
+                return float(font.getlength(text))
+            bbox = font.getbbox(text)
+            return float(bbox[2] - bbox[0])
+        except Exception:
+            pass
+    # rough fallback estimate
+    return len(text) * float(font_size) * 0.56
+
+def _caption_clean_word(text, rtl, script):
+    t = ass_escape(text)
+    if rtl or script in ('devanagari','bengali','tamil','thai','ethiopic','khmer','georgian','armenian','han','hiragana','katakana','hangul'):
+        return t
+    return t.upper()
+
+def _group_caption_words(words, rtl, script, font_path, font_size, max_width, max_lines=2):
+    # Groups into 2-3 words per caption when possible, never more than 2 lines.
+    # Returns list of groups (each group is list of word dicts).
+    cleaned = []
+    for w in words:
+        txt = _caption_clean_word(str(w.get('w', '')), rtl, script)
+        if txt.strip():
+            cleaned.append({**w, '_txt': txt})
+    groups = []
+    i = 0
+    n = len(cleaned)
+    while i < n:
+        # prefer 3, else 2, else 1
+        take = 3 if i + 3 <= n else (2 if i + 2 <= n else 1)
+        # if taking 3 would leave a lonely 1 at the end, prefer 2+2
+        if take == 3 and (n - (i + 3)) == 1:
+            take = 2
+        grp = cleaned[i:i+take]
+        # Ensure rendered as <=2 lines by shrinking group size if a single line is too wide
+        # (a 2-3 word group is normally 1 line; 2 lines only if we must split).
+        groups.append(grp)
+        i += take
+    # Now enforce "never more than 2 lines" and width fit by splitting/adjusting if needed.
+    final = []
+    font = _load_font_for_measure(font_path, font_size)
+    for grp in groups:
+        cur = list(grp)
+        while cur:
+            # try whole group as one line
+            line = ' '.join(x['_txt'] for x in cur)
+            wpx = _measure_text_width(line, font, font_size)
+            if wpx <= max_width or len(cur) == 1:
+                final.append(cur)
+                break
+            # try split into 2 lines (for 3 words, 2+1 or 1+2)
+            if len(cur) == 3:
+                line1 = ' '.join(x['_txt'] for x in cur[:2])
+                line2 = cur[2]['_txt']
+                if _measure_text_width(line1, font, font_size) <= max_width and _measure_text_width(line2, font, font_size) <= max_width:
+                    # Keep as one caption group but render on 2 lines via \N
+                    cur[1]['_linebreak_after'] = True
+                    final.append(cur)
+                    break
+                # fall back to 2 words + carry 1
+                final.append(cur[:2])
+                cur = cur[2:]
+                continue
+            if len(cur) == 2:
+                # if two words don't fit one line, but each fits alone, split into two captions
+                if _measure_text_width(cur[0]['_txt'], font, font_size) <= max_width:
+                    final.append([cur[0]])
+                    cur = [cur[1]]
+                    continue
+            # last resort: emit as-is
+            final.append(cur)
+            break
+    return final
+
+def _fit_caption_font_size(words, rtl, script, font_path, base_size, max_width, max_lines=2):
+    # Shrink font only if it would pass 88% width. Keep >= 60% of base.
+    size = int(base_size)
+    min_size = max(28, int(round(base_size * 0.6)))
+    font = _load_font_for_measure(font_path, size)
+    # Check longest 3-word candidate line
+    def too_wide(sz):
+        f = _load_font_for_measure(font_path, sz)
+        limit = max_width * 0.88
+        for i in range(len(words)):
+            grp = words[i:i+3]
+            txt = ' '.join(_caption_clean_word(str(w.get('w','')), rtl, script) for w in grp)
+            if not txt.strip():
+                continue
+            if _measure_text_width(txt, f, sz) > limit:
+                # also allow split into two lines (2 words + 1 word)
+                if len(grp) == 3:
+                    a = ' '.join(_caption_clean_word(str(w.get('w','')), rtl, script) for w in grp[:2])
+                    b = _caption_clean_word(str(grp[2].get('w','')), rtl, script)
+                    if _measure_text_width(a, f, sz) <= limit and _measure_text_width(b, f, sz) <= limit:
+                        continue
+                return True
+        return False
+    while size > min_size and too_wide(size):
+        size -= 2
+    return size
+
 def make_ass(words, off, hook_text, options, out_w=1080, out_h=1920, caption_font_info=None):
     caption_font_info = caption_font_info or {}
     script = caption_font_info.get('script') or detect_script(' '.join(str(w.get('w','')) for w in (words or [])[:50]))
     rtl = bool(caption_font_info.get('rtl') or script_is_rtl(script))
     font_family = caption_font_info.get('family')
-    st = caption_style_opts(options, font_family=font_family, rtl=rtl)
+    font_path = caption_font_info.get('font_path')
+    st = caption_style_opts(options, font_family=font_family, rtl=rtl, out_w=out_w, out_h=out_h)
     hook_on = not ((options or {}).get('hookOverlay') is False)
-    scale = out_h / 1920.0
-    font_size = max(28, int(round(st['size'] * (scale if out_h >= 1080 else 0.85))))
-    margin_v = max(40, int(round(st['marginV'] * scale)))
-    hook_margin_v = max(40, int(round(180 * scale)))
-    hook_font = max(28, int(round(62 * scale)))
-    if out_w > out_h:
-        font_size = max(30, int(round(st['size'] * 0.6)))
-        margin_v = max(50, int(round(out_h * 0.12)))
-        hook_margin_v = max(30, int(round(out_h * 0.08)))
-        hook_font = 48
-    # Hook font: use caption font for same-script rendering; fallback to Noto Sans
+    font_size = int(st['size'])
+    margin_v = int(st['marginV'])
+    hook_margin_v = max(40, int(round(out_h * 0.08)))
+    hook_font = max(28, int(round(font_size * 0.72)))
+
+    # Fit font to width if needed (shrink only when passing 88% width)
+    max_text_width = int(out_w * 0.88)
+    if words:
+        font_size = _fit_caption_font_size(words, rtl, script, font_path, font_size, max_text_width, max_lines=2)
+        # keep outline/shadow proportional after shrink
+        st['border'] = max(2, int(round(font_size * 0.066))) if (options or {}).get('captionStyle','bold') != 'minimal' else max(2, int(round(font_size * 0.04)))
+        st['shadow'] = 0 if (options or {}).get('captionStyle') == 'minimal' else max(1, int(round(font_size * 0.03)))
+
     hook_family = font_family or 'Noto Sans'
     head = [
         '[Script Info]', 'ScriptType: v4.00+', f'PlayResX: {out_w}', f'PlayResY: {out_h}', 'WrapStyle: 0', 'ScaledBorderAndShadow: yes', '',
@@ -1195,20 +1352,20 @@ def make_ass(words, off, hook_text, options, out_w=1080, out_h=1920, caption_fon
         '', '[Events]',
         'Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text',
     ]
-    def clean(x):
-        t = ass_escape(x)
-        # Don't uppercase RTL/complex scripts; uppercase is a Latin styling choice
-        if rtl or script in ('devanagari','bengali','tamil','thai','ethiopic','khmer','georgian','armenian','han','hiragana','katakana','hangul'):
-            return t
-        return t.upper()
     ev = []
     if hook_on and hook_text:
         hook = ass_escape(hook_text)[:90]
-        if not rtl:
-            hook = hook
         ev.append('Dialogue: 1,' + ts_ass(0) + ',' + ts_ass(min(3.0, 3.0)) + ',Hook,,0,0,0,,' + hook)
-    for g in range(0, len(words), 3):
-        grp = words[g:g+3]
+
+    groups = _group_caption_words(words, rtl, script, font_path, font_size, max_text_width, max_lines=2)
+    for grp in groups:
+        # build display tokens (may include an ASS line break)
+        display = []
+        for j, x in enumerate(grp):
+            tok = x['_txt']
+            if x.get('_linebreak_after'):
+                tok = tok + r'\N'
+            display.append(tok)
         for k, w in enumerate(grp):
             stt = max(0.0, float(w['s']) - off)
             if k < len(grp) - 1:
@@ -1216,9 +1373,17 @@ def make_ass(words, off, hook_text, options, out_w=1080, out_h=1920, caption_fon
             else:
                 ent = max(stt + 0.05, float(w['e']) - off + 0.25)
             if st.get('highlight'):
-                txt = ' '.join((r'{\c' + st['highlight'] + '}' + clean(x['w']) + r'{\c' + st['primary'] + '}') if j == k else clean(x['w']) for j, x in enumerate(grp))
+                parts = []
+                for j, x in enumerate(grp):
+                    tok = x['_txt']
+                    suffix = r'\N' if x.get('_linebreak_after') else ''
+                    if j == k:
+                        parts.append(r'{\c' + st['highlight'] + '}' + tok + r'{\c' + st['primary'] + '}' + suffix)
+                    else:
+                        parts.append(tok + suffix)
+                txt = ' '.join(parts).replace(' ' + r'\N', r'\N').replace(r'\N' + ' ', r'\N')
             else:
-                txt = ' '.join(clean(x['w']) for x in grp)
+                txt = ' '.join(display).replace(' ' + r'\N', r'\N').replace(r'\N' + ' ', r'\N')
             ev.append('Dialogue: 0,' + ts_ass(stt) + ',' + ts_ass(ent) + ',Default,,0,0,0,,' + txt)
     return NL.join(head) + NL + NL.join(ev) + NL
 
