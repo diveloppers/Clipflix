@@ -107,6 +107,9 @@ function friendlyErr(raw) {
   if (lower.includes('missing openrouter') || lower.includes('deepseek_api_key')) return 'Missing AI key in Vercel settings.';
   if (lower.includes('no speech found')) return 'No speech was detected in this video.';
   if (lower.includes('could not start cloud worker')) return 'Could not start the cloud worker. Please retry.';
+  if (/run stopped by signal|stopped by signal|sigterm|killed by signal/.test(lower)) return 'The cloud worker was stopped before it finished. Tap Retry to continue from saved progress.';
+  if (lower.includes('sandbox_timeout') || lower.includes('sandbox timeout') || lower.includes('timed out')) return 'The cloud worker timed out before finishing. Tap Retry to continue from saved progress.';
+  if (lower.includes('cloud worker was stopped')) return 'The cloud worker was stopped before it finished. Tap Retry to continue from saved progress.';
   const main = s.split(' | detail:')[0].trim();
   if ((main.startsWith('{') || main.startsWith('[')) && main.length > 140) return 'Something went wrong while processing this project.';
   return main.length > 200 ? main.slice(0, 197) + '...' : main;

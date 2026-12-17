@@ -8,11 +8,14 @@ export async function POST(req) {
   const { data, error } = await sb.auth.getUser(token);
   if (error || !data.user) return Response.json({ error: 'Not signed in' }, { status: 401 });
   try {
-    const { sandboxId } = await req.json();
+    const { sandboxId, reason, projectId, jobId } = await req.json();
+    console.log('[stop] requested', JSON.stringify({ sandboxId, reason: reason || 'unspecified', projectId: projectId || null, jobId: jobId || null, userId: user.id, at: new Date().toISOString() }));
     const s = await Sandbox.get({ sandboxId });
     await s.stop();
+    console.log('[stop] stopped', JSON.stringify({ sandboxId, reason: reason || 'unspecified', at: new Date().toISOString() }));
     return Response.json({ ok: true });
   } catch (e) {
+    console.log('[stop] failed', JSON.stringify({ error: e.message }));
     return Response.json({ ok: false, error: e.message });
   }
 }
