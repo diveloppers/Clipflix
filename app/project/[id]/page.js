@@ -1569,16 +1569,17 @@ function StoryboardPanel({ project, storyboard, busy, onStart, onReload, showToa
   const [regenBusy, setRegenBusy] = useState('');
   const [neuronsUsed, setNeuronsUsed] = useState(null);
 
+  const imageSignature = scenes.map((sc) => sc.image_path || sc.image_url || '').join('|');
   useEffect(() => {
     (async () => {
       try {
         const start = new Date(); start.setUTCHours(0,0,0,0);
-        const { data } = await supabase.from('ai_logs').select('input_tokens').eq('model','cloudflare-flux-1-schnell').gte('created_at', start.toISOString());
-        const used = (data||[]).reduce((n,r)=>n + (Number(r.input_tokens)||0), 0);
+        const { data } = await supabase.from('ai_logs').select('input_tokens,prompt_tokens,raw').eq('model','cloudflare-flux-1-schnell').gte('created_at', start.toISOString());
+        const used = (data||[]).reduce((n,r)=>n + (Number(r.input_tokens != null ? r.input_tokens : ((r.raw && r.raw.neurons) || r.prompt_tokens))||0), 0);
         setNeuronsUsed(used);
       } catch {}
     })();
-  }, [project?.id, project?.status]);
+  }, [project?.id, project?.status, imageSignature]);
 
   useEffect(() => { setLocalScenes(Array.isArray(storyboard?.scenes) ? storyboard.scenes : []); }, [storyboard]);
 

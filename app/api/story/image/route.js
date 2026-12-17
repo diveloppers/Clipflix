@@ -107,6 +107,24 @@ export async function POST(req) {
   for (const ch of String(projectId)) seedBase = ((seedBase * 31) + ch.charCodeAt(0)) >>> 0;
   const seed = (seedBase + idx * 101) % 2147483647;
   const bytes = await generateImageCloudflare({ accountId: cfId, token: cfToken, prompt, steps: 4, seed });
+  // Log neuron usage (FLUX.1 Schnell: 4.80/tile * 4 tiles + 9.60/step * 4 steps = 57.6).
+  const neurons = Math.round((4.8 * 4) + (9.6 * 4));
+  try {
+    const { error: logErr } = await sb.from('ai_logs').insert({
+      user_id: user.id,
+      project_id: projectId,
+      provider: 'cloudflare',
+      model: 'cloudflare-flux-1-schnell',
+      input_tokens: neurons,
+      output_tokens: 0,
+      prompt_tokens: neurons,
+      success: true,
+      raw: { scene: idx + 1, steps: 4, seed, source: 'regen' },
+    });
+    if (logErr) console.error('[story/image] neuron log failed:', logErr.message || logErr);
+  } catch (logEx) {
+    console.error('[story/image] neuron log failed:', logEx?.message || String(logEx));
+  }
   const path = `${user.id}/${projectId}/story/scene_${idx + 1}_${Date.now()}.jpg`;
   const up = await fetch(`${process.env.NEXT_PUBLIC_SUPABASE_URL}/storage/v1/object/clips/${path}`, {
     method: 'POST',

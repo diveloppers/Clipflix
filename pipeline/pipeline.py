@@ -5606,18 +5606,34 @@ def story_today_neurons_used():
 
 
 def story_log_neurons(neurons, meta=None):
+    tokens = int(round(neurons))
+    row = {
+        'user_id': cfg.get('userId'),
+        'project_id': cfg.get('projectId'),
+        'provider': 'cloudflare',
+        'model': 'cloudflare-flux-1-schnell',
+        'input_tokens': tokens,
+        'output_tokens': 0,
+        'prompt_tokens': tokens,
+        'success': True,
+        'raw': meta or {},
+    }
     try:
-        insert('ai_logs', {
-            'user_id': cfg['userId'],
-            'project_id': cfg['projectId'],
-            'provider': 'cloudflare',
-            'model': 'cloudflare-flux-1-schnell',
-            'input_tokens': int(round(neurons)),
-            'output_tokens': 0,
-            'raw': meta or {},
-        })
+        insert('ai_logs', row)
     except Exception as e:
         log('neuron log failed: ' + safe_msg(e))
+        # Retry with the original schema columns so usage still shows up.
+        try:
+            insert('ai_logs', {
+                'project_id': cfg.get('projectId'),
+                'model': 'cloudflare-flux-1-schnell',
+                'prompt_tokens': tokens,
+                'completion_tokens': 0,
+                'success': True,
+                'error': ('neurons=' + str(tokens))[:280],
+            })
+        except Exception as e2:
+            log('neuron log fallback failed: ' + safe_msg(e2))
 
 
 def cf_generate_image(prompt, steps=4, seed=None, timeout=120):
