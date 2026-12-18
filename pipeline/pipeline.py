@@ -3448,45 +3448,173 @@ def _fit_caption_font_size(words, rtl, script, font_path, base_size, max_width, 
         size -= 2
     return size
 
-def make_ass(words, off, hook_text, options, out_w=1080, out_h=1920, caption_font_info=None):
+
+def _video_rect_py(out_w, out_h, src_w, src_h, crop_mode='blur'):
+    # cover for face-crop/16:9 fill; contain for blur/letterbox
+    if crop_mode == 'cover':
+        scale = max(out_w / max(1, src_w), out_h / max(1, src_h))
+    else:
+        scale = min(out_w / max(1, src_w), out_h / max(1, src_h))
+    w = src_w * scale
+    h = src_h * scale
+    x = (out_w - w) / 2.0
+    y = (out_h - h) / 2.0
+    return {'x': x, 'y': y, 'w': w, 'h': h, 'bottom': y + h}
+
+def _resolve_caption_layout_py(fmt, out_w, out_h, options, caption_font_size, caption_lines=2, crop_mode='blur', video_rect=None):
+    overlay = resolve_overlay_config(options, fmt)
+    cap = overlay['caption']
+    y_pct = float(cap.get('positionY', DEFAULT_CAPTION_Y.get(fmt, 66)))
+    anchor = cap.get('anchor', 'video')
+    anchor_y = 0.0
+    anchor_h = float(out_h)
+    if anchor == 'video' and video_rect:
+        anchor_y = float(video_rect.get('y', 0.0))
+        anchor_h = float(video_rect.get('h', out_h))
+    if fmt == '9:16':
+        safe_top, safe_bottom = out_h * 0.10, out_h * 0.18
+    elif fmt == '4:5':
+        safe_top, safe_bottom = out_h * 0.08, out_h * 0.14
+    elif fmt == '1:1':
+        safe_top, safe_bottom = out_h * 0.08, out_h * 0.10
+    else:
+        safe_top, safe_bottom = out_h * 0.06, out_h * 0.10
+    line_h = caption_font_size * 1.18
+    block_h = max(line_h, caption_lines * line_h)
+    y = anchor_y + anchor_h * (y_pct / 100.0)
+    min_y = safe_top
+    max_bottom = out_h - safe_bottom
+    if y < min_y: y = min_y
+    if y + block_h > max_bottom: y = max(min_y, max_bottom - block_h)
+    # also clamp inside anchor
+    if y < anchor_y: y = anchor_y
+    if y + block_h > anchor_y + anchor_h: y = max(anchor_y, anchor_y + anchor_h - block_h)
+    if y < min_y: y = min_y
+    if y + block_h > max_bottom: y = max(min_y, max_bottom - block_h)
+    return {'y': int(round(y)), 'block_h': int(round(block_h)), 'safe_top': int(round(safe_top)), 'safe_bottom': int(round(safe_bottom))}
+
+def _resolve_title_layout_py(fmt, out_w, out_h, options, title_text, title_font_size):
+    overlay = resolve_overlay_config(options, fmt)
+    title = overlay['title']
+    if fmt == '9:16':
+        safe_top, safe_bottom = out_h * 0.10, out_h * 0.18
+    elif fmt == '4:5':
+        safe_top, safe_bottom = out_h * 0.08, out_h * 0.14
+    elif fmt == '1:1':
+        safe_top, safe_bottom = out_h * 0.08, out_h * 0.10
+    else:
+        safe_top, safe_bottom = out_h * 0.06, out_h * 0.10
+    t = str(title_text or '').strip()
+    lines = 2 if (len(t) > 28 or '\n' in t) else 1
+    line_h = title_font_size * 1.15
+    pad = title_font_size * 0.55 if title.get('style') != 'plain' else title_font_size * 0.2
+    block_h = line_h * lines + pad * 2
+    pos = title.get('position', 'top')
+    if pos == 'center':
+        y = (out_h - block_h) / 2
+    elif pos == 'bottom':
+        y = out_h - safe_bottom - block_h - out_h * 0.04
+    else:
+        y = safe_top + out_h * 0.02
+    if y < safe_top: y = safe_top
+    if y + block_h > out_h - safe_bottom: y = max(safe_top, out_h - safe_bottom - block_h)
+    return {'y': int(round(y)), 'block_h': int(round(block_h)), 'align': 8, 'margin_v': int(round(y)), 'lines': lines, 'safe_top': int(round(safe_top)), 'safe_bottom': int(round(safe_bottom))}
+
+def make_ass(words, off, hook_text, options, out_w=1080, out_h=1920, caption_font_info=None, clip_duration=None, fmt='9:16', video_rect=None):
     caption_font_info = caption_font_info or {}
     script = caption_font_info.get('script') or detect_script(' '.join(str(w.get('w','')) for w in (words or [])[:50]))
     rtl = bool(caption_font_info.get('rtl') or script_is_rtl(script))
     font_family = caption_font_info.get('family')
     font_path = caption_font_info.get('font_path')
     st = caption_style_opts(options, font_family=font_family, rtl=rtl, out_w=out_w, out_h=out_h)
-    hook_on = not ((options or {}).get('hookOverlay') is False)
+    overlay = resolve_overlay_config(options, fmt)
+    title_cfg = overlay['title']
+    hook_on = bool(title_cfg.get('enabled', True)) and not ((options or {}).get('hookOverlay') is False)
+    hook_text_final = str(title_cfg.get('text') or hook_text or '').strip()
     font_size = int(st['size'])
-    margin_v = int(st['marginV'])
-    hook_margin_v = max(40, int(round(out_h * 0.08)))
-    hook_font = max(28, int(round(font_size * 0.72)))
 
-    # Fit font to width if needed (shrink only when passing 88% width)
     max_text_width = int(out_w * 0.88)
     if words:
         font_size = _fit_caption_font_size(words, rtl, script, font_path, font_size, max_text_width, max_lines=2)
-        # keep outline/shadow proportional after shrink
         st['border'] = max(2, int(round(font_size * 0.066))) if (options or {}).get('captionStyle','bold') != 'minimal' else max(2, int(round(font_size * 0.04)))
         st['shadow'] = 0 if (options or {}).get('captionStyle') == 'minimal' else max(1, int(round(font_size * 0.03)))
 
+    crop_mode = 'cover' if fmt == '16:9' else 'blur'
+    cap_layout = _resolve_caption_layout_py(fmt, out_w, out_h, options, font_size, caption_lines=2, crop_mode=crop_mode, video_rect=video_rect)
+    caption_margin_v = cap_layout['y']  # Alignment 8 = distance from top
+
     hook_family = font_family or 'Noto Sans'
+    base_hook_font = max(28, int(round(font_size * 0.72)))
+    title_text_clean = ass_escape(hook_text_final)[:180]
+    max_title_chars = max(10, int((out_w * 0.82) / max(1, base_hook_font * 0.56)))
+    hook_font = base_hook_font
+    if len(title_text_clean) > max_title_chars * 2:
+        scale = (max_title_chars * 2) / max(1, len(title_text_clean))
+        hook_font = max(22, int(round(base_hook_font * max(0.6, scale))))
+        max_title_chars = max(10, int((out_w * 0.82) / max(1, hook_font * 0.56)))
+    title_layout = _resolve_title_layout_py(fmt, out_w, out_h, options, title_text_clean, hook_font)
+
+    title_bottom = title_layout['y'] + title_layout['block_h']
+    cap_top = caption_margin_v
+    cap_bottom = cap_top + cap_layout['block_h']
+    gap = int(round(out_h * 0.02))
+    if hook_on and title_text_clean and not (title_bottom + gap <= cap_top or cap_bottom + gap <= title_layout['y']):
+        new_cap_y = title_bottom + gap
+        max_bottom = out_h - cap_layout['safe_bottom']
+        if new_cap_y + cap_layout['block_h'] <= max_bottom:
+            caption_margin_v = new_cap_y
+        else:
+            new_cap_y = title_layout['y'] - gap - cap_layout['block_h']
+            if new_cap_y >= cap_layout['safe_top']:
+                caption_margin_v = new_cap_y
+
+    title_style_def = title_cfg.get('style', 'pill')
+    if title_style_def == 'plain':
+        hook_style = f"Style: Hook,{hook_family},{hook_font},&H00FFFFFF&,&H00FFFFFF&,&H00000000&,&H64000000,-1,0,0,0,100,100,0,0,1,3,0,8,60,60,{title_layout['margin_v']},1"
+    elif title_style_def == 'banner':
+        hook_style = f"Style: Hook,{hook_family},{hook_font},&H00FFFFFF&,&H00FFFFFF&,&H00000000&,&HCC000000&,-1,0,0,0,100,100,0,0,3,10,0,8,0,0,{title_layout['margin_v']},1"
+    else:
+        hook_style = f"Style: Hook,{hook_family},{hook_font},&H00FFFFFF&,&H00FFFFFF&,&H00000000&,&HCC000000&,-1,0,0,0,100,100,0,0,3,8,0,8,80,80,{title_layout['margin_v']},1"
+
     head = [
         '[Script Info]', 'ScriptType: v4.00+', f'PlayResX: {out_w}', f'PlayResY: {out_h}', 'WrapStyle: 0', 'ScaledBorderAndShadow: yes', '',
         '[V4+ Styles]',
         'Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding',
-        f"Style: Default,{st['font']},{font_size},{st['primary']},{st['primary']},{st['outline']},&H80000000,{st['bold']},0,0,0,100,100,0,0,1,{st['border']},{st['shadow']},2,60,60,{margin_v},1",
-        f"Style: Hook,{hook_family},{hook_font},&H00FFFFFF&,&H00FFFFFF&,&H00000000&,&H64000000,-1,0,0,0,100,100,0,0,3,4,0,8,80,80,{hook_margin_v},1",
+        f"Style: Default,{st['font']},{font_size},{st['primary']},{st['primary']},{st['outline']},&H80000000,{st['bold']},0,0,0,100,100,0,0,1,{st['border']},{st['shadow']},8,60,60,{caption_margin_v},1",
+        hook_style,
         '', '[Events]',
         'Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text',
     ]
     ev = []
-    if hook_on and hook_text:
-        hook = ass_escape(hook_text)[:90]
-        ev.append('Dialogue: 1,' + ts_ass(0) + ',' + ts_ass(min(3.0, 3.0)) + ',Hook,,0,0,0,,' + hook)
+    if hook_on and hook_text_final:
+        hook = ass_escape(hook_text_final)
+        words_hook = hook.split()
+        if len(hook) > max_title_chars and len(words_hook) > 1:
+            best_mid = max(1, len(words_hook)//2)
+            best_diff = 10**9
+            for i in range(1, len(words_hook)):
+                a = ' '.join(words_hook[:i])
+                b = ' '.join(words_hook[i:])
+                diff = abs(len(a) - len(b))
+                if diff < best_diff:
+                    best_diff = diff
+                    best_mid = i
+            line1 = ' '.join(words_hook[:best_mid])[:max_title_chars]
+            line2 = ' '.join(words_hook[best_mid:])[:max_title_chars]
+            hook = line1 + r'\N' + line2
+        else:
+            hook = hook[:max_title_chars * 2]
+        dur = title_cfg.get('duration', 'full')
+        if dur == '3s':
+            end_t = 3.0
+        elif dur == '10s':
+            end_t = 10.0
+        else:
+            end_t = float(clip_duration) if (clip_duration and float(clip_duration) > 0) else 9999.0
+        ev.append('Dialogue: 1,' + ts_ass(0) + ',' + ts_ass(end_t) + ',Hook,,0,0,0,,' + hook)
 
     groups = _group_caption_words(words, rtl, script, font_path, font_size, max_text_width, max_lines=2)
     for grp in groups:
-        # build display tokens (may include an ASS line break)
         display = []
         for j, x in enumerate(grp):
             tok = x['_txt']
@@ -3513,6 +3641,7 @@ def make_ass(words, off, hook_text, options, out_w=1080, out_h=1920, caption_fon
                 txt = ' '.join(display).replace(' ' + r'\N', r'\N').replace(r'\N' + ' ', r'\N')
             ev.append('Dialogue: 0,' + ts_ass(stt) + ',' + ts_ass(ent) + ',Default,,0,0,0,,' + txt)
     return NL.join(head) + NL + NL.join(ev) + NL
+
 
 def smart_trim_window(words, start, end):
     in_win = [w for w in words if float(w['e']) > start - 0.2 and float(w['s']) < end + 0.2]
@@ -3982,7 +4111,10 @@ def render_stitch_clip(source, segments, words, hook_text, options, out_name, id
     ass_name = None
     if use_subs:
         ass_name = f'clip_{idx}_stitch_{fmt.replace(":","x")}.ass'
-        Path(ass_name).write_text(make_ass(remapped, 0, hook_text, {**(options or {}), 'hookOverlay': hook_on}, out_w=out_w, out_h=out_h, caption_font_info=caption_font_info), encoding='utf-8')
+        src_info_s = probe_video(source)
+        vr_s = _video_rect_py(out_w, out_h, int(src_info_s.get('width') or out_w), int(src_info_s.get('height') or out_h), crop_mode=('cover' if fmt == '16:9' else 'blur'))
+        clip_dur = sum(max(0.0, sg['e']-sg['s']) for sg in segs_clean) - max(0, len(segs_clean)-1) * fade
+        Path(ass_name).write_text(make_ass(remapped, 0, hook_text, {**(options or {}), 'hookOverlay': hook_on}, out_w=out_w, out_h=out_h, caption_font_info=caption_font_info, clip_duration=clip_dur, fmt=fmt, video_rect=vr_s), encoding='utf-8')
     sub_filter = f",subtitles={escape_filter_path(ass_name)}:fontsdir={fonts_dir_arg()}" if (use_subs and ass_name) else ''
 
     # If single segment, just render normally
@@ -4099,10 +4231,23 @@ def render_clip(source, cs, ce, words, hook_text, options, out_name, idx, subs_o
             log(reason)
             caption_state.setdefault('warnings', []).append(reason)
 
-    def write_ass(ass_words, label=''):
+    # compute visible video rect for caption anchoring
+    src_info = probe_video(source)
+    src_w = int(src_info.get('width') or out_w)
+    src_h = int(src_info.get('height') or out_h)
+    # will be refined after crop decision; default to contain (blur)
+    video_rect = _video_rect_py(out_w, out_h, src_w, src_h, crop_mode='blur')
+
+    def _write_ass_for_mode(ass_words, label, crop_mode='blur'):
         ass_name = f'clip_{idx}{label}_{fmt.replace(":","x")}.ass'
-        Path(ass_name).write_text(make_ass(ass_words, 0, hook_text, {**(options or {}), 'hookOverlay': hook_on}, out_w=out_w, out_h=out_h, caption_font_info=caption_font_info), encoding='utf-8')
+        vr = _video_rect_py(out_w, out_h, src_w, src_h, crop_mode=crop_mode)
+        Path(ass_name).write_text(make_ass(ass_words, 0, hook_text, {**(options or {}), 'hookOverlay': hook_on}, out_w=out_w, out_h=out_h, caption_font_info=caption_font_info, clip_duration=(ce-cs), fmt=fmt, video_rect=vr), encoding='utf-8')
         return ass_name
+
+    def write_ass(ass_words, label='', crop_mode=None):
+        if crop_mode is None:
+            crop_mode = 'cover' if fmt == '16:9' else 'blur'
+        return _write_ass_for_mode(ass_words, label, crop_mode=crop_mode)
 
     def blur_bg_filter(prefix='[0:v]'):
         small_w = max(2, int(out_w * 0.2) // 2 * 2)
@@ -4144,7 +4289,14 @@ def render_clip(source, cs, ce, words, hook_text, options, out_name, idx, subs_o
             ass_name = None
             sub_filter = ''
             if with_subs and use_subs:
-                ass_name = write_ass(ass_words, label)
+                # pick crop mode for caption anchoring
+                if fmt == '16:9':
+                    cmode = 'cover'
+                elif not segs_to_render:
+                    cmode = 'cover' if (smart_reframe and crop_expr_rel) else 'blur'
+                else:
+                    cmode = 'cover' if (smart_reframe and crop_expr_abs) else 'blur'
+                ass_name = write_ass(ass_words, label, crop_mode=cmode)
                 sub_filter = f",subtitles={escape_filter_path(ass_name)}:fontsdir={fonts_dir_arg()}"
 
             if not segs_to_render:
@@ -6321,6 +6473,60 @@ def remotion_captions_from_words(words, start, end):
         })
     return out[:5000]
 
+DEFAULT_CAPTION_Y = {'9:16': 58, '1:1': 70, '4:5': 68, '16:9': 72}
+
+def _norm_title_duration(v):
+    s = str(v or '').strip().lower()
+    if s in ('3', '3s', 'first3', 'first_3'): return '3s'
+    if s in ('10', '10s', 'first10', 'first_10'): return '10s'
+    return 'full'
+
+def _norm_title_position(v):
+    s = str(v or '').strip().lower()
+    if s in ('center', 'middle'): return 'center'
+    if s in ('bottom',): return 'bottom'
+    return 'top'
+
+def _norm_title_style(v):
+    s = str(v or '').strip().lower()
+    if s == 'banner': return 'banner'
+    if s in ('plain', 'bold'): return 'plain'
+    return 'pill'
+
+def _norm_anchor(v):
+    return 'canvas' if str(v or '').strip().lower() == 'canvas' else 'video'
+
+def resolve_overlay_config(options, fmt='9:16'):
+    options = options if isinstance(options, dict) else {}
+    overlay = options.get('overlay') if isinstance(options.get('overlay'), dict) else {}
+    title = overlay.get('title') if isinstance(overlay.get('title'), dict) else {}
+    caption = overlay.get('caption') if isinstance(overlay.get('caption'), dict) else {}
+    # per-format defaults may be passed as overlayDefaults or overlay_defaults
+    defaults = options.get('overlayDefaults') if isinstance(options.get('overlayDefaults'), dict) else {}
+    if not defaults:
+        defaults = options.get('overlay_defaults') if isinstance(options.get('overlay_defaults'), dict) else {}
+    fmt_defaults = defaults.get(fmt) if isinstance(defaults.get(fmt), dict) else {}
+    global_title = defaults.get('title') if isinstance(defaults.get('title'), dict) else {}
+    fmt_title = fmt_defaults.get('title') if isinstance(fmt_defaults.get('title'), dict) else {}
+
+    enabled = title.get('enabled') if isinstance(title.get('enabled'), bool) else (options.get('hookOverlay') is not False)
+    duration = _norm_title_duration(title.get('duration') or options.get('titleDuration') or fmt_title.get('duration') or global_title.get('duration') or 'full')
+    position = _norm_title_position(title.get('position') or options.get('titlePosition') or fmt_title.get('position') or global_title.get('position') or 'top')
+    style = _norm_title_style(title.get('style') or options.get('titleStyle') or fmt_title.get('style') or global_title.get('style') or 'pill')
+    text = str(title.get('text') or options.get('titleText') or '')[:300]
+    y_raw = caption.get('positionY', caption.get('y', options.get('captionPositionY', fmt_defaults.get('captionY', fmt_defaults.get('captionPositionY')))))
+    try:
+        y = float(y_raw)
+        if not math.isfinite(y): y = DEFAULT_CAPTION_Y.get(fmt, 66)
+    except Exception:
+        y = DEFAULT_CAPTION_Y.get(fmt, 66)
+    y = max(5.0, min(95.0, y))
+    anchor = _norm_anchor(caption.get('anchor') or options.get('captionAnchor') or fmt_defaults.get('anchor') or 'video')
+    return {
+        'title': {'enabled': enabled, 'duration': duration, 'position': position, 'style': style, 'text': text},
+        'caption': {'positionY': y, 'anchor': anchor},
+    }
+
 def build_remotion_clip_props(cs, ce, fmt, options, language, caption_language, words, caption_words, work_source, choice, lower_third=''):
     seconds = max(0.5, float(ce) - float(cs))
     frames = max(1, min(5400, int(round(seconds * 30))))
@@ -6337,6 +6543,8 @@ def build_remotion_clip_props(cs, ce, fmt, options, language, caption_language, 
                 crop = {'mode': 'face', 'samples': samples[:600]}
         except Exception as e:
             log('remotion face tracking unavailable: ' + safe_msg(e))
+    overlay = resolve_overlay_config(options, fmt)
+    hook = overlay['title'].get('text') or str(choice.get('hook') or '')
     return {
         'format': fmt if fmt in REMOTION_FORMAT_SIZES else '9:16',
         'template': choice.get('template') or 'clip_modern',
@@ -6351,14 +6559,19 @@ def build_remotion_clip_props(cs, ce, fmt, options, language, caption_language, 
         'clipEnd': float(ce),
         'crop': crop,
         'captions': [] if options.get('captions') is False else remotion_captions_from_words(caption_words or words, cs, ce),
-        'hookText': str(choice.get('hook') or '')[:300],
-        'showHook': bool(options.get('hookOverlay', True)) and bool(choice.get('hook')),
+        'hookText': str(hook)[:300],
+        'showHook': bool(overlay['title']['enabled']) and bool(hook),
         'emojis': choice.get('emojis') or {},
         'showEmojis': bool((choice.get('emojis') or {})) and str(options.get('renderEmojis', 'on')).lower() != 'off',
         'lowerThird': str(lower_third or '')[:120],
         'creditLine': str(options.get('creditLine') or '')[:160],
         'font': font,
         'progressBar': True,
+        'titleDuration': overlay['title']['duration'],
+        'titlePosition': overlay['title']['position'],
+        'titleStyle': overlay['title']['style'],
+        'captionPositionY': overlay['caption']['positionY'],
+        'captionAnchor': overlay['caption']['anchor'],
     }
 
 def start_remotion_render(kind, specs, estimate_seconds):

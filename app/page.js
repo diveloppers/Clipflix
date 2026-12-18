@@ -1166,11 +1166,50 @@ function AccountTab({ projects, storageUsage, storageBytes, storageLimitBytes, o
   const [theme, setTheme] = useState(DEFAULT_THEME);
   const [health, setHealth] = useState(null);
   const [remotionTest, setRemotionTest] = useState({ status: 'idle', message: '' });
+  const [overlayDefaults, setOverlayDefaults] = useState({ '9:16': { captionY: 58, anchor: 'video' }, '1:1': { captionY: 70, anchor: 'video' }, '4:5': { captionY: 68, anchor: 'video' }, '16:9': { captionY: 72, anchor: 'video' }, title: { duration: 'full', position: 'top', style: 'pill' } });
+  const [overlaySaving, setOverlaySaving] = useState(false);
+  const [overlayMsg, setOverlayMsg] = useState('');
   useEffect(() => {
     supabase.auth.getUser().then(({ data }) => setEmail(data?.user?.email || ''));
     setTheme(getStoredTheme());
     fetch('/api/health').then((r) => r.json()).then(setHealth).catch(() => setHealth(null));
+    (async () => {
+      try {
+        const { data: ud } = await supabase.auth.getUser();
+        const uid = ud?.user?.id;
+        if (!uid) return;
+        const { data } = await supabase.from('settings').select('overlay_defaults').eq('user_id', uid).maybeSingle();
+        if (data && data.overlay_defaults && typeof data.overlay_defaults === 'object') {
+          setOverlayDefaults((prev) => ({ ...prev, ...data.overlay_defaults,
+            '9:16': { ...prev['9:16'], ...(data.overlay_defaults['9:16'] || {}) },
+            '1:1': { ...prev['1:1'], ...(data.overlay_defaults['1:1'] || {}) },
+            '4:5': { ...prev['4:5'], ...(data.overlay_defaults['4:5'] || {}) },
+            '16:9': { ...prev['16:9'], ...(data.overlay_defaults['16:9'] || {}) },
+            title: { ...prev.title, ...(data.overlay_defaults.title || {}) },
+          }));
+        }
+      } catch {}
+    })();
   }, []);
+
+  async function saveOverlayDefaults(next) {
+    setOverlayDefaults(next);
+    setOverlaySaving(true);
+    setOverlayMsg('');
+    try {
+      const { data: ud } = await supabase.auth.getUser();
+      const uid = ud?.user?.id;
+      if (!uid) throw new Error('Not signed in');
+      const { error } = await supabase.from('settings').upsert({ user_id: uid, overlay_defaults: next }, { onConflict: 'user_id' });
+      if (error) throw error;
+      setOverlayMsg('Saved.');
+    } catch (e) {
+      setOverlayMsg('Save failed: ' + (e?.message || String(e)));
+    } finally {
+      setOverlaySaving(false);
+      setTimeout(() => setOverlayMsg(''), 2500);
+    }
+  }
 
   async function runRemotionTest() {
     setRemotionTest({ status: 'running', message: 'Testing animated engine… this can take a minute.' });
@@ -1300,6 +1339,92 @@ function AccountTab({ projects, storageUsage, storageBytes, storageLimitBytes, o
 
       <div style={{ marginTop: 14 }}>
         <VoiceTestCard />
+      </div>
+
+      <div className='card' style={{ marginTop: 14 }}>
+        <h2 className='section-title'>Overlay defaults</h2>
+        <p className='muted' style={{ marginTop: 0 }}>Default caption position and title style for new renders. You can still override per project / per clip.</p>
+        <div className='field-grid' style={{ marginTop: 0 }}>
+          <div>
+            <label style={{ marginTop: 0 }}>Title duration</label>
+            <select value={overlayDefaults?.title?.duration || 'full'} onChange={(e) => { const next = { ...overlayDefaults, title: { ...(overlayDefaults.title || {}), duration: e.target.value } }; saveOverlayDefaults(next); }}>
+              <option value='full'>Whole video (default)</option>
+              <option value='3s'>First 3 seconds</option>
+              <option value='10s'>First 10 seconds</option>
+            </select>
+          </div>
+          <div>
+            <label style={{ marginTop: 0 }}>Title position</label>
+            <select value={overlayDefaults?.title?.position || 'top'} onChange={(e) => { const next = { ...overlayDefaults, title: { ...(overlayDefaults.title || {}), position: e.target.value } }; saveOverlayDefaults(next); }}>
+              <option value='top'>Top safe area</option>
+              <option value='center'>Center</option>
+              <option value='bottom'>Bottom</option>
+            </select>
+          </div>
+          <div>
+            <label style={{ marginTop: 0 }}>Title style</label>
+            <select value={overlayDefaults?.title?.style || 'pill'} onChange={(e) => { const next = { ...overlayDefaults, title: { ...(overlayDefaults.title || {}), style: e.target.value } }; saveOverlayDefaults(next); }}>
+              <option value='pill'>Pill</option>
+              <option value='banner'>Banner</option>
+              <option value='plain'>Plain bold</option>
+            </select>
+          </div>
+        </div>
+
+        <div style={{ marginTop: 14 }}>
+          <div className='tiny' style={{ fontWeight: 800, marginBottom: 8 }}>Caption position per format (percent from top)</div>
+          <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(220px, 1fr))', gap: 12 }}>
+            {['9:16','1:1','4:5','16:9'].map((fmt) => {
+              const cfg = overlayDefaults?.[fmt] || {};
+              const y = Number(cfg.captionY ?? ({'9:16':58,'1:1':70,'4:5':68,'16:9':72}[fmt]));
+              const anchor = cfg.anchor || 'video';
+              const spec = fmt === '16:9' ? { w: 1920, h: 1080, ar: '16 / 9', label: '16:9 YouTube' } : fmt === '1:1' ? { w: 1080, h: 1080, ar: '1 / 1', label: '1:1 Square' } : fmt === '4:5' ? { w: 1080, h: 1350, ar: '4 / 5', label: '4:5' } : { w: 1080, h: 1920, ar: '9 / 16', label: '9:16 Vertical' };
+              const previewW = fmt === '16:9' ? 220 : 120;
+              const previewH = Math.round(previewW * spec.h / spec.w);
+              const safeTop = fmt === '9:16' ? 10 : fmt === '4:5' ? 8 : fmt === '1:1' ? 8 : 6;
+              const safeBottom = fmt === '9:16' ? 18 : fmt === '4:5' ? 14 : fmt === '1:1' ? 10 : 10;
+              const capTop = Math.max(safeTop, Math.min(100 - safeBottom - 8, y));
+              return (
+                <div key={fmt} style={{ padding: 12, background: '#101017', border: '1px solid #2a2a38', borderRadius: 12 }}>
+                  <div style={{ fontSize: 13, fontWeight: 800, marginBottom: 8 }}>{spec.label}</div>
+                  <div style={{ display: 'flex', gap: 12, alignItems: 'flex-start' }}>
+                    <div style={{ width: previewW, minWidth: previewW, height: previewH, border: '1px solid #444', borderRadius: 10, background: 'linear-gradient(180deg,#2a2a2f,#101013)', position: 'relative', overflow: 'hidden' }}>
+                      <div style={{ position: 'absolute', inset: 0, opacity: 0.25, background: 'radial-gradient(circle at 50% 35%, #666, transparent 55%)' }} />
+                      {/* safe areas */}
+                      <div style={{ position: 'absolute', left: 0, right: 0, top: 0, height: safeTop + '%', background: 'rgba(255,80,80,0.06)', borderBottom: '1px dashed rgba(255,120,120,0.25)' }} />
+                      <div style={{ position: 'absolute', left: 0, right: 0, bottom: 0, height: safeBottom + '%', background: 'rgba(255,80,80,0.06)', borderTop: '1px dashed rgba(255,120,120,0.25)' }} />
+                      {/* title marker */}
+                      <div style={{ position: 'absolute', left: '10%', right: '10%', top: (safeTop + 2) + '%', height: 10, borderRadius: 6, background: 'rgba(255,212,0,0.75)' }} />
+                      {/* caption marker */}
+                      <div style={{ position: 'absolute', left: '12%', right: '12%', top: capTop + '%', height: 14, borderRadius: 4, background: 'rgba(255,255,255,0.9)', boxShadow: '0 1px 4px rgba(0,0,0,.6)' }} />
+                      <div style={{ position: 'absolute', left: '18%', right: '18%', top: `calc(${capTop}% + 16px)`, height: 8, borderRadius: 3, background: 'rgba(255,255,255,0.55)' }} />
+                    </div>
+                    <div style={{ flex: 1, minWidth: 0 }}>
+                      <label style={{ marginTop: 0 }}>Preset</label>
+                      <select value={String(y)} onChange={(e) => { const nextY = Number(e.target.value); const next = { ...overlayDefaults, [fmt]: { ...(overlayDefaults[fmt] || {}), captionY: nextY } }; saveOverlayDefaults(next); }}>
+                        <option value='12'>Top (12%)</option>
+                        <option value='30'>Upper (30%)</option>
+                        <option value='50'>Middle (50%)</option>
+                        <option value='66'>Lower (66%)</option>
+                        <option value='82'>Bottom (82%)</option>
+                        {!([12,30,50,66,82].includes(y)) && <option value={String(y)}>Custom ({y}%)</option>}
+                      </select>
+                      <label>Position Y (%)</label>
+                      <input type='number' min={5} max={95} value={y} onChange={(e) => { const nextY = Math.max(5, Math.min(95, Number(e.target.value) || 0)); const next = { ...overlayDefaults, [fmt]: { ...(overlayDefaults[fmt] || {}), captionY: nextY } }; setOverlayDefaults(next); }} onBlur={() => saveOverlayDefaults(overlayDefaults)} />
+                      <label>Anchor</label>
+                      <select value={anchor} onChange={(e) => { const next = { ...overlayDefaults, [fmt]: { ...(overlayDefaults[fmt] || {}), anchor: e.target.value } }; saveOverlayDefaults(next); }}>
+                        <option value='video'>Anchor to video (recommended)</option>
+                        <option value='canvas'>Anchor to canvas</option>
+                      </select>
+                    </div>
+                  </div>
+                </div>
+              );
+            })}
+          </div>
+          <p className='tiny' style={{ marginTop: 8, marginBottom: 0 }}>Preview shows title (yellow) and caption (white) placement. Captions avoid safe areas automatically.</p>
+          {overlayMsg && <p className='tiny' style={{ marginTop: 8, marginBottom: 0, color: overlayMsg.startsWith('Save failed') ? '#f6c36a' : '#7ee2a0' }}>{overlaySaving ? 'Saving…' : overlayMsg}</p>}
+        </div>
       </div>
 
       <div className='card' style={{ marginTop: 14 }}>

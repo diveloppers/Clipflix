@@ -18,6 +18,12 @@ export type StylePreviewProps = {
   progressBar: boolean;
   durationInFrames: number;
   showCaptions?: boolean;
+  format?: ClipProps['format'];
+  captionPositionY?: number;
+  captionAnchor?: ClipProps['captionAnchor'];
+  titleDuration?: ClipProps['titleDuration'];
+  titlePosition?: ClipProps['titlePosition'];
+  titleStyle?: ClipProps['titleStyle'];
 };
 
 // Browser-only sample used by the Remotion Player on the options screen. It
@@ -85,6 +91,14 @@ export const StylePreview: React.FC<StylePreviewProps> = (props) => {
           theme={props.theme}
           font={props.font}
           language={props.language}
+          titleDuration={props.titleDuration || 'full'}
+          titlePosition={props.titlePosition || 'top'}
+          titleStyle={props.titleStyle || 'pill'}
+          format={props.format || '9:16'}
+          captionPositionY={props.captionPositionY}
+          captionAnchor={props.captionAnchor || 'video'}
+          captionLines={2}
+          captionFontSize={72}
         />
         {props.showCaptions !== false && (
           <CaptionLayer
@@ -96,6 +110,14 @@ export const StylePreview: React.FC<StylePreviewProps> = (props) => {
             language={props.language}
             emojis={{}}
             showEmojis={false}
+            format={props.format || '9:16'}
+            captionPositionY={props.captionPositionY}
+            captionAnchor={props.captionAnchor || 'video'}
+            cropMode='blur'
+            titleEnabled={props.showHook && !!props.hookText}
+            titleText={props.hookText}
+            titlePosition={props.titlePosition || 'top'}
+            titleStyle={props.titleStyle || 'pill'}
           />
         )}
         <ProgressBar theme={props.theme} visible={props.progressBar} />

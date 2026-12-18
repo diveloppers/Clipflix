@@ -1782,7 +1782,7 @@ async function resolveOutputParts(ref, downloadName) {
   return resolveOutputRefs(ref, supabase, downloadName);
 }
 
-function ClipItem({ c, onToast, onRerender, busy }) {
+function ClipItem({ c, onToast, onRerender, onEdit, busy }) {
   const [rerendering, setRerendering] = useState(false);
   const engineVal = c.engine === 'remotion' ? 'remotion' : 'ffmpeg';
   const rawOutputs = (c.outputs && typeof c.outputs === 'object' && Object.keys(c.outputs).length) ? c.outputs : (c.output_path ? { '9:16': c.output_path } : {});
@@ -1954,6 +1954,9 @@ function ClipItem({ c, onToast, onRerender, busy }) {
         ))}
         <button className='btn ghost small' onClick={shareClip} disabled={sharing || !viewUrl}>{sharing ? 'Sharing...' : 'Share'}</button>
         <CopyPost clip={c} onToast={onToast} />
+        {canRerender && onEdit && (
+          <button className='btn ghost small' onClick={() => onEdit(c)}>Edit clip</button>
+        )}
         {canRerender && (
           <button
             className='btn ghost small'

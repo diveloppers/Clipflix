@@ -379,7 +379,19 @@ export async function POST(req) {
   if (freshProject) project = freshProject;
   const sourceReady = Array.isArray(project.source_parts) && project.source_parts.length > 0;
 
-  const options = (project && project.options && typeof project.options === 'object') ? project.options : {};
+  const options = (project && project.options && typeof project.options === 'object') ? { ...project.options } : {};
+  // Merge overlay defaults (settings < project options). Pipeline resolves per-format.
+  const settingsOverlayDefaults = (st && st.overlay_defaults && typeof st.overlay_defaults === 'object') ? st.overlay_defaults : {};
+  if (Object.keys(settingsOverlayDefaults).length) {
+    const projOverlayDefaults = (options.overlayDefaults && typeof options.overlayDefaults === 'object') ? options.overlayDefaults : {};
+    options.overlayDefaults = { ...settingsOverlayDefaults, ...projOverlayDefaults,
+      '9:16': { ...(settingsOverlayDefaults['9:16'] || {}), ...(projOverlayDefaults['9:16'] || {}) },
+      '1:1': { ...(settingsOverlayDefaults['1:1'] || {}), ...(projOverlayDefaults['1:1'] || {}) },
+      '4:5': { ...(settingsOverlayDefaults['4:5'] || {}), ...(projOverlayDefaults['4:5'] || {}) },
+      '16:9': { ...(settingsOverlayDefaults['16:9'] || {}), ...(projOverlayDefaults['16:9'] || {}) },
+      title: { ...(settingsOverlayDefaults.title || {}), ...(projOverlayDefaults.title || {}) },
+    };
+  }
   const maxClips = Number(options.maxClips || (st && st.max_clips) || 5);
   const voiceoverOnly = !!(options && options.voiceoverOnly);
 

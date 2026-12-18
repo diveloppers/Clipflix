@@ -5,10 +5,17 @@ import {CreditLine, HookTitle, LowerThird, ProgressBar} from '../components/Over
 import {SmartVideo} from '../components/SmartVideo';
 import {FontLoader} from '../fonts';
 import {getTheme, type ClipProps} from '../props';
+import {defaultCaptionY} from '../layout';
 
 export const ClipAnimated: React.FC<ClipProps> = (props) => {
   const pal = getTheme(props.theme);
   const rtl = props.language.dir === 'rtl';
+  const captionPositionY = typeof props.captionPositionY === 'number' ? props.captionPositionY : defaultCaptionY(props.format);
+  const captionAnchor = props.captionAnchor || 'video';
+  const cropMode = props.crop?.mode === 'face' ? 'face' : 'blur';
+  const titlePosition = props.titlePosition || 'top';
+  const titleStyle = props.titleStyle || 'pill';
+  const titleDuration = props.titleDuration || 'full';
   return (
     <FontLoader font={props.font} rtl={rtl}>
       <AbsoluteFill style={{background: pal.bg}}>
@@ -24,7 +31,19 @@ export const ClipAnimated: React.FC<ClipProps> = (props) => {
             pointerEvents: 'none',
           }}
         />
-        <HookTitle text={props.hookText} theme={props.theme} font={props.font} language={props.language} />
+        <HookTitle
+          text={props.hookText}
+          theme={props.theme}
+          font={props.font}
+          language={props.language}
+          titleDuration={titleDuration}
+          titlePosition={titlePosition}
+          titleStyle={titleStyle}
+          format={props.format}
+          captionPositionY={captionPositionY}
+          captionAnchor={captionAnchor}
+          cropMode={cropMode}
+        />
         <CaptionLayer
           captions={props.captions}
           preset={props.captionPreset}
@@ -34,6 +53,14 @@ export const ClipAnimated: React.FC<ClipProps> = (props) => {
           language={props.language}
           emojis={props.emojis}
           showEmojis={props.showEmojis}
+          format={props.format}
+          captionPositionY={captionPositionY}
+          captionAnchor={captionAnchor}
+          cropMode={cropMode}
+          titleEnabled={props.showHook && !!props.hookText}
+          titleText={props.hookText}
+          titlePosition={titlePosition}
+          titleStyle={titleStyle}
         />
         <LowerThird name={props.lowerThird} theme={props.theme} font={props.font} />
         <CreditLine text={props.creditLine} theme={props.theme} />
