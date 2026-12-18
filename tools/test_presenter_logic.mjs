@@ -9,6 +9,7 @@ import {
   PRESENTER_SIZES,
   avoidObstacle,
   blinkAmount,
+  demoAlignment,
   detectPresenterFallback,
   estimateExplainerChars,
   explainerOverFreeLimit,
@@ -24,6 +25,7 @@ import {
   validateExplainerScript,
   volumeAtTime,
 } from '../lib/presenter.mjs';
+import {removeBackgroundPixels} from '../lib/avatarCutout.mjs';
 
 let passed = 0;
 function test(name, fn) {
@@ -178,6 +180,33 @@ test('fallback warning only when a presenter was requested', () => {
   assert.equal(detectPresenterFallback([{props: {presenter: {enabled: true}}}]), true);
   assert.equal(detectPresenterFallback([{props: {presenter: {enabled: false}}}]), false);
   assert.equal(detectPresenterFallback([]), false);
+});
+
+test('custom avatar background cutout clears the border and keeps the subject', () => {
+  const w = 6;
+  const h = 6;
+  const data = new Uint8ClampedArray(w * h * 4);
+  for (let i = 0; i < w * h; i++) {
+    data[i * 4] = 255; data[i * 4 + 1] = 255; data[i * 4 + 2] = 255; data[i * 4 + 3] = 255;
+  }
+  for (const [x, y] of [[2, 2], [3, 2], [2, 3], [3, 3]]) {
+    const o = (y * w + x) * 4;
+    data[o] = 220; data[o + 1] = 30; data[o + 2] = 30; data[o + 3] = 255;
+  }
+  const out = removeBackgroundPixels({data, width: w, height: h}, {tolerance: 30, feather: 4});
+  assert.equal(out.data[3], 0, 'corner is transparent');
+  const center = (2 * w + 2) * 4;
+  assert.equal(out.data[center + 3], 255, 'subject stays opaque');
+  assert.ok(out.removed >= 30, 'most of the background was removed');
+});
+
+test('demo alignment is deterministic and drives mouth shapes', () => {
+  const a = demoAlignment('Hello there!');
+  const b = demoAlignment('Hello there!');
+  assert.deepEqual(a, b);
+  assert.equal(a.characters.length, 'Hello there!'.length);
+  const shape = mouthShapeAt(a, a.startTimes[a.characters.indexOf('e')] + 0.01, {fps: 30, smoothFrames: 1});
+  assert.equal(shape, 'wide');
 });
 
 console.log(`\n${passed} presenter logic tests passed`);

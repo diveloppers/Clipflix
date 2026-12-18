@@ -20,9 +20,12 @@ export const ClipAnimated: React.FC<ClipProps> = (props) => {
   const titleDuration = props.titleDuration || 'full';
   const presenter = props.presenter;
   const duck = presenter?.enabled ? presenter.duck : null;
+  const hasPresenterVoice = !!(presenter?.enabled && presenter.mode === 'explainer' && presenter.voice?.audioUrl);
   const volume = duck && Array.isArray(duck.windows) && duck.windows.length
     ? (frame: number) => volumeAtTime(duck.windows, frame / 30, {duckVolume: duck.volume, muteDuringSpeech: duck.muteDuringSpeech})
-    : 1;
+    : hasPresenterVoice && duck
+      ? (duck.muteDuringSpeech ? 0 : duck.volume)
+      : 1;
   return (
     <FontLoader font={props.font} rtl={rtl}>
       <AbsoluteFill style={{background: pal.bg}}>

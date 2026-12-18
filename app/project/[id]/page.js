@@ -11,6 +11,7 @@ import { CaptionFontPreviewBlock } from '../../components/CaptionPreview';
 import RemotionOptions, { remotionEstimateText } from '../../components/RemotionOptions';
 import { CAPTION_FONT_OPTIONS, normalizeCaptionFont } from '../../../lib/captionFonts';
 import { CAPTION_Y_PRESETS } from '../../../lib/overlayLayout.mjs';
+import { normalizePresenter } from '../../../lib/presenter.mjs';
 import { mergeVoices, getCachedVoiceList, fetchVoicesWithRetry, normalizeGender } from '../../../lib/voices';
 import { useBackLayer } from '../../../lib/back';
 import { normalizeOutputRef, resolveOutputRefs, isUnavailableOutput } from '../../../lib/storage';
@@ -180,6 +181,7 @@ export default function ProjectPage() {
   const [genRenderTemplate, setGenRenderTemplate] = useState('clip_modern');
   const [genRenderCaptionPreset, setGenRenderCaptionPreset] = useState('pop');
   const [genRenderTheme, setGenRenderTheme] = useState('viral');
+  const [genPresenter, setGenPresenter] = useState(() => normalizePresenter({}, {durationSeconds: 0}));
   const [genLanguage, setGenLanguage] = useState('auto');
   const [genCaptionLang, setGenCaptionLang] = useState('original');
   const [genCopyLang, setGenCopyLang] = useState('same');
@@ -340,6 +342,7 @@ export default function ProjectPage() {
       if (rp.renderTemplate) setGenRenderTemplate(rp.renderTemplate === 'story_animated' ? 'clip_modern' : rp.renderTemplate);
       if (rp.renderCaptionPreset) setGenRenderCaptionPreset(rp.renderCaptionPreset);
       if (rp.renderTheme) setGenRenderTheme(rp.renderTheme);
+      if (o.presenter && typeof o.presenter === 'object') setGenPresenter(normalizePresenter(o.presenter, {durationSeconds: 0, format: rp.format || '9:16'}));
       if (data.source_type === 'idea' && !o.outputType) setGenOutputType('story');
     }
     setLoading(false);
@@ -474,7 +477,7 @@ export default function ProjectPage() {
           quality: String(genQuality),
           ai_query: genQuery.trim() || null,
           output_formats: formatsToSave,
-          options: { jumpCuts: genJumpCuts, hookOverlay: genHookOverlay, smartReframe: genSmartReframe, captionStyle: genCaptionStyle, captionFont: normalizeCaptionFont(genCaptionFont), language: genLanguage, captionLanguage: genCaptionLang, copyLanguage: genCopyLang, outputType: genOutputType, longLength: genLongLength, longMode: genLongMode, outputMode, maxClips: Number(genMax) || 5, captionSize: genCaptionSize, captions: genCaptions, renderEngine: effectiveEngine, renderTemplate: genRenderTemplate, renderCaptionPreset: genRenderCaptionPreset, renderTheme: genRenderTheme, renderEmojis: 'on', ...(Object.keys(projectOverlay || {}).length ? { overlayDefaults: projectOverlay } : {}), voiceover: { ...genVoiceover, selectedVoiceId: undefined, selectedVoiceName: undefined, reason: undefined }, voiceoverOnly, dub: { ...(project?.options?.dub || {}), ...dubCfg } },
+          options: { jumpCuts: genJumpCuts, hookOverlay: genHookOverlay, smartReframe: genSmartReframe, captionStyle: genCaptionStyle, captionFont: normalizeCaptionFont(genCaptionFont), language: genLanguage, captionLanguage: genCaptionLang, copyLanguage: genCopyLang, outputType: genOutputType, longLength: genLongLength, longMode: genLongMode, outputMode, maxClips: Number(genMax) || 5, captionSize: genCaptionSize, captions: genCaptions, renderEngine: effectiveEngine, renderTemplate: genRenderTemplate, renderCaptionPreset: genRenderCaptionPreset, renderTheme: genRenderTheme, renderEmojis: 'on', presenter: normalizePresenter(genPresenter, { durationSeconds: Number(String(genLen).split('-')[1]) || 45, format: (genFormats && genFormats[0]) || '9:16' }), ...(Object.keys(projectOverlay || {}).length ? { overlayDefaults: projectOverlay } : {}), voiceover: { ...genVoiceover, selectedVoiceId: undefined, selectedVoiceName: undefined, reason: undefined }, voiceoverOnly, dub: { ...(project?.options?.dub || {}), ...dubCfg } },
           error: null,
         }).eq('id', project.id);
       } else if (stage === 'story_script') {
@@ -508,7 +511,7 @@ export default function ProjectPage() {
           quality: String(genQuality),
           ai_query: genQuery.trim() || null,
           output_formats: [storyFormat || '9:16'],
-          options: { ...(project?.options || {}), outputType: 'story', outputMode, language: genLanguage, captionSize: genCaptionSize, captionStyle: genCaptionStyle, captionFont: normalizeCaptionFont(genCaptionFont), hookOverlay: genHookOverlay, renderEngine: storyEngineNow, renderTemplate: 'story_animated', renderCaptionPreset: genRenderCaptionPreset, renderTheme: genRenderTheme, renderEmojis: 'on', voiceover: { enabled: !!storyVoiceEnabled, mode: storyVoiceMode || 'auto', voiceId: storyVoiceMode === 'manual' ? (storyVoiceId || '') : '', voiceName: '', mix: 'replace', volume: 1.0, language: 'same', gender: storyVoiceGender || 'all' }, story: storyOpts },
+          options: { ...(project?.options || {}), outputType: 'story', outputMode, language: genLanguage, captionSize: genCaptionSize, captionStyle: genCaptionStyle, captionFont: normalizeCaptionFont(genCaptionFont), hookOverlay: genHookOverlay, renderEngine: storyEngineNow, renderTemplate: 'story_animated', renderCaptionPreset: genRenderCaptionPreset, renderTheme: genRenderTheme, renderEmojis: 'on', presenter: normalizePresenter(genPresenter, { durationSeconds: Number(storyLength) || 60, format: storyFormat }), voiceover: { enabled: !!storyVoiceEnabled, mode: storyVoiceMode || 'auto', voiceId: storyVoiceMode === 'manual' ? (storyVoiceId || '') : '', voiceName: '', mix: 'replace', volume: 1.0, language: 'same', gender: storyVoiceGender || 'all' }, story: storyOpts },
           error: null,
         }).eq('id', project.id);
       } else if (String(stage).startsWith('story_')) {
@@ -539,7 +542,7 @@ export default function ProjectPage() {
         };
         await supabase.from('projects').update({
           output_formats: [storyFormat || '9:16'],
-          options: { ...(project?.options || {}), outputType: 'story', outputMode, language: genLanguage, captionSize: genCaptionSize, captionStyle: genCaptionStyle, captionFont: normalizeCaptionFont(genCaptionFont), hookOverlay: genHookOverlay, renderEngine: storyEngineNow, renderTemplate: 'story_animated', renderCaptionPreset: genRenderCaptionPreset, renderTheme: genRenderTheme, renderEmojis: 'on', voiceover: { enabled: !!storyVoiceEnabled, mode: storyVoiceMode || 'auto', voiceId: storyVoiceMode === 'manual' ? (storyVoiceId || '') : '', voiceName: (project?.options?.voiceover?.voiceName || ''), mix: 'replace', volume: 1.0, language: 'same', gender: storyVoiceGender || 'all' }, story: storyOpts },
+          options: { ...(project?.options || {}), outputType: 'story', outputMode, language: genLanguage, captionSize: genCaptionSize, captionStyle: genCaptionStyle, captionFont: normalizeCaptionFont(genCaptionFont), hookOverlay: genHookOverlay, renderEngine: storyEngineNow, renderTemplate: 'story_animated', renderCaptionPreset: genRenderCaptionPreset, renderTheme: genRenderTheme, renderEmojis: 'on', presenter: normalizePresenter(genPresenter, { durationSeconds: Number(storyLength) || 60, format: storyFormat }), voiceover: { enabled: !!storyVoiceEnabled, mode: storyVoiceMode || 'auto', voiceId: storyVoiceMode === 'manual' ? (storyVoiceId || '') : '', voiceName: (project?.options?.voiceover?.voiceName || ''), mix: 'replace', volume: 1.0, language: 'same', gender: storyVoiceGender || 'all' }, story: storyOpts },
           error: null,
         }).eq('id', project.id);
       } else {
@@ -1108,6 +1111,9 @@ export default function ProjectPage() {
                       titleDuration={overlayDefaults?.title?.duration || 'full'}
                       titlePosition={overlayDefaults?.title?.position || 'top'}
                       titleStyle={overlayDefaults?.title?.style || 'pill'}
+                      presenter={genPresenter}
+                      setPresenter={setGenPresenter}
+                      durationSeconds={storyLenSec}
                     />
                     {storyCaptions && effectiveGenEngine === 'ffmpeg' && (
                       <div style={{ marginTop: 10 }}>
@@ -1374,6 +1380,9 @@ export default function ProjectPage() {
                   titleDuration={overlayDefaults?.title?.duration || 'full'}
                   titlePosition={overlayDefaults?.title?.position || 'top'}
                   titleStyle={overlayDefaults?.title?.style || 'pill'}
+                  presenter={genPresenter}
+                  setPresenter={setGenPresenter}
+                  durationSeconds={Number(String(genLen).split('-')[1]) || 45}
                 />
                 <ProjectOverlayDefaults
                   account={accountOverlay}

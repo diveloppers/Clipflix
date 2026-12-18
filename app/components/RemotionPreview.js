@@ -18,7 +18,7 @@ function previewFont(font, rtl) {
   return ['anton', 'montserrat', 'poppins', 'bebas_neue', 'bangers', 'noto_sans'].includes(id) ? id : 'anton';
 }
 
-export default function RemotionPreview({ format = '9:16', captionPreset = 'pop', captionSize = 'large', theme = 'viral', font = 'anton', language = 'auto', hookText = 'Your hook goes here', showHook = true, showCaptions = true, captionPositionY, captionAnchor = 'video', titleDuration = 'full', titlePosition = 'top', titleStyle = 'pill' }) {
+export default function RemotionPreview({ format = '9:16', captionPreset = 'pop', captionSize = 'large', theme = 'viral', font = 'anton', language = 'auto', hookText = 'Your hook goes here', showHook = true, showCaptions = true, captionPositionY, captionAnchor = 'video', titleDuration = 'full', titlePosition = 'top', titleStyle = 'pill', presenter }) {
   const [width, height] = FORMAT_SIZES[format] || FORMAT_SIZES['9:16'];
   const lang = previewLanguage(language === 'auto' ? 'en' : language);
   const rtl = lang.dir === 'rtl';
@@ -44,6 +44,7 @@ export default function RemotionPreview({ format = '9:16', captionPreset = 'pop'
             titleDuration,
             titlePosition,
             titleStyle,
+            presenter,
           }}
           durationInFrames={180}
           compositionWidth={width}

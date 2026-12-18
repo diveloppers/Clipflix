@@ -78,6 +78,19 @@ function props() {
     titleStyle: 'pill',
     captionPositionY: 58,
     captionAnchor: 'video',
+    presenter: {
+      enabled: true,
+      character: 'fox',
+      position: 'bottom-right',
+      size: 'M',
+      mode: 'narrator',
+      tone: 'simple',
+      script: 'This clip shows how the presenter explains a video.',
+      colors: {},
+      custom: {imageUrl: '', mouthClosedUrl: '', mouthOpenUrl: '', hasRights: false, name: ''},
+      voice: null,
+      duck: {volume: 0.15, windows: [], muteDuringSpeech: false},
+    },
   };
 }
 
@@ -180,6 +193,23 @@ async function main() {
       if (changed < 300) throw new Error(label + ' overlay did not render (' + changed + ' changed pixels)');
       console.log('PASS remotion ' + label + ' overlay | ' + changed + ' changed pixels');
     }
+
+    // Presenter on vs off at the same frame: the cartoon character must draw.
+    const noPresenter = {...props(), presenter: {...props().presenter, enabled: false}};
+    const noPresenterEncoded = encodeURIComponent(JSON.stringify(noPresenter));
+    const noPresenterShot = path.join(FRAMES, 'no_presenter.png');
+    run(HEADLESS, [
+      '--headless', '--no-sandbox', '--disable-dev-shm-usage', '--disable-gpu',
+      '--hide-scrollbars', '--force-device-scale-factor=1', '--no-first-run',
+      '--user-data-dir=' + path.join(ART, 'chrome-no-presenter'),
+      '--window-size=540,960', '--virtual-time-budget=4000',
+      '--screenshot=' + noPresenterShot,
+      `http://127.0.0.1:${port}/frame.html?frame=30&props=${noPresenterEncoded}`,
+    ], {cwd: ART, stdio: 'ignore', timeout: 45000});
+    if (!existsSync(noPresenterShot)) throw new Error('no-presenter compare frame missing');
+    const presenterChanged = changedPixels(gray(path.join(FRAMES, 'frame_002.png')), gray(noPresenterShot));
+    if (presenterChanged < 300) throw new Error('presenter did not render (' + presenterChanged + ' changed pixels)');
+    console.log('PASS remotion presenter overlay | ' + presenterChanged + ' changed pixels');
 
     // 6 sampled frames across 3s, then duplicated to 30fps for inspection.
     run(FFMPEG, [
