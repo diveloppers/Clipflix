@@ -11,9 +11,9 @@ export const maxDuration = 300;
 // Installed @vercel/sandbox docs: Hobby maximum session duration is 45 minutes
 // (Pro/Enterprise: 5 hours in the installed SDK README; this project is Hobby).
 const MAX_SANDBOX_TIMEOUT_MS = 45 * 60 * 1000;
-// Running jobs heartbeat every minute (pipeline heartbeat thread). Only mark a
-// job stale after a long silence so a healthy fetch is never killed.
-const STALE_JOB_MS = 15 * 60 * 1000;
+// A running job is considered healthy only if it heartbeated recently. Older
+// running jobs are stale and must never block new work.
+const STALE_JOB_MS = 5 * 60 * 1000;
 
 // Bundled caption fonts must be real font binaries. A downloaded HTML page or
 // a truncated file would make libass report "no usable font" in the pipeline.
@@ -78,30 +78,53 @@ async function startRemotionRender({ sb, token, user, projectId, jobId, project,
       if (kind === 'clips') {
         const { data: p } = await sb.from('projects').select('options,error').eq('id', projectId).maybeSingle();
         const opts = (p && p.options && typeof p.options === 'object') ? { ...p.options } : {};
-        const warning = 'Animated render could not start; these clips will be rendered with FFmpeg instead.';
-        opts.remotionFallback = { specs, warnings: [warning] };
-        const { data: fbJob } = await sb
-          .from('jobs')
-          .insert({ project_id: projectId, type: 'render_clip_fallback', status: 'queued', progress: 0, stage: 'Queued FFmpeg fallback' })
-          .select()
-          .single();
+        const warning = `Animated render failed, used Fast (FFmpeg) instead: ${msg}`;
+        const fallbackSpecs = specs.map((s) => ({ ...s, fallbackWords: Array.isArray(s.fallbackWords) ? s.fallbackWords : [] }));
+        opts.remotionFallback = { specs: fallbackSpecs, warnings: [warning] };
+        // Reuse the SAME job (no second job). Release lock then hand off.
         await sb.from('projects').update({ options: opts, status: 'rendering', error: warning }).eq('id', projectId);
-        await sb.from('jobs').update({ status: 'done', progress: 100, stage: 'Animated render failed; FFmpeg fallback queued', error: msg }).eq('id', jobId);
-        if (fbJob && fbJob.id) {
-          const r = await fetch(appUrl + '/api/start', {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/json', Authorization: 'Bearer ' + token },
-            body: JSON.stringify({ projectId, jobId: fbJob.id, stage: 'render_clip_fallback' }),
-          });
-          if (r.ok) return;
-        }
-        throw new Error('FFmpeg fallback start failed');
+        await sb.from('jobs').update({
+          status: 'queued',
+          type: 'render_clip_fallback',
+          stage: 'Animated render failed; starting FFmpeg fallback',
+          progress: 0,
+          error: warning,
+          updated_at: new Date().toISOString(),
+        }).eq('id', jobId);
+        const r = await fetch(appUrl + '/api/start', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json', Authorization: 'Bearer ' + token },
+          body: JSON.stringify({ projectId, jobId, stage: 'render_clip_fallback' }),
+        });
+        if (r.ok) return { handedOff: true };
+        const t = await r.text().catch(() => '');
+        throw new Error('FFmpeg fallback start failed: ' + t.slice(0, 200));
       }
-      await sb.from('jobs').update({ status: 'failed', error: msg }).eq('id', jobId);
-      await sb.from('projects').update({ status: 'failed', error: ('Animated story render could not start: ' + msg).slice(0, 1000) }).eq('id', projectId);
+      // Story: fall back to FFmpeg story render (python pipeline) using same job.
+      const warning = `Animated render failed, used Fast (FFmpeg) instead: ${msg}`;
+      await sb.from('projects').update({ status: 'rendering', error: warning }).eq('id', projectId);
+      await sb.from('jobs').update({
+        status: 'queued',
+        type: 'story',
+        stage: 'Animated render failed; starting FFmpeg story render',
+        progress: 0,
+        error: warning,
+        updated_at: new Date().toISOString(),
+      }).eq('id', jobId);
+      const r = await fetch(appUrl + '/api/start', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Authorization: 'Bearer ' + token },
+        body: JSON.stringify({ projectId, jobId, stage: 'story_render' }),
+      });
+      if (r.ok) return { handedOff: true };
+      const t = await r.text().catch(() => '');
+      await sb.from('jobs').update({ status: 'failed', error: ('FFmpeg story fallback could not start: ' + t.slice(0, 200)).slice(0, 500), updated_at: new Date().toISOString() }).eq('id', jobId);
+      await sb.from('projects').update({ status: 'failed', error: ('Animated story render failed and FFmpeg fallback could not start: ' + msg).slice(0, 1000) }).eq('id', projectId);
+      return { handedOff: false };
     } catch (e) {
-      try { await sb.from('jobs').update({ status: 'failed', error: msg }).eq('id', jobId); } catch {}
+      try { await sb.from('jobs').update({ status: 'failed', error: msg, updated_at: new Date().toISOString() }).eq('id', jobId); } catch {}
       try { await sb.from('projects').update({ status: 'failed', error: msg }).eq('id', projectId); } catch {}
+      return { handedOff: false };
     }
   };
 
@@ -125,7 +148,48 @@ async function startRemotionRender({ sb, token, user, projectId, jobId, project,
     });
     console.log('[start] remotion sandbox created', JSON.stringify({ projectId, jobId, sandboxId: sandbox.sandboxId }));
     try { await sb.from('jobs').update({ stage: 'Uploading Remotion bundle', progress: 32 }).eq('id', jobId); } catch {}
+
+    // Ensure bundle exists locally (traced into the function) before upload.
+    const bundleDir = path.join(process.cwd(), 'remotion-bundle');
+    const bundleIndex = path.join(bundleDir, 'index.html');
+    if (!fs.existsSync(bundleDir)) {
+      throw new Error(`Remotion bundle is missing: directory not found at ${bundleDir}`);
+    }
+    if (!fs.existsSync(bundleIndex)) {
+      throw new Error(`Remotion bundle is missing: index.html not found at ${bundleIndex}`);
+    }
+
+    // addBundleToSandbox creates subdirs but not the base dir; create it first.
+    try {
+      if (typeof sandbox.mkDir === 'function') {
+        await sandbox.mkDir('remotion-bundle');
+      } else {
+        await sandbox.runCommand({ cmd: 'mkdir', args: ['-p', 'remotion-bundle'] });
+      }
+    } catch (e) {
+      // Fallback: ensure via shell (mkdir -p is idempotent).
+      try { await sandbox.runCommand({ cmd: 'mkdir', args: ['-p', 'remotion-bundle'] }); } catch {}
+    }
+
     await addBundleToSandbox({ sandbox, bundleDir: 'remotion-bundle' });
+
+    // Verify the bundle actually landed in the sandbox before rendering.
+    try {
+      const check = await sandbox.runCommand({ cmd: 'bash', args: ['-lc', 'if [ -f remotion-bundle/index.html ]; then echo OK; else echo MISSING; echo "---"; ls -la remotion-bundle 2>&1 | head -20; exit 1; fi'] });
+      let text = '';
+      try {
+        if (check && typeof check.stdout === 'function') text = String(await check.stdout() || '');
+        else if (check && typeof check.output === 'function') text = String(await check.output() || '');
+      } catch {}
+      const exitCode = typeof check?.exitCode === 'number' ? check.exitCode : (typeof check?.code === 'number' ? check.code : null);
+      if (exitCode !== 0 || text.includes('MISSING')) {
+        throw new Error(`Remotion bundle was not copied into the sandbox: remotion-bundle/index.html is missing after upload. ${text}`.slice(0, 500));
+      }
+    } catch (e) {
+      if (String(e?.message || e).includes('index.html is missing')) throw e;
+      // Unknown SDK shape; fail clearly rather than rendering blind.
+      throw new Error('Remotion bundle verification failed: remotion-bundle/index.html could not be confirmed in sandbox. ' + String(e?.message || e).slice(0, 200));
+    }
 
     const cwd = process.cwd();
     const renderJob = {
@@ -174,7 +238,10 @@ async function startRemotionRender({ sb, token, user, projectId, jobId, project,
     return Response.json({ ok: true, sandboxId: sandbox.sandboxId, stage: 'render_remotion' });
   } catch (e) {
     const reason = e && e.message ? e.message : String(e);
-    await failWithFallback(reason);
+    const fb = await failWithFallback(reason);
+    if (fb && fb.handedOff) {
+      return Response.json({ ok: true, handedOffToFallback: true, stage: 'render_clip_fallback', warning: `Animated render failed, used Fast (FFmpeg) instead: ${String(reason).slice(0, 500)}` });
+    }
     return Response.json({ error: 'Could not start animated render: ' + reason }, { status: 500 });
   }
 }
@@ -221,6 +288,8 @@ export async function POST(req) {
   // Only one healthy running job per user at a time. Never stop/kill a healthy
   // job just because a request is repeated, a page refreshed, or a double start
   // happened. Repeated starts for the same running job are idempotent.
+  // Stale rule: only status='running' updated within the last 5 minutes counts.
+  // Failed/done jobs never block. Any older running job is marked failed.
   const { data: runningJobs } = await sb
     .from('jobs')
     .select('id,project_id,status,stage,type,updated_at')
@@ -232,33 +301,52 @@ export async function POST(req) {
     const updated = new Date(j.updated_at || 0).getTime();
     return Number.isFinite(updated) && (nowMs - updated) <= STALE_JOB_MS;
   };
+  // Clear stale running jobs first (they must never block anything).
+  for (const j of (runningJobs || [])) {
+    if (isFresh(j)) continue;
+    console.log('[start] clearing stale running job', JSON.stringify({ staleJobId: j.id, projectId: j.project_id, updatedAt: j.updated_at }));
+    await sb.from('jobs').update({ status: 'failed', error: 'Run timed out (no progress updates).', updated_at: new Date().toISOString() }).eq('id', j.id).eq('status', 'running');
+    // Also unstick the project so the user gets a clear retry/upload action.
+    try {
+      const { data: p } = await sb.from('projects').select('status,source_parts').eq('id', j.project_id).maybeSingle();
+      const pStatus = String(p?.status || '');
+      const terminal = pStatus === 'done' || pStatus === 'failed' || pStatus === 'fetched' || pStatus === 'storyboard_ready';
+      if (!terminal) {
+        const hasParts = Array.isArray(p?.source_parts) && p.source_parts.length > 0;
+        const msg = hasParts
+          ? 'Run timed out (no progress updates). Tap Retry to continue.'
+          : 'Run timed out (no progress updates). Upload the video again to continue.';
+        await sb.from('projects').update({ status: 'failed', error: msg }).eq('id', j.project_id).in('status', ['queued','fetching','downloading','transcribing','analyzing','rendering','scripting','imaging','voicing']);
+      }
+    } catch {}
+  }
+  const freshRunning = (runningJobs || []).filter(isFresh);
   if (jobId) {
-    const repeated = (runningJobs || []).find((j) => j.id === jobId);
+    const repeated = freshRunning.find((j) => j.id === jobId);
     if (repeated) {
-      console.log('[start] duplicate start ignored: job already running', JSON.stringify({ jobId, projectId, stage: repeated.stage || null }));
-      return Response.json({ ok: true, alreadyRunning: true, jobId, projectId, stage: requestedStage });
+      // Allow an explicit same-job handoff (e.g. fallback) to proceed by
+      // releasing this job's running lock; genuine duplicate starts are no-ops.
+      const isHandoff = (requestedStage === 'render_clip_fallback' || requestedStage === 'rerender_clip_remotion')
+        && (repeated.type === 'render_remotion' || repeated.type === 'render_clip_fallback' || repeated.type === 'rerender_clip_remotion' || repeated.stage || '' !== requestedStage);
+      if (isHandoff) {
+        console.log('[start] same-job handoff, releasing running lock', JSON.stringify({ jobId, projectId, from: repeated.stage || null, to: requestedStage }));
+        await sb.from('jobs').update({ status: 'queued', stage: 'Handing off to fallback', updated_at: new Date().toISOString() }).eq('id', jobId).eq('status', 'running');
+      } else {
+        console.log('[start] duplicate start ignored: job already running', JSON.stringify({ jobId, projectId, stage: repeated.stage || null }));
+        return Response.json({ ok: true, alreadyRunning: true, jobId, projectId, stage: requestedStage });
+      }
     }
   }
-  const sameProject = (runningJobs || []).filter((j) => j.project_id === projectId);
-  const healthySameProject = sameProject.find(isFresh);
+  const freshAfterHandoff = freshRunning.filter((j) => !(jobId && j.id === jobId && (requestedStage === 'render_clip_fallback' || requestedStage === 'rerender_clip_remotion')));
+  const healthySameProject = freshAfterHandoff.find((j) => j.project_id === projectId);
   if (healthySameProject) {
     console.log('[start] refusing duplicate start: project already has a healthy running job', JSON.stringify({ projectId, runningJobId: healthySameProject.id, newJobId: jobId || null, runningStage: healthySameProject.stage || null }));
-    if (jobId) await sb.from('jobs').update({ status: 'failed', error: 'Another job is already running for this project. Wait for it to finish.' }).eq('id', jobId);
+    if (jobId) await sb.from('jobs').update({ status: 'failed', error: 'Another job is already running for this project. Wait for it to finish.' }).eq('id', jobId).neq('status', 'running');
     return Response.json({ error: 'A job is already running for this project. Wait for it to finish, then try again.', code: 'job_running', jobId: healthySameProject.id }, { status: 409 });
   }
-  for (const j of sameProject) {
-    console.log('[start] clearing stale running job for same project', JSON.stringify({ staleJobId: j.id, updatedAt: j.updated_at, projectId }));
-    await sb.from('jobs').update({ status: 'failed', error: 'Run timed out (no progress updates).' }).eq('id', j.id);
-  }
-  for (const j of (runningJobs || [])) {
-    if (j.project_id === projectId) continue;
-    if (isFresh(j)) continue;
-    console.log('[start] clearing stale running job for other project', JSON.stringify({ staleJobId: j.id, projectId: j.project_id, updatedAt: j.updated_at }));
-    await sb.from('jobs').update({ status: 'failed', error: 'Run timed out (no progress updates).' }).eq('id', j.id);
-  }
-  const otherRunning = (runningJobs || []).find((j) => j.id !== jobId && j.project_id !== projectId && isFresh(j));
+  const otherRunning = freshAfterHandoff.find((j) => j.project_id !== projectId);
   if (otherRunning) {
-    if (jobId) await sb.from('jobs').update({ status: 'failed', error: 'Another job is already running. Wait for it to finish, then try again.' }).eq('id', jobId);
+    if (jobId) await sb.from('jobs').update({ status: 'failed', error: 'Another job is already running. Wait for it to finish, then try again.' }).eq('id', jobId).neq('status', 'running');
     return Response.json({ error: 'Another job is already running. Wait for it to finish, then try again.' }, { status: 409 });
   }
 

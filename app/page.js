@@ -489,7 +489,6 @@ function Dashboard() {
       {tab === 'processing' && <ProcessingPage projects={projects} loading={loading} onBack={() => backOne(() => setTab('home'))} onOpenProject={(id) => window.location.assign('/project/' + id)} />}
       {tab === 'projects' && <LibraryTab projects={projects} loading={loading} onBack={() => backOne(() => setTab('home'))} onNew={() => goTab('create')} onDelete={(p) => { setConfirmError(''); setConfirm({ type: 'delete_project', project: p }); }} onDeleteFailed={() => { setConfirmError(''); setConfirm({ type: 'delete_failed' }); }} onFreeSpace={() => { setConfirmError(''); setConfirm({ type: 'free_space' }); }} storageUsage={storageUsage} storageBytes={storageBytes} storageLimitBytes={storageLimitBytes} onRetry={retryProject} onCleanup={openCleanup} />}
       {tab === 'templates' && <TemplatesPage onUse={(mode) => { goTab('create'); toast(mode + ' selected. Configure it in Create.', 'success'); }} onBack={() => backOne(() => setTab('home'))} />}
-      {tab === 'tools' && <ToolsPage onUse={(mode) => { goTab('create'); toast(mode + ' selected. Configure it in Create.', 'success'); }} onBack={() => backOne(() => setTab('home'))} />}
       {tab === 'analytics' && <AnalyticsPage projects={projects} loading={loading} onBack={() => backOne(() => setTab('home'))} />}
       {tab === 'notifications' && <NotificationsPage projects={projects} loading={loading} onBack={() => backOne(() => setTab('home'))} />}
       {tab === 'plans' && <PlansPage onBack={() => backOne(() => setTab('home'))} />}
@@ -528,7 +527,7 @@ function Dashboard() {
       {confirm && confirm.type === 'free_space' && (
         <ConfirmSheet
           title='Free stored source videos?'
-          description='This deletes the stored source video parts and working files (story scenes, chapters, caches) from Supabase Storage for your projects. Generated clips and finished outputs stay. Re-running will need the video uploaded again.'
+          description='This deletes the uploaded source video. You can keep your clips, but you must upload the video again to make new clips.'
           fileCount={confirm.preview ? confirm.preview.fileCount : undefined}
           bytes={confirm.preview ? confirm.preview.bytes : undefined}
           confirmLabel='Free space'
@@ -932,44 +931,6 @@ function TemplatesPage({ onUse, onBack }) {
   );
 }
 
-function ToolsPage({ onUse, onBack }) {
-  const tools = [
-    ['AI Clip Finder', 'Detect high-impact moments automatically.', 'Ready', () => onUse('AI Clip Finder')],
-    ['Auto Captions', 'Burn styled captions with font control.', 'Ready', () => onUse('Auto Captions')],
-    ['AI Voiceover', 'Narrate with ElevenLabs voices.', 'Ready', () => onUse('AI Voiceover')],
-    ['Smart Reframe', 'Keep faces centered for vertical video.', 'Ready', () => onUse('Smart Reframe')],
-    ['Hook Overlay', 'Add an opening hook on short clips.', 'Ready', () => onUse('Hook Overlay')],
-    ['AI B-Roll', 'Auto insert supporting visuals.', 'Coming soon', null],
-    ['Script to Video', 'Generate a full video from a script.', 'Coming soon', null],
-    ['Social Scheduler', 'Plan and publish posts.', 'Coming soon', null],
-  ];
-  return (
-    <>
-      <button type='button' className='back-btn' onClick={onBack}>← Back</button>
-      <div className='page-header'>
-        <div>
-          <div className='tiny' style={{ fontWeight: 800, letterSpacing: '.6px', textTransform: 'uppercase', color: 'var(--accent2)', marginBottom: 6 }}>AI Tools</div>
-          <h1>Tools for every edit</h1>
-          <p>Real ClipFlix features are ready to use. Upcoming tools are clearly marked.</p>
-        </div>
-      </div>
-      <div className='grid-3'>
-        {tools.map(([title, desc, status, fn]) => (
-          <div key={title} className='card' style={{ marginBottom: 0 }}>
-            <div className='row' style={{ marginBottom: 10 }}>
-              <div className='stat-icon' style={{ marginBottom: 0 }}>⚡</div>
-              <span className='badge' style={{ opacity: status === 'Coming soon' ? .8 : 1 }}>{status}</span>
-            </div>
-            <div style={{ fontWeight: 800, fontSize: 16 }}>{title}</div>
-            <p className='muted' style={{ marginTop: 8, marginBottom: 14, lineHeight: 1.55 }}>{desc}</p>
-            {fn ? <button className='btn secondary small' onClick={fn}>Open</button> : <button className='btn ghost small' disabled>Coming soon</button>}
-          </div>
-        ))}
-      </div>
-    </>
-  );
-}
-
 function AnalyticsPage({ projects, loading, onBack }) {
   const done = projects.filter((p) => p.status === 'done').length;
   const failed = projects.filter((p) => p.status === 'failed').length;
@@ -1115,11 +1076,31 @@ function AccountTab({ projects, storageUsage, storageBytes, storageLimitBytes, o
   const [email, setEmail] = useState('');
   const [theme, setTheme] = useState(DEFAULT_THEME);
   const [health, setHealth] = useState(null);
+  const [remotionTest, setRemotionTest] = useState({ status: 'idle', message: '' });
   useEffect(() => {
     supabase.auth.getUser().then(({ data }) => setEmail(data?.user?.email || ''));
     setTheme(getStoredTheme());
     fetch('/api/health').then((r) => r.json()).then(setHealth).catch(() => setHealth(null));
   }, []);
+
+  async function runRemotionTest() {
+    setRemotionTest({ status: 'running', message: 'Testing animated engine… this can take a minute.' });
+    try {
+      const { data: sess } = await supabase.auth.getSession();
+      const token = sess?.session?.access_token;
+      if (!token) { setRemotionTest({ status: 'error', message: 'Not signed in.' }); return; }
+      const res = await fetch('/api/remotion/self-test', { method: 'POST', headers: { Authorization: 'Bearer ' + token } });
+      const j = await res.json().catch(() => ({}));
+      if (res.ok && j.ok) {
+        setRemotionTest({ status: 'ok', message: 'Animated engine: working' });
+      } else {
+        const reason = j.error || j.message || ('HTTP ' + res.status);
+        setRemotionTest({ status: 'error', message: 'Animated engine: ' + String(reason) });
+      }
+    } catch (e) {
+      setRemotionTest({ status: 'error', message: 'Animated engine: ' + String(e?.message || e) });
+    }
+  }
 
   function pickTheme(id) {
     const next = applyTheme(id);
@@ -1208,6 +1189,19 @@ function AccountTab({ projects, storageUsage, storageBytes, storageLimitBytes, o
                 <span className='tiny' style={{ color: ok ? '#7ee2a0' : '#f6c36a', fontWeight: 700, flexShrink: 0 }}>{ok ? 'Configured' : 'Missing'}</span>
               </div>
             ))}
+          </div>
+          <div style={{ marginTop: 14, padding: 14, background: '#101017', border: '1px solid #2a2a38', borderRadius: 10 }}>
+            <div style={{ display: 'flex', justifyContent: 'space-between', gap: 10, alignItems: 'center', flexWrap: 'wrap' }}>
+              <div>
+                <div style={{ fontSize: 13, fontWeight: 800 }}>Animated engine (Remotion)</div>
+                <div className='tiny' style={{ marginTop: 4, color: remotionTest.status === 'ok' ? '#7ee2a0' : (remotionTest.status === 'error' ? '#f6c36a' : '#cfcfd8') }}>
+                  {remotionTest.status === 'idle' ? 'Not tested yet.' : remotionTest.message}
+                </div>
+              </div>
+              <button type='button' className='btn ghost sm' onClick={runRemotionTest} disabled={remotionTest.status === 'running'}>
+                {remotionTest.status === 'running' ? 'Testing…' : 'Test now'}
+              </button>
+            </div>
           </div>
         </div>
         <div style={{ marginTop: 14 }}>

@@ -45,6 +45,11 @@ Module._load = function (request, parent, isMain) {
     CaptionFontPreviewBlock: () => React.createElement('div', null, 'preview'),
     CaptionPreview: () => React.createElement('div', null, 'preview'),
   };
+  if (request === './components/RemotionOptions' || request.endsWith('/components/RemotionOptions')) {
+    const fn = function RemotionOptionsMock() { return React.createElement('div', null, 'render-options'); };
+    fn.remotionEstimateText = () => '~1 min';
+    return { __esModule: true, default: fn, remotionEstimateText: () => '~1 min' };
+  }
   if (request === '../lib/captionFonts' || request.endsWith('/lib/captionFonts')) return {
     CAPTION_FONT_OPTIONS: [['anton', 'Anton']], normalizeCaptionFont: (v) => v || 'anton',
   };

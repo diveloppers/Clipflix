@@ -9,6 +9,9 @@ const nextConfig = {
       './lib/remotionOptions.mjs',
       './node_modules/zod/**/*',
     ],
+    '/api/remotion/self-test': [
+      './remotion-bundle/**/*',
+    ],
   },
 };
 export default nextConfig;

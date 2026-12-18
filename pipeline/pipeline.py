@@ -692,7 +692,11 @@ def _collect_story_refs(project, paths):
 
 
 def _delete_clip_rows_and_files(project_id=None, include_project_extras=False, clear_storyboard=False, include_all_folder=False):
-    """Delete old clip rows and their verified Storage files before creating new outputs."""
+    """Delete old clip rows and their verified Storage files before creating new outputs.
+
+    Best-effort: missing files and non-storage refs are ignored. Real delete
+    failures are reported as a warning in Activity but never block the run.
+    """
     project_id = str(project_id or cfg['projectId'])
     clips = rest('clips?project_id=eq.' + project_id + '&select=*', 'GET') or []
     paths = set()
@@ -712,11 +716,27 @@ def _delete_clip_rows_and_files(project_id=None, include_project_extras=False, c
             for f in storage_list_recursive(BUCKET, f"{cfg['userId']}/{project_id}"):
                 _add_storage_path(paths, f['path'])
         except Exception as e:
-            raise RuntimeError('Could not list old project files before re-run: ' + safe_msg(e)[:200])
+            # Listing can fail transiently; continue without blocking the run.
+            msg = 'Warning: could not list some old project files before re-run: ' + safe_msg(e)[:200]
+            log(msg)
+            try:
+                if cfg.get('jobId'):
+                    patch('jobs', 'id=eq.' + cfg['jobId'], {'error': msg[:500]})
+            except Exception:
+                pass
     if paths:
         res = storage_remove_verified(paths, bucket=BUCKET)
         if not res['ok']:
-            raise RuntimeError('Could not delete ' + str(len(res['failed'])) + ' old file(s) from storage. Retry before generating new outputs.')
+            failed = res.get('failed') or []
+            # "not found" is already treated as success by verification; anything
+            # left here is a real delete error. Warn and continue.
+            msg = 'Warning: could not remove ' + str(len(failed)) + ' old file(s) from storage; continuing anyway.'
+            log(msg + ' details=' + safe_msg(failed[:3])[:300])
+            try:
+                if cfg.get('jobId'):
+                    patch('jobs', 'id=eq.' + cfg['jobId'], {'error': msg[:500]})
+            except Exception:
+                pass
     if clips:
         delete_rows('clips', 'project_id=eq.' + project_id)
     if include_project_extras and project_row is not None:
@@ -749,7 +769,14 @@ def _delete_unreferenced_story_paths(old_storyboard, new_storyboard):
         return
     res = storage_remove_verified(stale, bucket=BUCKET)
     if not res['ok']:
-        raise RuntimeError('Could not delete ' + str(len(res['failed'])) + ' old story file(s). Retry before generating a new storyboard.')
+        failed = res.get('failed') or []
+        msg = 'Warning: could not remove ' + str(len(failed)) + ' old story file(s); continuing anyway.'
+        log(msg + ' details=' + safe_msg(failed[:3])[:300])
+        try:
+            if cfg.get('jobId'):
+                patch('jobs', 'id=eq.' + cfg['jobId'], {'error': msg[:500]})
+        except Exception:
+            pass
 
 
 def is_legacy_blob(value):
