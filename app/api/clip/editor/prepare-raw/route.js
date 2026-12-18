@@ -1,4 +1,5 @@
 import { userClient, bearer } from '../../../../../lib/server';
+import { normalizePlan } from '../../../../../lib/clipPlan.mjs';
 
 export const runtime = 'nodejs';
 export const maxDuration = 300;
@@ -25,7 +26,9 @@ export async function POST(req) {
   if (!hasSource) {
     return Response.json({ error: 'The source video was removed from storage. Upload the video again to prepare the editor preview.' }, { status: 400 });
   }
-  if (clip.raw_path || clip.breakdown?.raw_path) {
+  const force = body.force === true;
+  const clipPlan = body.clipPlan && typeof body.clipPlan === 'object' ? normalizePlan(body.clipPlan) : null;
+  if ((clip.raw_path || clip.breakdown?.raw_path) && !force && !clipPlan) {
     return Response.json({ ok: true, alreadyPrepared: true, rawPath: clip.raw_path || clip.breakdown?.raw_path });
   }
 
@@ -42,7 +45,14 @@ export async function POST(req) {
     const r = await fetch(appUrl + '/api/start', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json', Authorization: 'Bearer ' + token },
-      body: JSON.stringify({ projectId, jobId: job.id, clipId, stage: 'prepare_clip_raw' }),
+      body: JSON.stringify({
+        projectId,
+        jobId: job.id,
+        clipId,
+        stage: 'prepare_clip_raw',
+        force,
+        clipPlan,
+      }),
     });
     const jj = await r.json().catch(() => ({}));
     if (!r.ok) throw new Error(jj.error || 'Could not start editor preview preparation');

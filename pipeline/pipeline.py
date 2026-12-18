@@ -10585,11 +10585,11 @@ def prepare_clip_raw_main():
     if not clip:
         raise RuntimeError('Clip not found.')
     path = clip.get('raw_path') or ''
-    if path:
+    if path and not bool(cfg.get('force')):
         patch('jobs', 'id=eq.' + str(cfg.get('jobId')), {'status': 'done', 'progress': 100, 'stage': 'Editor preview ready', 'raw_path': path})
         patch('projects', 'id=eq.' + cfg['projectId'], {'status': 'done'})
         return
-    plan = clip.get('plan') if isinstance(clip.get('plan'), dict) else {}
+    plan = cfg.get('clipPlan') if isinstance(cfg.get('clipPlan'), dict) else (clip.get('plan') if isinstance(clip.get('plan'), dict) else {})
     trim = plan.get('trim') if isinstance(plan.get('trim'), dict) else {}
     cs = float(trim.get('start', clip.get('start_seconds') or 0))
     ce = float(trim.get('end', clip.get('end_seconds') or cs + 5))
@@ -10599,6 +10599,10 @@ def prepare_clip_raw_main():
         raise RuntimeError('The source video is missing. Upload the video again to prepare the editor preview.')
     step(60, 'Preparing clean low-resolution cut', 'rendering')
     path = ensure_raw_cut_for_clip(clip_id, source_file, cs, ce, fatal=True)
+    if plan:
+        saved_plan = dict(plan)
+        saved_plan['rawTrim'] = {'start': cs, 'end': ce}
+        patch('clips', 'id=eq.' + clip_id, {'plan': saved_plan})
     step(100, 'Editor preview ready', 'done')
     patch('jobs', 'id=eq.' + str(cfg.get('jobId')), {'status': 'done', 'progress': 100, 'stage': 'Editor preview ready', 'raw_path': path})
     patch('projects', 'id=eq.' + cfg['projectId'], {'status': 'done'})
@@ -10673,8 +10677,12 @@ def clip_editor_render_main():
     if not source_file or not os.path.exists(source_file):
         raise RuntimeError('The source video is missing. Upload the video again before regenerating this clip.')
 
-    # Always keep a clean editor preview available.
+    # Always keep a clean editor preview available. Record the exact range so
+    # the editor knows which part of the source the low-res cut covers.
     ensure_raw_cut_for_clip(clip_id, source_file, cs, ce, fatal=False)
+    saved_plan = dict(plan)
+    saved_plan['rawTrim'] = {'start': cs, 'end': ce}
+    patch('clips', 'id=eq.' + clip_id, {'plan': saved_plan})
 
     if engine == 'remotion':
         choice = {

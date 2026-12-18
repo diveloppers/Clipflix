@@ -251,7 +251,7 @@ export async function POST(req) {
   const token = bearer(req);
   if (!token) return Response.json({ error: 'Not signed in' }, { status: 401 });
   const body = await req.json().catch(() => ({}));
-  const { projectId, jobId, stage, clipId, clipPlan } = body || {};
+  const { projectId, jobId, stage, clipId, clipPlan, force } = body || {};
   if (!projectId) return Response.json({ error: 'Missing projectId' }, { status: 400 });
   console.log('[start] request', JSON.stringify({ projectId, jobId: jobId || null, stage: stage || null, at: new Date().toISOString() }));
 
@@ -585,6 +585,7 @@ export async function POST(req) {
       stage: requestedStage,
       clipId: clipId || '',
       clipPlan: clipPlan && typeof clipPlan === 'object' ? clipPlan : null,
+      force: force === true,
       aiQuery: project.ai_query || '',
       outputFormats: Array.isArray(project.output_formats) && project.output_formats.length ? project.output_formats : ['9:16'],
     };

@@ -1,6 +1,7 @@
 'use client';
 
 import { useEffect, useState, useCallback, useMemo, useRef } from 'react';
+import dynamic from 'next/dynamic';
 import Link from 'next/link';
 import { useParams } from 'next/navigation';
 import { supabase } from '../../../lib/supabase';
@@ -9,10 +10,41 @@ import { VoicePickerList, GenderFilter } from '../../components/VoicePicker';
 import { CaptionFontPreviewBlock } from '../../components/CaptionPreview';
 import RemotionOptions, { remotionEstimateText } from '../../components/RemotionOptions';
 import { CAPTION_FONT_OPTIONS, normalizeCaptionFont } from '../../../lib/captionFonts';
+import { CAPTION_Y_PRESETS } from '../../../lib/overlayLayout.mjs';
 import { mergeVoices, getCachedVoiceList, fetchVoicesWithRetry, normalizeGender } from '../../../lib/voices';
 import { useBackLayer } from '../../../lib/back';
 import { normalizeOutputRef, resolveOutputRefs, isUnavailableOutput } from '../../../lib/storage';
 import { ConfirmSheet } from '../../components/ConfirmSheet';
+
+// The editor ships the Remotion Player, so load it only when a clip is edited.
+const ClipEditor = dynamic(() => import('../../components/ClipEditor'), {
+  ssr: false,
+  loading: () => <div style={{ position: 'fixed', inset: 0, zIndex: 1100, display: 'flex', alignItems: 'center', justifyContent: 'center', background: '#08080d', color: '#a2a2b3' }}>Loading clip editor...</div>,
+});
+const RemotionPreview = dynamic(() => import('../../components/RemotionPreview'), {
+  ssr: false,
+  loading: () => <div className='tiny' style={{ textAlign: 'center', padding: 18 }}>Loading preview...</div>,
+});
+
+const OVERLAY_BASE = {
+  '9:16': { captionY: 58, anchor: 'video' },
+  '1:1': { captionY: 70, anchor: 'video' },
+  '4:5': { captionY: 68, anchor: 'video' },
+  '16:9': { captionY: 72, anchor: 'video' },
+  title: { duration: 'full', position: 'top', style: 'pill' },
+};
+function mergeOverlay(account, project) {
+  const a = account && typeof account === 'object' ? account : {};
+  const p = project && typeof project === 'object' ? project : {};
+  return {
+    ...OVERLAY_BASE, ...a, ...p,
+    '9:16': {...OVERLAY_BASE['9:16'], ...(a['9:16'] || {}), ...(p['9:16'] || {})},
+    '1:1': {...OVERLAY_BASE['1:1'], ...(a['1:1'] || {}), ...(p['1:1'] || {})},
+    '4:5': {...OVERLAY_BASE['4:5'], ...(a['4:5'] || {}), ...(p['4:5'] || {})},
+    '16:9': {...OVERLAY_BASE['16:9'], ...(a['16:9'] || {}), ...(p['16:9'] || {})},
+    title: {...OVERLAY_BASE.title, ...(a.title || {}), ...(p.title || {})},
+  };
+}
 
 const STORY_CF_MODELS = ['cloudflare-flux-2-klein-4b', 'cloudflare-flux-1-schnell'];
 const STORY_CF_MODEL = 'cloudflare-flux-2-klein-4b';
@@ -188,6 +220,12 @@ export default function ProjectPage() {
   const [dubBurnCaptions, setDubBurnCaptions] = useState(false);
   const [keepSource, setKeepSource] = useState(true);
   const [outputMode, setOutputMode] = useState('single');
+  const [editingClip, setEditingClip] = useState(null);
+  const [accountOverlay, setAccountOverlay] = useState({});
+  const [projectOverlay, setProjectOverlay] = useState({});
+  const [overlaySaving, setOverlaySaving] = useState(false);
+  const [overlayMsg, setOverlayMsg] = useState('');
+  const overlayDefaults = useMemo(() => mergeOverlay(accountOverlay, projectOverlay), [accountOverlay, projectOverlay]);
 
 
   const showToast = (msg) => { setToast(msg); setTimeout(() => setToast(''), 2200); };
@@ -232,6 +270,19 @@ export default function ProjectPage() {
     } catch {}
     const merged = data ? { ...data, transcript } : data;
     setProject(merged);
+    try {
+      const { data: { user } } = await supabase.auth.getUser();
+      let account = {};
+      if (user) {
+        const { data: st } = await supabase.from('settings').select('overlay_defaults').eq('user_id', user.id).maybeSingle();
+        if (st && st.overlay_defaults && typeof st.overlay_defaults === 'object') account = st.overlay_defaults;
+      }
+      setAccountOverlay(account);
+      const rawOverrides = data?.options?.overlayDefaults;
+      setProjectOverlay(rawOverrides && typeof rawOverrides === 'object' ? rawOverrides : {});
+    } catch {
+      setAccountOverlay({}); setProjectOverlay({});
+    }
     if (data && hydratedProjectIdRef.current !== data.id) {
       hydratedProjectIdRef.current = data.id;
       setGenQuality(String(data.quality || '1080'));
@@ -293,6 +344,23 @@ export default function ProjectPage() {
     }
     setLoading(false);
   }, [id]);
+
+  const saveProjectOverlay = useCallback(async (next) => {
+    setProjectOverlay(next);
+    setOverlaySaving(true); setOverlayMsg('');
+    try {
+      const cur = { ...(project?.options && typeof project.options === 'object' ? project.options : {}) };
+      if (Object.keys(next).length) cur.overlayDefaults = next;
+      else delete cur.overlayDefaults;
+      const { error } = await supabase.from('projects').update({ options: cur }).eq('id', id);
+      if (error) throw error;
+      setProject((prev) => prev ? { ...prev, options: cur } : prev);
+      setOverlayMsg('Saved for this project.');
+    } catch (e) {
+      setOverlayMsg('Save failed: ' + ((e && e.message) || String(e)));
+    }
+    setOverlaySaving(false);
+  }, [id, project]);
 
   useEffect(() => { load(); }, [load]);
   useEffect(() => {
@@ -406,7 +474,7 @@ export default function ProjectPage() {
           quality: String(genQuality),
           ai_query: genQuery.trim() || null,
           output_formats: formatsToSave,
-          options: { jumpCuts: genJumpCuts, hookOverlay: genHookOverlay, smartReframe: genSmartReframe, captionStyle: genCaptionStyle, captionFont: normalizeCaptionFont(genCaptionFont), language: genLanguage, captionLanguage: genCaptionLang, copyLanguage: genCopyLang, outputType: genOutputType, longLength: genLongLength, longMode: genLongMode, outputMode, maxClips: Number(genMax) || 5, captionSize: genCaptionSize, captions: genCaptions, renderEngine: effectiveEngine, renderTemplate: genRenderTemplate, renderCaptionPreset: genRenderCaptionPreset, renderTheme: genRenderTheme, renderEmojis: 'on', voiceover: { ...genVoiceover, selectedVoiceId: undefined, selectedVoiceName: undefined, reason: undefined }, voiceoverOnly, dub: { ...(project?.options?.dub || {}), ...dubCfg } },
+          options: { jumpCuts: genJumpCuts, hookOverlay: genHookOverlay, smartReframe: genSmartReframe, captionStyle: genCaptionStyle, captionFont: normalizeCaptionFont(genCaptionFont), language: genLanguage, captionLanguage: genCaptionLang, copyLanguage: genCopyLang, outputType: genOutputType, longLength: genLongLength, longMode: genLongMode, outputMode, maxClips: Number(genMax) || 5, captionSize: genCaptionSize, captions: genCaptions, renderEngine: effectiveEngine, renderTemplate: genRenderTemplate, renderCaptionPreset: genRenderCaptionPreset, renderTheme: genRenderTheme, renderEmojis: 'on', ...(Object.keys(projectOverlay || {}).length ? { overlayDefaults: projectOverlay } : {}), voiceover: { ...genVoiceover, selectedVoiceId: undefined, selectedVoiceName: undefined, reason: undefined }, voiceoverOnly, dub: { ...(project?.options?.dub || {}), ...dubCfg } },
           error: null,
         }).eq('id', project.id);
       } else if (stage === 'story_script') {
@@ -1035,6 +1103,11 @@ export default function ProjectPage() {
                       showCaptionPreset={storyCaptions}
                       showCaptions={storyCaptions}
                       templateOptions={[['story_animated', 'Story scenes + Ken Burns']]}
+                      captionPositionY={overlayDefaults?.[storyFormat]?.captionY}
+                      captionAnchor={overlayDefaults?.[storyFormat]?.anchor || 'video'}
+                      titleDuration={overlayDefaults?.title?.duration || 'full'}
+                      titlePosition={overlayDefaults?.title?.position || 'top'}
+                      titleStyle={overlayDefaults?.title?.style || 'pill'}
                     />
                     {storyCaptions && effectiveGenEngine === 'ffmpeg' && (
                       <div style={{ marginTop: 10 }}>
@@ -1296,6 +1369,18 @@ export default function ProjectPage() {
                   disabledReason={genDisabledReason}
                   showCaptionPreset={genCaptions}
                   showCaptions={genCaptions}
+                  captionPositionY={overlayDefaults?.[(genFormats && genFormats[0]) || '9:16']?.captionY}
+                  captionAnchor={overlayDefaults?.[(genFormats && genFormats[0]) || '9:16']?.anchor || 'video'}
+                  titleDuration={overlayDefaults?.title?.duration || 'full'}
+                  titlePosition={overlayDefaults?.title?.position || 'top'}
+                  titleStyle={overlayDefaults?.title?.style || 'pill'}
+                />
+                <ProjectOverlayDefaults
+                  account={accountOverlay}
+                  overrides={projectOverlay}
+                  onChange={saveProjectOverlay}
+                  saving={overlaySaving}
+                  msg={overlayMsg}
                 />
                 {genOutputType !== 'dub' && <div className='card soft' style={{ marginTop: 14, padding: 14, marginBottom: 0 }}>
                   <div className='toggle-row' style={{ paddingTop: 0, borderTop: 0 }}>
@@ -1481,7 +1566,7 @@ export default function ProjectPage() {
               ))}
             </div>
 
-            {tab === 'clips' && <ClipsTab clips={clips} onToast={showToast} onRerender={rerenderClip} busy={busy} />}
+            {tab === 'clips' && <ClipsTab clips={clips} onToast={showToast} onRerender={rerenderClip} busy={busy} onEdit={(c) => setEditingClip(c)} />}
             {tab === 'dubs' && <DubsTab dubEntries={dubEntries} project={project} onToast={showToast} onDeleteLang={(lang) => setConfirmAction({ type: 'delete_dub', lang })} />}
             {tab === 'transcript' && <TranscriptTab transcript={transcript} project={project} />}
             {tab === 'insights' && <InsightsTab project={project} />}
@@ -1567,7 +1652,94 @@ export default function ProjectPage() {
           />
         )}
       </main>
+      {editingClip && (
+        <ClipEditor
+          projectId={id}
+          clip={editingClip}
+          onClose={() => setEditingClip(null)}
+          onChanged={() => { load(); }}
+        />
+      )}
     </>
+  );
+}
+
+function ProjectOverlayDefaults({ account, overrides, onChange, saving, msg }) {
+  const [fmt, setFmt] = useState('9:16');
+  const eff = useMemo(() => mergeOverlay(account, overrides), [account, overrides]);
+  const cfg = eff[fmt] || {};
+  const title = eff.title || {};
+  const setTitle = (key, value) => onChange({ ...(overrides || {}), title: { ...((overrides || {}).title || {}), [key]: value } });
+  const setFormat = (key, value) => onChange({ ...(overrides || {}), [fmt]: { ...((overrides || {})[fmt] || {}), [key]: value } });
+  return (
+    <div className='card soft' style={{ marginTop: 14 }}>
+      <div className='section-head'>
+        <div>
+          <h3 className='section-title' style={{ margin: 0 }}>Overlay defaults for this project</h3>
+          <p className='muted' style={{ margin: '4px 0 0' }}>These override your Account defaults. Unchanged values keep following your account.</p>
+        </div>
+        <button className='btn ghost small' onClick={() => onChange({})} disabled={saving}>Use account defaults</button>
+      </div>
+      <div className='field-grid' style={{ marginTop: 0 }}>
+        <div>
+          <label>Title duration</label>
+          <select value={title.duration || 'full'} onChange={(e) => setTitle('duration', e.target.value)}>
+            <option value='full'>Whole video (default)</option><option value='3s'>First 3 seconds</option><option value='10s'>First 10 seconds</option>
+          </select>
+        </div>
+        <div>
+          <label>Title position</label>
+          <select value={title.position || 'top'} onChange={(e) => setTitle('position', e.target.value)}>
+            <option value='top'>Top safe area</option><option value='center'>Center</option><option value='bottom'>Bottom</option>
+          </select>
+        </div>
+        <div>
+          <label>Title style</label>
+          <select value={title.style || 'pill'} onChange={(e) => setTitle('style', e.target.value)}>
+            <option value='pill'>Pill</option><option value='banner'>Banner</option><option value='plain'>Plain bold</option>
+          </select>
+        </div>
+      </div>
+      <div className='grid-2' style={{ marginTop: 12 }}>
+        <div>
+          <div className='tiny' style={{ fontWeight: 800, marginBottom: 6 }}>Caption position preview</div>
+          <div className='seg'>
+            {['9:16','1:1','4:5','16:9'].map((f) => <button key={f} className={fmt === f ? 'active' : ''} onClick={() => setFmt(f)}>{f}</button>)}
+          </div>
+          <RemotionPreview
+            format={fmt}
+            captionPreset='pop'
+            captionSize='large'
+            theme='viral'
+            font='anton'
+            language='en'
+            hookText='Your hook goes here'
+            showHook
+            showCaptions
+            captionPositionY={cfg.captionY}
+            captionAnchor={cfg.anchor || 'video'}
+            titleDuration={title.duration || 'full'}
+            titlePosition={title.position || 'top'}
+            titleStyle={title.style || 'pill'}
+          />
+        </div>
+        <div>
+          <label>Position preset (percent from top)</label>
+          <div className='seg'>
+            {CAPTION_Y_PRESETS.map((p) => <button key={p.id} className={Number(cfg.captionY) === p.value ? 'active' : ''} onClick={() => setFormat('captionY', p.value)}>{p.label} {p.value}</button>)}
+          </div>
+          <label>Custom Y: {Math.round(Number(cfg.captionY) || 0)}%</label>
+          <input type='range' min='5' max='95' step='1' value={Number(cfg.captionY) || 0} onChange={(e) => setFormat('captionY', Number(e.target.value))} aria-label='Caption vertical position' />
+          <label>Anchor</label>
+          <select value={cfg.anchor || 'video'} onChange={(e) => setFormat('anchor', e.target.value)}>
+            <option value='video'>Anchor to visible video (recommended)</option>
+            <option value='canvas'>Anchor to full canvas</option>
+          </select>
+          <p className='tiny' style={{ marginBottom: 0 }}>9:16 keeps captions out of the top 10% and bottom 18% safe areas.</p>
+          <p className='tiny' style={{ marginBottom: 0, color: String(msg || '').startsWith('Save failed') ? '#f6c36a' : '#7ee2a0' }}>{saving ? 'Saving...' : (msg || '')}</p>
+        </div>
+      </div>
+    </div>
   );
 }
 
@@ -1954,8 +2126,8 @@ function ClipItem({ c, onToast, onRerender, onEdit, busy }) {
         ))}
         <button className='btn ghost small' onClick={shareClip} disabled={sharing || !viewUrl}>{sharing ? 'Sharing...' : 'Share'}</button>
         <CopyPost clip={c} onToast={onToast} />
-        {canRerender && onEdit && (
-          <button className='btn ghost small' onClick={() => onEdit(c)}>Edit clip</button>
+        {onEdit && c.kind !== 'story' && (
+          <button className='btn ghost small' onClick={() => onEdit(c)}>Edit</button>
         )}
         {canRerender && (
           <button
@@ -2333,9 +2505,9 @@ function StoryboardPanel({ project, storyboard, busy, onStart, onReload, showToa
   );
 }
 
-function ClipsTab({ clips, onToast, onRerender, busy }) {
+function ClipsTab({ clips, onToast, onRerender, busy, onEdit }) {
   if (!clips.length) return <div className='empty'><div className='big'>✂️</div><h3>No clips yet</h3><p>Clips will appear here when processing finishes.</p></div>;
-  return <div>{clips.map((c) => <ClipItem key={c.id} c={c} onToast={onToast} onRerender={onRerender} busy={busy} />)}</div>;
+  return <div>{clips.map((c) => <ClipItem key={c.id} c={c} onToast={onToast} onRerender={onRerender} busy={busy} onEdit={onEdit} />)}</div>;
 }
 function srtTime(t) {
   const n = Math.max(0, Number(t) || 0);

@@ -26,7 +26,9 @@ export async function POST(req) {
   const body = await req.json().catch(() => ({}));
   const ctx = await loadContext(req, body);
   if (ctx.error) return Response.json({ error: ctx.error }, { status: ctx.status });
-  const { sb, project, clip } = ctx;
+  const { sb, user, project, clip } = ctx;
+  const { data: settingsRow } = await sb.from('settings').select('overlay_defaults').eq('user_id', user.id).maybeSingle();
+  const overlayDefaults = (settingsRow && settingsRow.overlay_defaults && typeof settingsRow.overlay_defaults === 'object') ? settingsRow.overlay_defaults : {};
   const saved = clip.plan && typeof clip.plan === 'object' ? clip.plan : null;
   if (saved) {
     const plan = normalizePlan(saved);
@@ -42,12 +44,11 @@ export async function POST(req) {
       hasSource: Array.isArray(project.source_parts) && project.source_parts.length > 0,
       estimateSeconds: seconds,
       estimateText: formatEstimate(seconds),
+      overlayDefaults,
     });
   }
   const { data: tr } = await sb.from('transcripts').select('words').eq('project_id', project.id).maybeSingle();
   const words = Array.isArray(tr?.words) ? tr.words : [];
-  const { data: settingsRow } = await sb.from('settings').select('overlay_defaults').eq('user_id', ctx.user.id).maybeSingle();
-  const overlayDefaults = (settingsRow && settingsRow.overlay_defaults && typeof settingsRow.overlay_defaults === 'object') ? settingsRow.overlay_defaults : {};
   const fmt = String(body.format || Object.keys(clip.outputs || {})[0] || project.output_formats?.[0] || '9:16');
   const engine = clip.engine === 'remotion' ? 'remotion' : 'ffmpeg';
   const plan = buildInitialPlan({clip, words, projectOptions: project.options || {}, overlayDefaults, format: fmt, engine});
@@ -63,5 +64,6 @@ export async function POST(req) {
     hasSource: Array.isArray(project.source_parts) && project.source_parts.length > 0,
     estimateSeconds: seconds,
     estimateText: formatEstimate(seconds),
+    overlayDefaults,
   });
 }

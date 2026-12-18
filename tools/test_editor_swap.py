@@ -129,6 +129,9 @@ def test_editor_stages_are_wired_into_dispatch():
     assert "stage == 'prepare_clip_raw'" in src
     assert "stage == 'clip_editor_render'" in src
     assert 'make_raw_preview_cut' in src
+    assert "cfg.get('force')" in src
+    assert "cfg.get('clipPlan')" in src
+    assert "saved_plan['rawTrim']" in src
 
 
 def main():
