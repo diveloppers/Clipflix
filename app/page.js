@@ -1869,7 +1869,7 @@ function IdeaVideoCard({ toast, usage, voices, voicesLoading, voicesError, onRet
   const durationValue = lengthKind === 'short' ? shortLen : longLen;
   const animatedAvailable = lengthSec <= 180;
   const effectiveEngine = (animatedAvailable && renderEngine === 'remotion') ? 'remotion' : 'ffmpeg';
-  const storyEstimate = remotionEstimateText({ durationSeconds: lengthSec, clipCount: 1, formats: 1 });
+  const storyEstimateText = remotionEstimateText({ durationSeconds: lengthSec, clipCount: 1, formats: 1 });
 
   return (
     <div>
@@ -1910,7 +1910,7 @@ function IdeaVideoCard({ toast, usage, voices, voicesLoading, voicesError, onRet
           captionSize='large'
           captionFont={captionFont}
           language={language}
-          estimateText={storyEstimate}
+          estimateText={storyEstimateText}
           animatedAvailable={animatedAvailable}
           disabledReason={animatedAvailable ? '' : 'Animated rendering is only available for videos up to 3 minutes. Longer stories use FFmpeg.'}
           showCaptionPreset={captions}

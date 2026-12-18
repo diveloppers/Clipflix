@@ -13,6 +13,7 @@
   "plugins": ["react"],
   "rules": {
     "no-undef": "error",
+    "no-use-before-define": ["error", { "functions": false, "classes": false }],
     "react/jsx-no-undef": "error",
     "react/jsx-uses-vars": "error",
     "react/react-in-jsx-scope": "off"
