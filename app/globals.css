@@ -395,6 +395,42 @@ video.clip-video{width:100%;max-width:320px;border-radius:14px;background:#000;m
 .toolbar .search{flex:1 1 220px;min-width:0}
 .toolbar .filters{display:flex;gap:8px;flex-wrap:wrap}
 
+/* per-clip full-screen editor */
+.editor-shell{position:fixed;inset:0;z-index:1100;background:#08080d;display:flex;flex-direction:column;overflow:hidden}
+.editor-head{display:flex;align-items:center;justify-content:space-between;gap:10px;padding:calc(10px + env(safe-area-inset-top)) 14px 10px;border-bottom:1px solid var(--line);background:rgba(10,10,16,.96);min-width:0}
+.editor-head-title{min-width:0;line-height:1.3}
+.editor-head-title>div:first-child{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.editor-head-actions{display:flex;gap:8px;flex-shrink:0}
+.editor-body{flex:1;min-height:0;display:grid;grid-template-columns:1fr;overflow:auto}
+.editor-left{padding:14px;min-width:0;overflow:auto}
+.editor-right{padding:14px;min-width:0;overflow:auto}
+@media(min-width:960px){.editor-body{grid-template-columns:minmax(340px,42%) minmax(0,58%);overflow:hidden}.editor-left{border-right:1px solid var(--line)}}
+.editor-preview{width:100%;max-width:430px;margin:0 auto;background:#000;border:1px solid var(--line);border-radius:12px;overflow:hidden;display:flex;align-items:center;justify-content:center}
+.editor-empty-preview{display:flex;flex-direction:column;align-items:center;justify-content:center;gap:10px;width:100%;height:100%;padding:20px;background:linear-gradient(180deg,#12121a,#08080d);text-align:center}
+.editor-loading{flex:1;display:flex;align-items:center;justify-content:center;padding:24px;text-align:center}
+.editor-section{background:#101017;border:1px solid var(--line);border-radius:12px;padding:12px;margin-bottom:12px}
+.editor-section .section-title{margin-bottom:8px}
+.editor-nudge{display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap;padding:6px 0}
+.editor-nudge-btns{display:flex;gap:5px;align-items:center;flex-wrap:wrap}
+.editor-nudge-btns input{width:74px;min-height:40px;padding:6px 8px;text-align:center;font-variant-numeric:tabular-nums}
+.editor-timeline{position:relative;padding:2px 0 4px}
+.editor-timeline input[type='range']{position:relative;z-index:2;margin:0}
+.timeline-track{position:relative;height:8px;border-radius:99px;background:#262633;margin:2px 0}
+.timeline-fill{position:absolute;top:0;bottom:0;border-radius:99px;background:var(--accent);box-shadow:0 0 10px var(--accent-glow)}
+.editor-job{margin-top:10px;padding:9px 12px;border-radius:10px;border:1px solid color-mix(in srgb,var(--accent) 30%,var(--line));background:var(--accent-soft);font-size:12px;font-weight:700}
+.editor-lines{display:flex;flex-direction:column;gap:8px;max-height:340px;overflow:auto;padding-right:2px}
+.editor-line{border:1px solid var(--line);border-radius:10px;background:#171721;padding:8px}
+.editor-line-head{display:flex;align-items:center;gap:8px;flex-wrap:wrap;margin-bottom:7px}
+.editor-line-tools{display:flex;gap:4px;margin-left:auto}
+.editor-words{display:flex;flex-wrap:wrap;gap:6px}
+.editor-word{display:flex;align-items:center;gap:2px;border:1px solid #2a2a38;background:#0d0d14;border-radius:8px;padding:2px}
+.editor-word input{width:auto;min-width:54px;max-width:130px;min-height:34px!important;padding:5px 7px!important;border:0!important;background:transparent!important;font-size:13px!important}
+.editor-word-split{width:26px;height:30px;border-radius:6px;background:#232330;color:var(--muted);font-size:14px;line-height:1;cursor:pointer;flex-shrink:0}
+.editor-word-split:hover{background:var(--accent);color:#fff}
+.editor-foot{display:flex;align-items:center;justify-content:space-between;gap:10px;padding:10px 14px calc(10px + env(safe-area-inset-bottom));border-top:1px solid var(--line);background:#0c0c12;flex-wrap:wrap}
+.editor-foot-msg{flex:1;min-width:180px}
+.editor-foot-actions{display:flex;gap:8px;flex-wrap:wrap;justify-content:flex-end}
+
 /* modal/sheet */
 .sheet-backdrop{position:fixed;inset:0;background:rgba(0,0,0,.58);display:flex;align-items:flex-end;justify-content:center;z-index:1000;padding:0}
 @media(min-width:760px){.sheet-backdrop{align-items:center;padding:20px}}

@@ -3,6 +3,7 @@ import {createTikTokStyleCaptions, type TikTokPage, type TikTokToken} from '@rem
 import {interpolate, useCurrentFrame, useVideoConfig} from 'remotion';
 import {captionFontFamily} from '../fonts';
 import {CAPTION_SIZE_PX, getTheme, type CaptionPreset, type CaptionToken, type ClipProps} from '../props';
+import {defaultCaptionY, resolveCaptionLayout, resolveTitleLayout} from '../layout';
 
 const sizeScale = (size: ClipProps['captionSize']): number =>
   ({small: 0.66, medium: 0.82, large: 1, xl: 1.2} as Record<ClipProps['captionSize'], number>)[size] || 1;
@@ -31,9 +32,17 @@ export const CaptionLayer: React.FC<{
   language: ClipProps['language'];
   emojis: Record<string, string>;
   showEmojis: boolean;
-}> = ({captions, preset, captionSize, theme, font, language, emojis, showEmojis}) => {
+  format?: ClipProps['format'];
+  captionPositionY?: number;
+  captionAnchor?: ClipProps['captionAnchor'];
+  cropMode?: 'face' | 'blur';
+  titleEnabled?: boolean;
+  titleText?: string;
+  titlePosition?: ClipProps['titlePosition'];
+  titleStyle?: ClipProps['titleStyle'];
+}> = ({captions, preset, captionSize, theme, font, language, emojis, showEmojis, format = '9:16', captionPositionY, captionAnchor = 'video', cropMode = 'blur', titleEnabled = false, titleText = '', titlePosition = 'top', titleStyle = 'pill'}) => {
   const frame = useCurrentFrame();
-  const {fps, width} = useVideoConfig();
+  const {fps, width, height} = useVideoConfig();
   const pal = getTheme(theme);
   const rtl = language.dir === 'rtl';
   const pages = useMemo(
@@ -52,6 +61,24 @@ export const CaptionLayer: React.FC<{
   const fontSize = Math.round(CAPTION_SIZE_PX[captionSize] * sizeScale(captionSize) * (width < 1100 ? 0.78 : 1));
   const family = captionFontFamily(font, rtl);
   const emoji = showEmojis ? (emojis[String(index)] || emojis[index] || '') : '';
+
+  const yPct = typeof captionPositionY === 'number' ? captionPositionY : defaultCaptionY(format);
+  const capLayout = resolveCaptionLayout({format, canvasW: width, canvasH: height, captionPositionY: yPct, captionAnchor, captionLines: 2, captionFontSize: fontSize, cropMode});
+  let captionTop = capLayout.y;
+  if (titleEnabled && titleText) {
+    const tLayout = resolveTitleLayout({format, canvasW: width, canvasH: height, titlePosition, titleStyle, titleEnabled: true, captionLines: 2, captionFontSize: fontSize, cropMode}, titleText);
+    const gap = Math.round(height * 0.02);
+    const tBottom = tLayout.y + tLayout.h;
+    const cBottom = captionTop + capLayout.blockH;
+    const overlaps = !(tBottom + gap <= captionTop || cBottom + gap <= tLayout.y);
+    if (overlaps) {
+      const sa = capLayout.safeAreas;
+      const downY = tBottom + gap;
+      const upY = tLayout.y - gap - capLayout.blockH;
+      if (downY + capLayout.blockH <= height - sa.bottom) captionTop = downY;
+      else if (upY >= sa.top) captionTop = upY;
+    }
+  }
 
   const textStyle: React.CSSProperties = {
     fontFamily: family,
@@ -95,7 +122,8 @@ export const CaptionLayer: React.FC<{
     <div
       style={{
         position: 'absolute',
-        left: '5%', right: '5%', bottom: '12%',
+        left: '5%', right: '5%',
+        top: captionTop,
         display: 'flex', flexDirection: 'column', alignItems: rtl ? 'flex-end' : 'center',
         direction: rtl ? 'rtl' : 'ltr',
         textAlign: rtl ? 'right' : 'center',

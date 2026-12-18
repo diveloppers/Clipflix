@@ -41,6 +41,11 @@ export const THEMES: Record<ThemeId, Theme> = {
 
 export const CAPTION_SIZE_PX: Record<CaptionSize, number> = {small: 48, medium: 62, large: 78, xl: 96};
 
+export type TitleDuration = 'full' | '3s' | '10s';
+export type TitlePosition = 'top' | 'center' | 'bottom';
+export type TitleStyle = 'pill' | 'banner' | 'plain';
+export type CaptionAnchor = 'video' | 'canvas';
+
 export type ClipProps = {
   format: Format;
   template: TemplateId;
@@ -63,6 +68,11 @@ export type ClipProps = {
   creditLine: string;
   font: FontId;
   progressBar: boolean;
+  titleDuration?: TitleDuration;
+  titlePosition?: TitlePosition;
+  titleStyle?: TitleStyle;
+  captionPositionY?: number;
+  captionAnchor?: CaptionAnchor;
 };
 
 export type StoryScene = {
@@ -122,6 +132,10 @@ export const clipDefaultProps: ClipProps = {
   creditLine: '',
   font: 'anton',
   progressBar: true,
+  titleDuration: 'full',
+  titlePosition: 'top',
+  titleStyle: 'pill',
+  captionAnchor: 'video',
 };
 
 export const storyDefaultProps: StoryProps = {

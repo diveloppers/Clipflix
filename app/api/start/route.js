@@ -203,6 +203,7 @@ async function startRemotionRender({ sb, token, user, projectId, jobId, project,
       sandboxId: sandbox.sandboxId,
       kind,
       specs,
+      editor: rr.editor && typeof rr.editor === 'object' ? rr.editor : null,
       sourceParts: Array.isArray(project.source_parts) ? project.source_parts : [],
       sourceSize: Number(project.source_size) || 0,
       outputBucket: 'clips',
@@ -250,7 +251,7 @@ export async function POST(req) {
   const token = bearer(req);
   if (!token) return Response.json({ error: 'Not signed in' }, { status: 401 });
   const body = await req.json().catch(() => ({}));
-  const { projectId, jobId, stage, clipId } = body || {};
+  const { projectId, jobId, stage, clipId, clipPlan, force } = body || {};
   if (!projectId) return Response.json({ error: 'Missing projectId' }, { status: 400 });
   console.log('[start] request', JSON.stringify({ projectId, jobId: jobId || null, stage: stage || null, at: new Date().toISOString() }));
 
@@ -275,15 +276,23 @@ export async function POST(req) {
   const storyStages = new Set(['story_script','story_images','story_voice','story_render','story_full','story_voice_render']);
   const clipFallbackStage = stage === 'render_clip_fallback';
   const clipRerenderStage = stage === 'rerender_clip_remotion';
+  const clipRawStage = stage === 'prepare_clip_raw';
+  const clipEditorStage = stage === 'clip_editor_render';
   const requestedStage = clipFallbackStage
     ? 'render_clip_fallback'
     : clipRerenderStage
       ? 'rerender_clip_remotion'
-      : (storyStages.has(stage) ? stage : (stage === 'generate' ? 'generate' : (stage === 'fetch' ? 'fetch' : (hasSource ? 'generate' : 'fetch'))));
+      : clipRawStage
+        ? 'prepare_clip_raw'
+        : clipEditorStage
+          ? 'clip_editor_render'
+          : (storyStages.has(stage) ? stage : (stage === 'generate' ? 'generate' : (stage === 'fetch' ? 'fetch' : (hasSource ? 'generate' : 'fetch'))));
   const jobType = requestedStage === 'fetch' ? 'fetch'
     : (storyStages.has(requestedStage) ? 'story'
       : (requestedStage === 'render_clip_fallback' ? 'render_clip_fallback'
-        : (requestedStage === 'rerender_clip_remotion' ? 'rerender_clip_remotion' : 'process_video')));
+        : (requestedStage === 'rerender_clip_remotion' ? 'rerender_clip_remotion'
+          : (requestedStage === 'prepare_clip_raw' ? 'prepare_clip_raw'
+            : (requestedStage === 'clip_editor_render' ? 'clip_editor_render' : 'process_video')))));
 
   // Only one healthy running job per user at a time. Never stop/kill a healthy
   // job just because a request is repeated, a page refreshed, or a double start
@@ -379,7 +388,19 @@ export async function POST(req) {
   if (freshProject) project = freshProject;
   const sourceReady = Array.isArray(project.source_parts) && project.source_parts.length > 0;
 
-  const options = (project && project.options && typeof project.options === 'object') ? project.options : {};
+  const options = (project && project.options && typeof project.options === 'object') ? { ...project.options } : {};
+  // Merge overlay defaults (settings < project options). Pipeline resolves per-format.
+  const settingsOverlayDefaults = (st && st.overlay_defaults && typeof st.overlay_defaults === 'object') ? st.overlay_defaults : {};
+  if (Object.keys(settingsOverlayDefaults).length) {
+    const projOverlayDefaults = (options.overlayDefaults && typeof options.overlayDefaults === 'object') ? options.overlayDefaults : {};
+    options.overlayDefaults = { ...settingsOverlayDefaults, ...projOverlayDefaults,
+      '9:16': { ...(settingsOverlayDefaults['9:16'] || {}), ...(projOverlayDefaults['9:16'] || {}) },
+      '1:1': { ...(settingsOverlayDefaults['1:1'] || {}), ...(projOverlayDefaults['1:1'] || {}) },
+      '4:5': { ...(settingsOverlayDefaults['4:5'] || {}), ...(projOverlayDefaults['4:5'] || {}) },
+      '16:9': { ...(settingsOverlayDefaults['16:9'] || {}), ...(projOverlayDefaults['16:9'] || {}) },
+      title: { ...(settingsOverlayDefaults.title || {}), ...(projOverlayDefaults.title || {}) },
+    };
+  }
   const maxClips = Number(options.maxClips || (st && st.max_clips) || 5);
   const voiceoverOnly = !!(options && options.voiceoverOnly);
 
@@ -429,7 +450,8 @@ export async function POST(req) {
     : requestedStage === 'story_images' ? 'imaging'
     : (requestedStage === 'story_voice' || requestedStage === 'story_voice_render') ? 'voicing'
     : (requestedStage === 'story_render' || requestedStage === 'story_full') ? 'rendering'
-    : (requestedStage === 'render_clip_fallback' || requestedStage === 'rerender_clip_remotion') ? 'rendering'
+    : (requestedStage === 'render_clip_fallback' || requestedStage === 'rerender_clip_remotion'
+        || requestedStage === 'prepare_clip_raw' || requestedStage === 'clip_editor_render') ? 'rendering'
     : 'downloading';
   const initialStage = requestedStage === 'fetch' ? 'Fetching source'
     : requestedStage === 'story_script' ? 'Writing script'
@@ -439,6 +461,8 @@ export async function POST(req) {
     : (requestedStage === 'story_render' || requestedStage === 'story_full') ? 'Rendering story video'
     : requestedStage === 'render_clip_fallback' ? 'Starting FFmpeg fallback'
     : requestedStage === 'rerender_clip_remotion' ? 'Preparing animated clip re-render'
+    : requestedStage === 'prepare_clip_raw' ? 'Preparing editor preview'
+    : requestedStage === 'clip_editor_render' ? 'Regenerating edited clip'
     : 'Starting cloud worker';
   if (jobRowId) {
     await sb.from('jobs').update({ status: 'running', stage: initialStage, progress: 1, type: jobType, error: null }).eq('id', jobRowId);
@@ -560,6 +584,8 @@ export async function POST(req) {
       jobType,
       stage: requestedStage,
       clipId: clipId || '',
+      clipPlan: clipPlan && typeof clipPlan === 'object' ? clipPlan : null,
+      force: force === true,
       aiQuery: project.ai_query || '',
       outputFormats: Array.isArray(project.output_formats) && project.output_formats.length ? project.output_formats : ['9:16'],
     };

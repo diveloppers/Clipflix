@@ -49,6 +49,11 @@ export default function RemotionOptions({
   showPreview = true,
   templateOptions = ANIMATION_TEMPLATES,
   inputName,
+  captionPositionY,
+  captionAnchor = 'video',
+  titleDuration = 'full',
+  titlePosition = 'top',
+  titleStyle = 'pill',
 }) {
   const autoId = useId();
   const radioName = inputName || ('render-engine-' + autoId.replace(/:/g, ''));
@@ -133,6 +138,12 @@ export default function RemotionOptions({
                 hookText='Your hook goes here'
                 showHook
                 showCaptions={showCaptions}
+                format={format}
+                captionPositionY={captionPositionY}
+                captionAnchor={captionAnchor}
+                titleDuration={titleDuration}
+                titlePosition={titlePosition}
+                titleStyle={titleStyle}
               />
             </div>
           )}
