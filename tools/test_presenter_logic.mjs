@@ -7,6 +7,7 @@ import {
 import {
   PRESENTER_POSITIONS,
   PRESENTER_SIZES,
+  alignmentFromCaptionTokens,
   avoidObstacle,
   blinkAmount,
   demoAlignment,
@@ -207,6 +208,19 @@ test('demo alignment is deterministic and drives mouth shapes', () => {
   assert.equal(a.characters.length, 'Hello there!'.length);
   const shape = mouthShapeAt(a, a.startTimes[a.characters.indexOf('e')] + 0.01, {fps: 30, smoothFrames: 1});
   assert.equal(shape, 'wide');
+});
+
+test('narrator alignment from caption tokens is deterministic', () => {
+  const captions = [
+    {text: 'Hello', startMs: 0, endMs: 400},
+    {text: ' world', startMs: 400, endMs: 900},
+  ];
+  const a = alignmentFromCaptionTokens(captions);
+  const b = alignmentFromCaptionTokens(captions);
+  assert.deepEqual(a, b);
+  assert.equal(a.characters.length, 'Hello world'.length);
+  assert.ok(Math.abs(a.startTimes[0]) < 1e-9);
+  assert.ok(a.endTimes[a.endTimes.length - 1] <= 0.9 + 1e-9);
 });
 
 console.log(`\n${passed} presenter logic tests passed`);

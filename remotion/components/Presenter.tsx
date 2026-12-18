@@ -3,6 +3,7 @@ import {Audio, Img, useCurrentFrame, useVideoConfig} from 'remotion';
 import {useAudioData, visualizeAudio} from '@remotion/media-utils';
 import {
   PRESENTER_COLORS,
+  alignmentFromCaptionTokens,
   blinkAmount,
   demoAlignment,
   idleMotion,
@@ -11,7 +12,7 @@ import {
   presenterRect,
 } from '../../lib/presenter.mjs';
 import {safeAreas} from '../layout';
-import type {Format, MouthShape, PresenterConfig} from '../props';
+import type {CaptionToken, Format, MouthShape, PresenterConfig} from '../props';
 import {CHARACTER_COMPONENTS, type PresenterColors, type PresenterMotion} from './presenters/Characters';
 
 const seedFor = (value: string) => Array.from(String(value || 'presenter')).reduce((n, ch) => (n * 31 + ch.charCodeAt(0)) >>> 0, 7);
@@ -94,12 +95,14 @@ const LoudnessMouth: React.FC<{src: string; children: (mouth: MouthShape, level:
   return <>{children(mouthShapeFromLoudness(level), level)}</>;
 };
 
-export const Presenter: React.FC<{presenter?: PresenterConfig | null; demo?: boolean; format?: Format; narrationUrl?: string}> = ({presenter, demo = false, format = '9:16', narrationUrl = ''}) => {
+export const Presenter: React.FC<{presenter?: PresenterConfig | null; demo?: boolean; format?: Format; narrationUrl?: string; captions?: CaptionToken[]}> = ({presenter, demo = false, format = '9:16', narrationUrl = '', captions = []}) => {
   const frame = useCurrentFrame();
   const {fps, width, height} = useVideoConfig();
   if (!presenter || !presenter.enabled) return null;
   const audioUrl = String(presenter.voice?.audioUrl || '');
-  const alignment = presenter.voice?.alignment || (demo ? demoAlignment(presenter.script || 'Hi! I explain this clip in a few words.') : null);
+  const alignment = presenter.voice?.alignment
+    || (demo ? demoAlignment(presenter.script || 'Hi! I explain this clip in a few words.') : null)
+    || (presenter.mode === 'narrator' ? alignmentFromCaptionTokens(captions) : null);
   const audio = audioUrl ? <Audio src={audioUrl} /> : null;
 
   if (alignment) {

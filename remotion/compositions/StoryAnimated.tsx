@@ -126,7 +126,7 @@ export const StoryAnimated: React.FC<StoryProps> = (props) => {
           presenter={props.presenter}
         />
       )}
-      <Presenter presenter={props.presenter} format={props.format} narrationUrl={props.scenes.find((s) => s.narrationUrl)?.narrationUrl || ''} />
+      <Presenter presenter={props.presenter} format={props.format} narrationUrl={props.scenes.find((s) => s.narrationUrl)?.narrationUrl || ''} captions={props.captions} />
       {props.introTitle && (
         <AbsoluteFill
           dir={rtl ? 'rtl' : 'ltr'}

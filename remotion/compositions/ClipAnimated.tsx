@@ -56,7 +56,7 @@ export const ClipAnimated: React.FC<ClipProps> = (props) => {
           cropMode={cropMode}
           presenter={presenter}
         />
-        <Presenter presenter={presenter} format={props.format} />
+        <Presenter presenter={presenter} format={props.format} captions={props.captions} />
         <CaptionLayer
           captions={props.captions}
           preset={props.captionPreset}
