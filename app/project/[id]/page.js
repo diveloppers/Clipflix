@@ -550,6 +550,49 @@ export default function ProjectPage() {
     return startStage(stage);
   }
 
+  async function reuploadSourceFile(file) {
+    if (!project || !file) return;
+    setBusy(true); setErr('');
+    try {
+      const { data: { session } } = await supabase.auth.getSession();
+      if (!session?.user?.id) throw new Error('Not signed in.');
+      const uid = session.user.id;
+      const bucket = 'sources';
+      const CHUNK = 64 * 1024 * 1024;
+      const total = file.size || 0;
+      const parts = [];
+      let offset = 0;
+      let index = 0;
+      while (offset < total) {
+        const end = Math.min(offset + CHUNK, total);
+        const blob = file.slice(offset, end);
+        const partPath = `${uid}/${project.id}/source_${String(index).padStart(4, '0')}.part`;
+        const { error: upErr } = await supabase.storage.from(bucket).upload(partPath, blob, {
+          upsert: true,
+          contentType: 'application/octet-stream',
+        });
+        if (upErr) throw new Error('Upload failed: ' + (upErr.message || String(upErr)));
+        parts.push({ path: partPath, size: end - offset });
+        offset = end;
+        index += 1;
+      }
+      if (!parts.length) throw new Error('Selected file is empty.');
+      const { error: uErr } = await supabase.from('projects').update({
+        source_parts: parts,
+        source_size: total,
+        source_blob_url: null,
+        status: 'fetched',
+        error: null,
+      }).eq('id', project.id);
+      if (uErr) throw new Error(uErr.message || 'Could not save uploaded source.');
+      showToast('Source video uploaded. You can generate clips now.');
+      await load();
+    } catch (e) {
+      setErr((e && e.message) || String(e));
+    }
+    setBusy(false);
+  }
+
   async function doDeleteProject() {
     if (!project) return;
     setBusy(true); setErr(''); setDeleteError('');
@@ -622,6 +665,7 @@ export default function ProjectPage() {
   const isFetched = project?.status === 'fetched';
   const hasSourceParts = Array.isArray(project?.source_parts) && project.source_parts.length > 0;
   const isLegacySource = !hasSourceParts && !!project?.source_blob_url;
+  const missingSource = !hasSourceParts && project?.source_type !== 'idea';
   const resolution = (project?.source_width && project?.source_height) ? `${project.source_width}x${project.source_height}` : '';
   const chips = ['Funny moments', 'Key lessons', 'Emotional stories', 'Controversial takes', 'Best quotes', 'Beginner tips'];
   const formatOptions = [['9:16','9:16 Vertical'],['1:1','1:1 Square'],['4:5','4:5 Portrait'],['16:9','16:9 Landscape']];
@@ -710,10 +754,48 @@ export default function ProjectPage() {
                 </div>
               )}
               {err && <div className='err'><div>{friendlyErr(err)}</div><details style={{ marginTop: 6 }}><summary style={{ cursor: 'pointer', color: '#cfcfd6' }}>Show details</summary><div style={{ whiteSpace: 'pre-wrap', marginTop: 6, fontSize: 12, opacity: 0.9, wordBreak: 'break-word' }}>{String(err)}</div></details></div>}
+              {missingSource && !isLegacySource && project.source_type !== 'idea' && (project.status === 'failed' || project.status === 'done' || project.status === 'fetched' || stuck) && (
+                <div className='warn' style={{ marginTop: 10 }}>
+                  <div style={{ fontWeight: 700 }}>No uploaded source found. Please upload the video again.</div>
+                  <div className='tiny' style={{ marginTop: 4 }}>Your clips and settings are kept. Upload the same or a new video to this project to generate new clips.</div>
+                </div>
+              )}
               <div style={{ marginTop: 12, display: 'flex', gap: 8, flexWrap: 'wrap' }}>
-                {(project.status === 'failed' || stuck) && !isLegacySource && <button className='btn small' onClick={retry} disabled={busy}>{busy ? 'Working...' : (((job && job.type === 'story') || ['scripting','storyboard_ready','imaging','voicing'].includes(project.status) || project?.options?.outputType === 'story') ? 'Retry' : (((job && job.type === 'fetch') || (!hasSourceParts && project.source_type !== 'idea')) ? 'Retry fetch' : 'Retry'))}</button>}
+                {(project.status === 'failed' || stuck) && !isLegacySource && !missingSource && <button className='btn small' onClick={retry} disabled={busy}>{busy ? 'Working...' : (((job && job.type === 'story') || ['scripting','storyboard_ready','imaging','voicing'].includes(project.status) || project?.options?.outputType === 'story') ? 'Retry' : (((job && job.type === 'fetch') || (!hasSourceParts && project.source_type !== 'idea')) ? 'Retry fetch' : 'Retry'))}</button>}
+                {missingSource && !isLegacySource && project.source_type !== 'idea' && (
+                  <label className={'btn small' + (busy ? ' disabled' : '')} style={{ cursor: busy ? 'default' : 'pointer' }}>
+                    {busy ? 'Uploading…' : 'Upload the video again'}
+                    <input
+                      type='file'
+                      accept='video/*'
+                      style={{ display: 'none' }}
+                      disabled={busy}
+                      onChange={async (e) => {
+                        const f = e.target.files && e.target.files[0];
+                        e.target.value = '';
+                        if (f) await reuploadSourceFile(f);
+                      }}
+                    />
+                  </label>
+                )}
                 {isLegacySource && <div className='warn' style={{ marginTop: 4 }}>This old source was stored in the suspended Blob store, please upload it again.</div>}
-                {project.status === 'failed' && !isLegacySource && project.source_type === 'youtube' && (
+                {isLegacySource && (
+                  <label className={'btn small' + (busy ? ' disabled' : '')} style={{ cursor: busy ? 'default' : 'pointer' }}>
+                    {busy ? 'Uploading…' : 'Upload the video again'}
+                    <input
+                      type='file'
+                      accept='video/*'
+                      style={{ display: 'none' }}
+                      disabled={busy}
+                      onChange={async (e) => {
+                        const f = e.target.files && e.target.files[0];
+                        e.target.value = '';
+                        if (f) await reuploadSourceFile(f);
+                      }}
+                    />
+                  </label>
+                )}
+                {project.status === 'failed' && !isLegacySource && !missingSource && project.source_type === 'youtube' && (
                   <span className='tiny' style={{ alignSelf: 'center' }}>Tip: use “Download on my phone” from the New project screen.</span>
                 )}
                 {hasSourceParts && <button className='btn ghost small' onClick={() => { setFreeResult(null); setFreeError(''); setConfirmAction('free_space'); }} disabled={busy}>Free space</button>}
