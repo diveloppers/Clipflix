@@ -2,6 +2,7 @@ import React, {useMemo} from 'react';
 import {AbsoluteFill, Audio, Img, interpolate, Sequence, useCurrentFrame, useVideoConfig} from 'remotion';
 import {CaptionLayer} from '../components/CaptionLayer';
 import {CreditLine, ProgressBar} from '../components/Overlays';
+import {Presenter} from '../components/Presenter';
 import {captionFontFamily, FontLoader} from '../fonts';
 import {CAPTION_SIZE_PX, getTheme, type KenBurns, type StoryProps} from '../props';
 
@@ -105,8 +106,11 @@ export const StoryAnimated: React.FC<StoryProps> = (props) => {
           language={props.language}
           emojis={{}}
           showEmojis={false}
+          format={props.format}
+          presenter={props.presenter}
         />
       )}
+      <Presenter presenter={props.presenter} format={props.format} narrationUrl={props.scenes.find((s) => s.narrationUrl)?.narrationUrl || ''} />
       {props.introTitle && (
         <AbsoluteFill
           dir={rtl ? 'rtl' : 'ltr'}

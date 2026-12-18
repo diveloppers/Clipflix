@@ -2,10 +2,12 @@ import React from 'react';
 import {AbsoluteFill} from 'remotion';
 import {CaptionLayer} from '../components/CaptionLayer';
 import {CreditLine, HookTitle, LowerThird, ProgressBar} from '../components/Overlays';
+import {Presenter} from '../components/Presenter';
 import {SmartVideo} from '../components/SmartVideo';
 import {FontLoader} from '../fonts';
 import {getTheme, type ClipProps} from '../props';
 import {defaultCaptionY} from '../layout';
+import {volumeAtTime} from '../../lib/presenter.mjs';
 
 export const ClipAnimated: React.FC<ClipProps> = (props) => {
   const pal = getTheme(props.theme);
@@ -16,6 +18,11 @@ export const ClipAnimated: React.FC<ClipProps> = (props) => {
   const titlePosition = props.titlePosition || 'top';
   const titleStyle = props.titleStyle || 'pill';
   const titleDuration = props.titleDuration || 'full';
+  const presenter = props.presenter;
+  const duck = presenter?.enabled ? presenter.duck : null;
+  const volume = duck && Array.isArray(duck.windows) && duck.windows.length
+    ? (frame: number) => volumeAtTime(duck.windows, frame / 30, {duckVolume: duck.volume, muteDuringSpeech: duck.muteDuringSpeech})
+    : 1;
   return (
     <FontLoader font={props.font} rtl={rtl}>
       <AbsoluteFill style={{background: pal.bg}}>
@@ -24,6 +31,7 @@ export const ClipAnimated: React.FC<ClipProps> = (props) => {
           trimBefore={Math.round(props.clipStart * 30)}
           durationInFrames={props.durationInFrames}
           crop={props.crop}
+          volume={volume}
         />
         <AbsoluteFill
           style={{
@@ -43,7 +51,9 @@ export const ClipAnimated: React.FC<ClipProps> = (props) => {
           captionPositionY={captionPositionY}
           captionAnchor={captionAnchor}
           cropMode={cropMode}
+          presenter={presenter}
         />
+        <Presenter presenter={presenter} format={props.format} />
         <CaptionLayer
           captions={props.captions}
           preset={props.captionPreset}
@@ -61,6 +71,7 @@ export const ClipAnimated: React.FC<ClipProps> = (props) => {
           titleText={props.hookText}
           titlePosition={titlePosition}
           titleStyle={titleStyle}
+          presenter={presenter}
         />
         <LowerThird name={props.lowerThird} theme={props.theme} font={props.font} />
         <CreditLine text={props.creditLine} theme={props.theme} />

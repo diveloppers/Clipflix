@@ -2,8 +2,9 @@ import React, {useMemo} from 'react';
 import {createTikTokStyleCaptions, type TikTokPage, type TikTokToken} from '@remotion/captions';
 import {interpolate, useCurrentFrame, useVideoConfig} from 'remotion';
 import {captionFontFamily} from '../fonts';
-import {CAPTION_SIZE_PX, getTheme, type CaptionPreset, type CaptionToken, type ClipProps} from '../props';
+import {CAPTION_SIZE_PX, getTheme, type CaptionPreset, type CaptionToken, type ClipProps, type PresenterConfig} from '../props';
 import {defaultCaptionY, resolveCaptionLayout, resolveTitleLayout} from '../layout';
+import {avoidObstacle, presenterRect} from '../../lib/presenter.mjs';
 
 const sizeScale = (size: ClipProps['captionSize']): number =>
   ({small: 0.66, medium: 0.82, large: 1, xl: 1.2} as Record<ClipProps['captionSize'], number>)[size] || 1;
@@ -40,7 +41,8 @@ export const CaptionLayer: React.FC<{
   titleText?: string;
   titlePosition?: ClipProps['titlePosition'];
   titleStyle?: ClipProps['titleStyle'];
-}> = ({captions, preset, captionSize, theme, font, language, emojis, showEmojis, format = '9:16', captionPositionY, captionAnchor = 'video', cropMode = 'blur', titleEnabled = false, titleText = '', titlePosition = 'top', titleStyle = 'pill'}) => {
+  presenter?: PresenterConfig;
+}> = ({captions, preset, captionSize, theme, font, language, emojis, showEmojis, format = '9:16', captionPositionY, captionAnchor = 'video', cropMode = 'blur', titleEnabled = false, titleText = '', titlePosition = 'top', titleStyle = 'pill', presenter}) => {
   const frame = useCurrentFrame();
   const {fps, width, height} = useVideoConfig();
   const pal = getTheme(theme);
@@ -78,6 +80,17 @@ export const CaptionLayer: React.FC<{
       if (downY + capLayout.blockH <= height - sa.bottom) captionTop = downY;
       else if (upY >= sa.top) captionTop = upY;
     }
+  }
+
+  if (presenter?.enabled) {
+    const sa = capLayout.safeAreas;
+    const pr = presenterRect({canvasW: width, canvasH: height, position: presenter.position, size: presenter.size, safeAreas: sa});
+    const moved = avoidObstacle(
+      {x: width * 0.05, y: captionTop, w: width * 0.9, h: capLayout.blockH, right: width * 0.95, bottom: captionTop + capLayout.blockH},
+      pr,
+      {canvasH: height, safeTop: sa.top, safeBottom: sa.bottom, gap: Math.round(height * 0.015)},
+    );
+    captionTop = moved.y;
   }
 
   const textStyle: React.CSSProperties = {

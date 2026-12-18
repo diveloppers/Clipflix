@@ -217,6 +217,7 @@ async function startRemotionRender({ sb, token, user, projectId, jobId, project,
       { path: 'remotionRenderScript.mjs', content: fs.readFileSync(path.join(cwd, 'lib', 'remotionRenderScript.mjs')) },
       { path: 'remotionSchema.mjs', content: fs.readFileSync(path.join(cwd, 'lib', 'remotionSchema.mjs')) },
       { path: 'remotionOptions.mjs', content: fs.readFileSync(path.join(cwd, 'lib', 'remotionOptions.mjs')) },
+      { path: 'presenter.mjs', content: fs.readFileSync(path.join(cwd, 'lib', 'presenter.mjs')) },
       { path: 'render-job.json', content: Buffer.from(JSON.stringify(renderJob)) },
       ...collectZodFiles(cwd),
     ];

@@ -7,6 +7,7 @@ const nextConfig = {
       './lib/remotionRenderScript.mjs',
       './lib/remotionSchema.mjs',
       './lib/remotionOptions.mjs',
+      './lib/presenter.mjs',
       './node_modules/zod/**/*',
     ],
     '/api/remotion/self-test': [
