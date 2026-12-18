@@ -6574,8 +6574,12 @@ def build_remotion_clip_props(cs, ce, fmt, options, language, caption_language, 
         'captionAnchor': overlay['caption']['anchor'],
     }
 
-def start_remotion_render(kind, specs, estimate_seconds):
-    """Create and start a separate detached render_remotion sandbox job."""
+def start_remotion_render(kind, specs, estimate_seconds, editor=None):
+    """Create and start a separate detached render_remotion sandbox job.
+
+    `editor` carries the atomic-swap metadata when this is a per-clip editor
+    regeneration, so the animated renderer keeps the old file until success.
+    """
     try:
         job_rows = insert('jobs', {'project_id': cfg['projectId'], 'type': 'render_remotion', 'status': 'queued', 'progress': 0, 'stage': 'Queued animated render'})
         new_job = (job_rows[0] if isinstance(job_rows, list) and job_rows else None) or {}
@@ -6593,6 +6597,8 @@ def start_remotion_render(kind, specs, estimate_seconds):
                 cur = dict(proj_rows[0].get('options') or {})
             cur_error = proj_rows[0].get('error') or None
         cur['remotionRender'] = {'kind': kind, 'jobId': new_job_id, 'specs': specs, 'estimateSeconds': int(estimate_seconds)}
+        if editor:
+            cur['remotionRender']['editor'] = editor
         patch('projects', 'id=eq.' + cfg['projectId'], {'options': cur, 'status': 'rendering', 'error': cur_error})
     except Exception as e:
         log('failed to save remotion handoff: ' + safe_msg(e))
@@ -7581,6 +7587,8 @@ def generate_main():
                             for w in (cw_caps or cw)
                         ],
                     })
+                # New clips always get a clean editor preview cut, regardless of engine.
+                ensure_raw_cut_for_clip(c['id'], work_source, cs, ce, fatal=False)
                 try:
                     breakdown = dict(c.get('breakdown') or {})
                     rmeta = dict(breakdown.get('remotion') or {})
@@ -7745,7 +7753,10 @@ def generate_main():
                 TIMINGS.setdefault('renders', []).append({'clip': i + 1, 'render_ms': render_ms_total, 'upload_ms': upload_ms_total})
             push_timings()
 
+            raw_path = ensure_raw_cut_for_clip(c['id'], work_source, cs, ce, fatal=False)
             patch_body = {'status': 'ready', 'output_path': primary_path, 'outputs': outputs}
+            if raw_path:
+                patch_body['raw_path'] = raw_path
             if thumb_path:
                 patch_body['thumbnail_path'] = thumb_path
                 thumb_public = cfg['supabaseUrl'].rstrip('/') + '/storage/v1/object/public/clips/' + thumb_path
@@ -10385,6 +10396,15 @@ def render_fallback_main():
                         patch_body['thumbnail_url'] = storage_public_url(tp, bucket=BUCKET)
                 except Exception as te:
                     log('fallback thumbnail failed (non-fatal): ' + safe_msg(te))
+            if not clip.get('raw_path'):
+                try:
+                    fb_cs = float(clip.get('start_seconds') or 0)
+                    fb_ce = float(clip.get('end_seconds') or fb_cs + 5)
+                    fb_raw = ensure_raw_cut_for_clip(cid, source_file, fb_cs, fb_ce, fatal=False)
+                    if fb_raw:
+                        patch_body['raw_path'] = fb_raw
+                except Exception as fe:
+                    log('fallback editor preview failed (non-fatal): ' + safe_msg(fe))
             mark_clip_ready(cid, patch_body)
         except Exception as e:
             em = safe_msg(e)[:600]
@@ -10417,6 +10437,310 @@ def render_fallback_main():
         cleanup_source_parts()
 
 
+def _output_ref_path(ref):
+    """First storage path inside an output ref (single file or split parts)."""
+    paths = _output_ref_paths(ref)
+    return paths[0] if paths else None
+
+
+def _output_ref_paths(ref):
+    """Every storage path inside an output ref, including all split parts."""
+    if not isinstance(ref, dict):
+        return []
+    if ref.get('path'):
+        return [str(ref.get('path'))]
+    parts = ref.get('parts') if isinstance(ref.get('parts'), list) else []
+    out = []
+    for part in parts:
+        p = str(part.get('path') if isinstance(part, dict) else part)
+        if p:
+            out.append(p)
+    return out
+
+
+def collect_clip_output_paths(clip):
+    """All storage paths currently referenced by a clip row."""
+    clip = clip if isinstance(clip, dict) else {}
+    out = set()
+    outputs = clip.get('outputs') if isinstance(clip.get('outputs'), dict) else {}
+    for ref in outputs.values():
+        for p in _output_ref_paths(ref):
+            out.add(p)
+    for key in ('output_path', 'storage_path', 'thumbnail_path'):
+        p = clip.get(key)
+        if p and isinstance(p, str):
+            out.add(p)
+    return sorted(out)
+
+
+def make_raw_preview_cut(source_path, start, end, out_path='clip_editor_raw.mp4', max_dim=540):
+    """Clean, low-resolution cut without overlays for the Remotion editor preview."""
+    if not source_path or not os.path.exists(source_path):
+        raise RuntimeError('The source video is missing. Upload the source again to prepare the editor preview.')
+    cs = max(0.0, float(start or 0))
+    ce = max(cs + 0.1, float(end or cs + 0.1))
+    info = probe_video(source_path)
+    sw = int(info.get('width') or 0)
+    sh = int(info.get('height') or 0)
+    dim = int(max_dim or 540)
+    scale = f'scale=-2:{dim}' if (sw >= sh or not sw) else f'scale={dim}:-2'
+    cmd = [
+        ffmpeg_bin(), '-y', '-ss', f'{cs:.3f}', '-t', f'{ce - cs:.3f}', '-i', str(source_path),
+        '-vf', scale,
+        '-c:v', 'libx264', '-preset', 'veryfast', '-crf', '28',
+        '-pix_fmt', 'yuv420p',
+        '-c:a', 'aac', '-b:a', '96k', '-ac', '2',
+        '-max_muxing_queue_size', '1024',
+        '-movflags', '+faststart', str(out_path),
+    ]
+    code, out, err = run_cmd(cmd, capture=True)
+    if code != 0 or not os.path.exists(out_path) or os.path.getsize(out_path) <= 0:
+        raise RuntimeError('Could not create the editor preview cut: ' + safe_msg((err or out)[-400:]))
+    return out_path
+
+
+def editor_raw_storage_path(clip_id):
+    return f"{cfg.get('userId', '')}/{cfg.get('projectId', '')}/raw/clip_{clip_id}.mp4"
+
+
+def ensure_raw_cut_for_clip(clip_id, source_path, start, end, fatal=False):
+    """Create + upload the ~540p clean cut. Non-fatal by default (never blocks render)."""
+    clip_id = str(clip_id or '')
+    if not clip_id:
+        if fatal:
+            raise RuntimeError('Missing clip id for editor preview.')
+        return None
+    path = editor_raw_storage_path(clip_id)
+    local = f'editor_raw_{clip_id}.mp4'
+    try:
+        make_raw_preview_cut(source_path, start, end, local)
+        dur = get_duration(local) or max(0.1, float(end) - float(start))
+        upload_output_ref(local, path, dur)
+        patch('clips', 'id=eq.' + clip_id, {'raw_path': path})
+        return path
+    except Exception as e:
+        msg = 'Editor preview cut could not be prepared: ' + safe_msg(e)
+        if fatal:
+            raise RuntimeError(msg)
+        log(msg + ' (non-fatal)')
+        return None
+    finally:
+        try:
+            if os.path.exists(local):
+                os.remove(local)
+        except Exception:
+            pass
+
+
+def swap_clip_outputs(clip_id, new_outputs, new_primary_path, render_version, edited_at, old_clip=None):
+    """Atomically point the clip at the new outputs, then delete stale files.
+
+    The DB row update is one PATCH, so readers never see a half-swapped clip.
+    Old storage files are removed only after a verified follow-up read shows
+    they are no longer referenced, and deletion failures never block success.
+    """
+    clip_id = str(clip_id or '')
+    if not clip_id:
+        raise RuntimeError('Missing clip id for output swap.')
+    if not old_clip:
+        rows = rest('clips?id=eq.' + clip_id + '&select=*&limit=1', 'GET') or []
+        old_clip = rows[0] if isinstance(rows, list) and rows else {}
+    old_paths = collect_clip_output_paths(old_clip)
+    body = {
+        'outputs': new_outputs,
+        'output_path': new_primary_path,
+        'render_version': int(render_version),
+        'edited_at': edited_at,
+        'status': 'ready',
+        'error': None,
+    }
+    patch('clips', 'id=eq.' + clip_id, body)
+    # Verify the swap actually landed before touching any old file.
+    stale = []
+    try:
+        rows = rest('clips?id=eq.' + clip_id + '&select=outputs,output_path,storage_path,thumbnail_path&limit=1', 'GET') or []
+        fresh = rows[0] if isinstance(rows, list) and rows else {}
+        active = set(collect_clip_output_paths(fresh))
+        stale = [p for p in old_paths if p not in active]
+    except Exception as e:
+        log('swap verification read failed (old files kept): ' + safe_msg(e))
+        stale = []
+    if stale:
+        try:
+            res = storage_remove_verified(stale, bucket=BUCKET)
+            if not res.get('ok'):
+                log('best-effort old-file cleanup left ' + str(len(res.get('failed') or [])) + ' file(s)')
+        except Exception as e:
+            log('best-effort old-file cleanup failed: ' + safe_msg(e))
+    return {'ok': True, 'removed': stale, 'render_version': int(render_version)}
+
+
+def prepare_clip_raw_main():
+    """Stage: create the clean editor preview cut for an existing clip."""
+    clip_id = str(cfg.get('clipId') or '')
+    if not clip_id:
+        raise RuntimeError('Missing clip id for editor preview.')
+    rows = rest('clips?id=eq.' + clip_id + '&select=*&limit=1', 'GET') or []
+    clip = rows[0] if isinstance(rows, list) and rows else {}
+    if not clip:
+        raise RuntimeError('Clip not found.')
+    path = clip.get('raw_path') or ''
+    if path:
+        patch('jobs', 'id=eq.' + str(cfg.get('jobId')), {'status': 'done', 'progress': 100, 'stage': 'Editor preview ready', 'raw_path': path})
+        patch('projects', 'id=eq.' + cfg['projectId'], {'status': 'done'})
+        return
+    plan = clip.get('plan') if isinstance(clip.get('plan'), dict) else {}
+    trim = plan.get('trim') if isinstance(plan.get('trim'), dict) else {}
+    cs = float(trim.get('start', clip.get('start_seconds') or 0))
+    ce = float(trim.get('end', clip.get('end_seconds') or cs + 5))
+    step(10, 'Downloading stored source', 'downloading')
+    source_file = download_source_to_local(source_ref(), 'source.mp4')
+    if not source_file or not os.path.exists(source_file):
+        raise RuntimeError('The source video is missing. Upload the video again to prepare the editor preview.')
+    step(60, 'Preparing clean low-resolution cut', 'rendering')
+    path = ensure_raw_cut_for_clip(clip_id, source_file, cs, ce, fatal=True)
+    step(100, 'Editor preview ready', 'done')
+    patch('jobs', 'id=eq.' + str(cfg.get('jobId')), {'status': 'done', 'progress': 100, 'stage': 'Editor preview ready', 'raw_path': path})
+    patch('projects', 'id=eq.' + cfg['projectId'], {'status': 'done'})
+
+
+def _editor_plan_from_cfg(clip):
+    plan = cfg.get('clipPlan') if isinstance(cfg.get('clipPlan'), dict) else None
+    if not plan:
+        plan = clip.get('plan') if isinstance(clip.get('plan'), dict) else None
+    if not plan:
+        raise RuntimeError('No saved editor plan was found for this clip.')
+    return plan
+
+
+def clip_editor_render_main():
+    """Stage: regenerate one clip from its full editor plan with an atomic swap."""
+    clip_id = str(cfg.get('clipId') or '')
+    if not clip_id:
+        raise RuntimeError('Missing clip id for editor render.')
+    rows = rest('clips?id=eq.' + clip_id + '&select=*&limit=1', 'GET') or []
+    clip = rows[0] if isinstance(rows, list) and rows else {}
+    if not clip:
+        raise RuntimeError('Clip not found.')
+    plan = _editor_plan_from_cfg(clip)
+    trim = plan.get('trim') if isinstance(plan.get('trim'), dict) else {}
+    cs = max(0.0, float(trim.get('start') or 0))
+    ce = max(cs + 0.1, float(trim.get('end') or cs + 0.1))
+    engine = 'remotion' if str(plan.get('engine')) == 'remotion' else 'ffmpeg'
+    fmt = str(plan.get('format') or '9:16')
+    if fmt not in FORMAT_SPECS:
+        fmt = '9:16'
+    title = plan.get('title') if isinstance(plan.get('title'), dict) else {}
+    caps = plan.get('captions') if isinstance(plan.get('captions'), dict) else {}
+    title_text = str(title.get('text') or '')[:300]
+    words = []
+    for w in (plan.get('words') or []):
+        if not isinstance(w, dict):
+            continue
+        try:
+            words.append({'w': str(w.get('w', w.get('word', '')) or ''),
+                          's': float(w.get('s', 0)), 'e': float(w.get('e', 0))})
+        except Exception:
+            continue
+    # Clip words to the trimmed range; timing stays relative to the source.
+    words = [w for w in words if float(w.get('e', 0)) >= cs - 0.05 and float(w.get('s', 0)) <= ce + 0.05]
+
+    proj_rows = rest('projects?id=eq.' + cfg['projectId'] + '&select=*&limit=1', 'GET') or []
+    project = proj_rows[0] if isinstance(proj_rows, list) and proj_rows else {}
+    options = dict(project.get('options') or {}) if isinstance(project.get('options'), dict) else {}
+    options.update({
+        'hookOverlay': title.get('enabled') is not False,
+        'titleText': title_text,
+        'titleDuration': str(title.get('duration') or 'full'),
+        'titlePosition': str(title.get('position') or 'top'),
+        'titleStyle': str(title.get('style') or 'pill'),
+        'captionPositionY': float(caps.get('positionY') or DEFAULT_CAPTION_Y.get(fmt, 66)),
+        'captionAnchor': 'canvas' if caps.get('anchor') == 'canvas' else 'video',
+        'captionPreset': str(caps.get('preset') or 'pop'),
+        'captionSize': str(caps.get('size') or 'large'),
+        'captionFont': str(caps.get('font') or 'anton'),
+        'captionLanguage': str(caps.get('language') or 'original'),
+        'template': str(plan.get('template') or options.get('template') or 'clip_modern'),
+        'theme': str(plan.get('theme') or options.get('theme') or 'viral'),
+        'captions': True,
+    })
+    tr_rows = rest('transcripts?project_id=eq.' + cfg['projectId'] + '&select=language&limit=1', 'GET') or []
+    language = (tr_rows[0].get('language') if isinstance(tr_rows, list) and tr_rows else None) or options.get('language') or 'auto'
+    caption_language = str(caps.get('language') or 'original')
+
+    step(8, 'Downloading stored source', 'downloading')
+    source_file = download_source_to_local(source_ref(), 'source.mp4')
+    if not source_file or not os.path.exists(source_file):
+        raise RuntimeError('The source video is missing. Upload the video again before regenerating this clip.')
+
+    # Always keep a clean editor preview available.
+    ensure_raw_cut_for_clip(clip_id, source_file, cs, ce, fatal=False)
+
+    if engine == 'remotion':
+        choice = {
+            'template': options.get('template'),
+            'captionPreset': options.get('captionPreset'),
+            'theme': options.get('theme'),
+            'hook': title_text,
+            'emojis': {},
+        }
+        props = build_remotion_clip_props(cs, ce, fmt, options, language, caption_language, words, words, source_file, choice)
+        props['sourceUrl'] = 'source.mp4'
+        props['hookText'] = title_text
+        props['showHook'] = title.get('enabled') is not False and bool(title_text)
+        props['durationInFrames'] = max(1, min(5400, int(round((ce - cs) * 30))))
+        specs = [{'clipId': clip_id, 'index': 0, 'format': fmt, 'props': props, 'fallbackWords': words}]
+        version = int(clip.get('render_version') or 1) + 1
+        editor = {
+            'clipId': clip_id,
+            'renderVersion': version,
+            'editedAt': datetime.utcnow().isoformat() + 'Z',
+            'previousOutputs': clip.get('outputs') if isinstance(clip.get('outputs'), dict) else {},
+            'previousPrimaryPath': clip.get('output_path') or '',
+        }
+        estimate = int(25 + (props['durationInFrames'] / 30.0) * 1.2)
+        step(95, 'Handing off animated clip render', 'rendering')
+        start_remotion_render('clips', specs, estimate, editor=editor)
+        return
+
+    # Fast engine: render locally, upload to new paths, then one atomic DB swap.
+    step(30, 'Rendering edited clip', 'rendering')
+    if options.get('captions') is False:
+        subs_ok = False
+    else:
+        subs_ok, _ = verify_subtitles()
+    out = f'edited_clip_{clip_id}_{fmt.replace(":", "x")}.mp4'
+    try:
+        render_clip(source_file, cs, ce, words, title_text, options, out, 0, subs_ok,
+                    fmt=fmt, caption_words=words)
+    except Exception as e:
+        if not subs_ok:
+            raise
+        warn = 'Edited captions failed; retrying without captions: ' + safe_msg(e)[:300]
+        log(warn)
+        try: os.remove(out)
+        except Exception: pass
+        render_clip(source_file, cs, ce, words, title_text, options, out, 0, False,
+                    fmt=fmt, caption_words=words)
+    dur = get_duration(out) or (ce - cs)
+    version = int(clip.get('render_version') or 1) + 1
+    stamp = str(int(time.time() * 1000))
+    new_path = f"{cfg.get('userId', '')}/{cfg.get('projectId', '')}/clip_{clip_id}_v{version}_{stamp}_{fmt.replace(':', 'x')}.mp4"
+    step(85, 'Uploading edited clip', 'rendering')
+    ref = prepare_output_for_storage(out, new_path, dur, options, fmt=fmt)
+    new_outputs = dict(clip.get('outputs') if isinstance(clip.get('outputs'), dict) else {})
+    new_outputs[fmt] = ref
+    primary = _output_ref_path(ref) or str(clip.get('output_path') or '')
+    edited_at = datetime.utcnow().isoformat() + 'Z'
+    step(95, 'Swapping in edited clip', 'rendering')
+    swap_clip_outputs(clip_id, new_outputs, primary, version, edited_at, old_clip=clip)
+    try: os.remove(out)
+    except Exception: pass
+    step(100, 'Edited clip ready', 'done')
+    patch('jobs', 'id=eq.' + str(cfg.get('jobId')), {'status': 'done', 'progress': 100, 'stage': 'Edited clip ready', 'render_version': version})
+    patch('projects', 'id=eq.' + cfg['projectId'], {'status': 'done'})
+
+
 def main():
     job_type = cfg.get('jobType') or 'process_video'
     stage = str(cfg.get('stage') or '')
@@ -10446,8 +10770,12 @@ def main():
                     log(f'leaving healthy older running job(s) untouched: {[str(x.get("id")) for x in older]}')
     except Exception as e:
         log('startup cleanup failed: ' + safe_msg(e))
-    if job_type == 'fetch':
+    if job_type == 'fetch' or stage == 'fetch':
         fetch_main()
+    elif stage == 'prepare_clip_raw' or job_type == 'prepare_clip_raw':
+        prepare_clip_raw_main()
+    elif stage == 'clip_editor_render' or job_type == 'clip_editor_render':
+        clip_editor_render_main()
     elif job_type == 'render_clip_fallback':
         render_fallback_main()
     elif job_type == 'rerender_clip_remotion':
