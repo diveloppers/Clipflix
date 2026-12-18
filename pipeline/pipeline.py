@@ -310,6 +310,22 @@ def storage_object_url(path, public=True, bucket=BUCKET):
     return base + '/storage/v1/object/' + kind + '/' + bucket + '/' + quote(str(path).lstrip('/'), safe='/')
 
 
+def storage_signed_url(path, bucket=BUCKET, expires_in=3600):
+    try:
+        url = cfg['supabaseUrl'].rstrip('/') + f'/storage/v1/object/sign/{bucket}/{str(path).lstrip("/")}'
+        r = requests.post(url, headers={'apikey': cfg['supabaseKey'], 'Authorization': 'Bearer ' + cfg['jwt'], 'Content-Type': 'application/json'}, json={'expiresIn': int(expires_in)}, timeout=30)
+        if r.ok:
+            j = r.json() if r.content else {}
+            signed = (j or {}).get('signedURL') or (j or {}).get('signedUrl') or (j or {}).get('signed_url') or ''
+            if signed:
+                if signed.startswith('http'):
+                    return signed
+                return cfg['supabaseUrl'].rstrip('/') + '/storage/v1' + signed
+    except Exception as e:
+        log('signed url failed: ' + safe_msg(e))
+    return ''
+
+
 def storage_public_url(path, bucket=BUCKET):
     return storage_object_url(path, public=True, bucket=bucket)
 
@@ -2116,7 +2132,127 @@ def elevenlabs_tts_bytes(text, voice_id, model_id=None, output_format='mp3_44100
         raise err
     return r.content
 
-def elevenlabs_tts_with_fallback(text, voice_id, voices_cache, model_id=None, language_code=None, voice_settings=None, gender=None):
+def _elevenlabs_error_from_response(r):
+    detail = ''
+    try:
+        j = r.json()
+        if isinstance(j, dict):
+            detail = ((j.get('detail') or {}).get('message') if isinstance(j.get('detail'), dict) else None) or j.get('message') or j.get('error') or r.text[:400]
+            if isinstance(detail, dict):
+                detail = detail.get('message') or json.dumps(detail)[:400]
+    except Exception:
+        detail = (r.text or '')[:400]
+    detail = str(detail or ('HTTP ' + str(r.status_code)))[:500]
+    err = RuntimeError(f'ElevenLabs TTS error ({r.status_code}): {detail}')
+    err.status_code = r.status_code
+    err.status = r.status_code
+    err.detail = detail
+    return err
+
+def elevenlabs_tts_with_timestamps(text, voice_id, model_id=None, language_code=None, voice_settings=None, timeout=180):
+    """Return (audio_bytes, alignment_dict_or_None, model_id_used)."""
+    key = elevenlabs_key()
+    if not key:
+        raise RuntimeError('Missing ELEVENLABS_API_KEY')
+    mid = model_id or globals().get('DUB_ELEVEN_MODEL') or 'eleven_multilingual_v2'
+    lang = normalize_lang_code(language_code) or (str(language_code).strip().lower() if language_code and str(language_code).strip().lower() not in ('auto','detect','automatic','none','null','unknown') else None)
+    url = f'https://api.elevenlabs.io/v1/text-to-speech/{voice_id}/with-timestamps'
+    headers = {'xi-api-key': key, 'Content-Type': 'application/json', 'Accept': 'application/json'}
+    payload = {
+        'text': text,
+        'model_id': mid,
+        'apply_text_normalization': 'on',
+    }
+    if lang:
+        payload['language_code'] = lang
+    settings = voice_settings if isinstance(voice_settings, dict) and voice_settings else _eleven_settings_for_model(mid)
+    if settings:
+        payload['voice_settings'] = settings
+    r = requests.post(url, headers=headers, params={'output_format': 'mp3_44100_128'}, json=payload, timeout=timeout)
+    if not r.ok and r.status_code in (400, 422):
+        low = (r.text or '').lower()
+        changed = False
+        p2 = dict(payload)
+        if 'language_code' in low and 'language_code' in p2:
+            p2.pop('language_code', None); changed = True
+        if ('voice_settings' in low or 'speed' in low or 'style' in low) and isinstance(p2.get('voice_settings'), dict):
+            vs = dict(p2['voice_settings'])
+            for k in ('speed', 'style', 'use_speaker_boost'):
+                if k in low and k in vs:
+                    vs.pop(k, None); changed = True
+            if changed:
+                p2['voice_settings'] = vs
+        if changed:
+            r = requests.post(url, headers=headers, params={'output_format': 'mp3_44100_128'}, json=p2, timeout=timeout)
+    if not r.ok:
+        raise _elevenlabs_error_from_response(r)
+    try:
+        j = r.json()
+    except Exception:
+        raise RuntimeError('ElevenLabs with-timestamps returned invalid JSON')
+    audio_b64 = (j or {}).get('audio_base64') or ''
+    if not audio_b64:
+        raise RuntimeError('ElevenLabs with-timestamps returned no audio')
+    try:
+        audio = base64.b64decode(audio_b64)
+    except Exception:
+        raise RuntimeError('ElevenLabs with-timestamps returned invalid audio')
+    alignment = (j or {}).get('alignment') or (j or {}).get('normalized_alignment') or None
+    return audio, alignment, mid
+
+def _alignment_to_word_timings(alignment, original_text=''):
+    """Convert ElevenLabs character alignment to word timings [{word,start,end}]."""
+    if not isinstance(alignment, dict):
+        return []
+    chars = alignment.get('characters') or alignment.get('chars') or []
+    starts = alignment.get('character_start_times_seconds') or alignment.get('char_start_times_seconds') or alignment.get('start_times_seconds') or []
+    ends = alignment.get('character_end_times_seconds') or alignment.get('char_end_times_seconds') or alignment.get('end_times_seconds') or []
+    if not chars or not starts or not ends or not (len(chars) == len(starts) == len(ends)):
+        return []
+    words = []
+    cur = ''
+    cur_s = None
+    cur_e = None
+    for ch, s, e in zip(chars, starts, ends):
+        try:
+            s = float(s); e = float(e)
+        except Exception:
+            continue
+        if str(ch).isspace():
+            if cur.strip():
+                words.append({'word': cur.strip(), 'start': float(cur_s or 0.0), 'end': float(cur_e or cur_s or 0.0)})
+            cur = ''
+            cur_s = None
+            cur_e = None
+            continue
+        if cur_s is None:
+            cur_s = s
+        cur += str(ch)
+        cur_e = e
+    if cur.strip():
+        words.append({'word': cur.strip(), 'start': float(cur_s or 0.0), 'end': float(cur_e or cur_s or 0.0)})
+    # sanitize monotonic
+    out = []
+    last = 0.0
+    for w in words:
+        s = max(last, float(w.get('start') or 0.0))
+        e = max(s + 0.01, float(w.get('end') or s + 0.01))
+        out.append({'word': str(w.get('word') or '').strip(), 'start': round(s, 3), 'end': round(e, 3)})
+        last = e
+    return [w for w in out if w.get('word')]
+
+def _approx_word_timings(text, duration_s):
+    words = [w for w in re.findall(r'\S+', str(text or '').strip()) if w]
+    if not words:
+        return []
+    dur = max(0.2, float(duration_s or 0.0))
+    slot = dur / max(1, len(words))
+    out = []
+    for i, w in enumerate(words):
+        out.append({'word': w, 'start': round(i * slot, 3), 'end': round(min(dur, (i + 1) * slot), 3)})
+    return out
+
+def elevenlabs_tts_with_fallback(text, voice_id, voices_cache, model_id=None, language_code=None, voice_settings=None, gender=None, want_timestamps=False):
     warning = None
     chosen = voice_id
     lang = normalize_lang_code(language_code)
@@ -2132,32 +2268,60 @@ def elevenlabs_tts_with_fallback(text, voice_id, voices_cache, model_id=None, la
     for mid in candidates:
         settings = voice_settings or _eleven_settings_for_model(mid)
         try:
-            audio = elevenlabs_tts_bytes(text, chosen, model_id=mid, language_code=lang, voice_settings=settings)
+            alignment = None
+            if want_timestamps:
+                try:
+                    audio, alignment, mid_used = elevenlabs_tts_with_timestamps(text, chosen, model_id=mid, language_code=lang, voice_settings=settings)
+                    mid = mid_used or mid
+                except Exception as te:
+                    # fall back to plain tts if timestamps endpoint not available, but keep the error if it's auth/quota/blocked
+                    tstatus = getattr(te, 'status_code', None) or getattr(te, 'status', None)
+                    tdetail = str(getattr(te, 'detail', '') or safe_msg(te)).lower()
+                    if tstatus in (401, 402, 403, 429) or any(w in tdetail for w in ('quota', 'permission', 'unauthorized', 'invalid api key', 'blocked', 'paid_plan')):
+                        raise
+                    log('elevenlabs with-timestamps failed, falling back to plain tts: ' + safe_msg(te)[:200])
+                    audio = elevenlabs_tts_bytes(text, chosen, model_id=mid, language_code=lang, voice_settings=settings)
+            else:
+                audio = elevenlabs_tts_bytes(text, chosen, model_id=mid, language_code=lang, voice_settings=settings)
             name = ''
             for v in (voices_cache or []):
                 if str((v or {}).get('voice_id') or '') == chosen:
                     name = str((v or {}).get('name') or '')
                     break
-            return audio, chosen, name, warning
+            return audio, chosen, name, warning, alignment, mid
         except Exception as e:
             last_err = e
             detail = safe_msg(getattr(e, 'detail', '') or str(e))
             status = getattr(e, 'status_code', None) or getattr(e, 'status', None)
             low = detail.lower()
-            if status in (400, 402, 403, 404, 422) and any(w in low for w in ('model', 'plan', 'subscription', 'not available', 'unsupported', 'not allowed')):
-                log(f'elevenlabs model {mid} unavailable on plan, trying next: {detail[:180]}')
-                continue
-            if status in (400, 401, 402, 403, 404, 422):
+            is_model_issue = any(w in low for w in ('model_id', 'model does not exist', 'invalid model'))
+            is_voice_issue = any(w in low for w in ('voice', 'voice_id', 'paid_plan', 'can_not_use_voice', 'not available on your plan', 'not available on free plan'))
+            # For blocked/unavailable voices: try one premade fallback first.
+            if status in (400, 401, 402, 403, 404, 422) and (is_voice_issue or not is_model_issue):
                 fb = elevenlabs_pick_premade_fallback(voices_cache or [], gender=gender)
                 if fb and fb.get('id') and fb.get('id') != chosen:
                     try:
-                        audio = elevenlabs_tts_bytes(text, fb['id'], model_id=mid, language_code=lang, voice_settings=settings)
+                        alignment = None
+                        if want_timestamps:
+                            try:
+                                audio, alignment, _ = elevenlabs_tts_with_timestamps(text, fb['id'], model_id=mid, language_code=lang, voice_settings=settings)
+                            except Exception:
+                                audio = elevenlabs_tts_bytes(text, fb['id'], model_id=mid, language_code=lang, voice_settings=settings)
+                        else:
+                            audio = elevenlabs_tts_bytes(text, fb['id'], model_id=mid, language_code=lang, voice_settings=settings)
                         warning = f"Selected voice was not available on your ElevenLabs plan; used premade voice '{fb.get('name')}' instead."
                         log(warning)
-                        return audio, fb['id'], fb.get('name') or '', warning
+                        return audio, fb['id'], fb.get('name') or '', warning, alignment, mid
                     except Exception as e2:
                         last_err = e2
-                        continue
+                        detail2 = safe_msg(getattr(e2, 'detail', '') or str(e2)).lower()
+                        # if fallback failed due to model, try next model below
+                        if not any(w in detail2 for w in ('model', 'plan', 'subscription', 'not available', 'unsupported', 'not allowed')):
+                            raise
+            # For model/plan issues: try next model candidate.
+            if status in (400, 402, 403, 404, 422) and any(w in low for w in ('model', 'plan', 'subscription', 'not available', 'unsupported', 'not allowed')):
+                log(f'elevenlabs model {mid} unavailable on plan, trying next: {detail[:180]}')
+                continue
             if status in (429, 500, 502, 503, 504) or status is None:
                 raise
             last_err = e
@@ -2199,6 +2363,37 @@ def maybe_store_cached_voice_bytes(key, data):
         requests.post(url, headers={'apikey': cfg['supabaseKey'], 'Authorization': 'Bearer ' + cfg['jwt'], 'Content-Type': 'audio/mpeg', 'x-upsert': 'true'}, data=data, timeout=60)
     except Exception:
         pass
+
+def ffprobe_audio_info(path):
+    info = {'has_audio_stream': False, 'has_audio': False, 'silent': None}
+    try:
+        code, out, err = run_cmd([ffprobe_bin(), '-v', 'error', '-select_streams', 'a:0', '-show_entries', 'stream=codec_type', '-of', 'default=noprint_wrappers=1:nokey=1', path], capture=True)
+        info['has_audio_stream'] = code == 0 and 'audio' in (out or '').lower()
+        if not info['has_audio_stream']:
+            return info
+        code2, out2, err2 = run_cmd([ffmpeg_bin(), '-v', 'info', '-t', '30', '-i', path, '-af', 'volumedetect', '-f', 'null', '-'], capture=True, timeout=60)
+        txt = (out2 or '') + '\n' + (err2 or '')
+        m = re.search(r'max_volume:\s*(-?[0-9.]+|-inf)\s*dB', txt)
+        if m:
+            val = m.group(1)
+            if val == '-inf':
+                info['silent'] = True
+                info['has_audio'] = False
+            else:
+                try:
+                    mv = float(val)
+                    info['silent'] = mv < -50.0
+                    info['has_audio'] = mv >= -50.0
+                except Exception:
+                    info['has_audio'] = True
+        else:
+            info['has_audio'] = True
+    except Exception as e:
+        log('ffprobe_audio_info failed: ' + safe_msg(e))
+        if info['has_audio_stream']:
+            info['has_audio'] = True
+    return info
+
 
 def ffprobe_duration(path):
     try:
@@ -2375,7 +2570,7 @@ def synthesize_voiceover_track(segments, clip_start, clip_end, voice_id, voice_n
             cache_hits += 1
         else:
             try:
-                audio_bytes, new_voice_id, new_voice_name, warn = elevenlabs_tts_with_fallback(text, used_voice_id, voices_cache, model_id=model_id, language_code=vo_lang, gender=vo_gender)
+                audio_bytes, new_voice_id, new_voice_name, warn, _alignment, _used_model = elevenlabs_tts_with_fallback(text, used_voice_id, voices_cache, model_id=model_id, language_code=vo_lang, gender=vo_gender)
                 if warn:
                     warnings.append(warn)
                 if new_voice_id and new_voice_id != used_voice_id:
@@ -8557,11 +8752,24 @@ Scenes JSON:
     return scenes, language
 
 
+def _story_log_elevenlabs(*, success, characters=0, latency_ms=0, model='', voice_id='', scene_index=None, error='', note=''):
+    try:
+        insert('ai_logs', {
+            'project_id': cfg['projectId'],
+            'model': 'elevenlabs',
+            'prompt_tokens': int(characters or 0),
+            'completion_tokens': int(scene_index + 1) if scene_index is not None else 0,
+            'success': bool(success),
+            'error': ((f'voice={voice_id} model={model} chars={int(characters or 0)} latency_ms={int(latency_ms or 0)}' + ((' note=' + str(note)) if note else '') + ((' error=' + str(error)) if error else ''))[:500]),
+        })
+    except Exception:
+        pass
+
 def _story_scene_audio(scene, scene_index, voice_id, voice_name, options, project, total_scenes, language=None, pronunciations=None, model_id=None, gender=None):
-    """Synthesize one scene's voice and return (audio_path, duration_seconds, chars_used)."""
+    """Synthesize one scene's voice and return (audio_path, duration_seconds, chars_used, word_timings, warning, used_voice_id, used_voice_name)."""
     raw_narration = str(scene.get('narration') or '').strip()
     if not raw_narration:
-        return None, float(scene.get('duration_est') or 4.0), 0
+        return None, float(scene.get('duration_est') or 4.0), 0, [], None, voice_id, voice_name
     if not language:
         language = _story_resolved_language(project, options, {}, {})
     spoken_text = normalize_narration_for_tts(raw_narration, language, pronunciations)
@@ -8569,44 +8777,98 @@ def _story_scene_audio(scene, scene_index, voice_id, voice_name, options, projec
         spoken_text = raw_narration
     model_id = model_id or elevenlabs_best_model(language)
     settings = _eleven_settings_for_model(model_id)
-    key = _voice_cache_key(voice_id, spoken_text, model_id, {'story': True, 'lang': normalize_lang_code(language), 'settings': settings})
+    key = _voice_cache_key(voice_id, spoken_text, model_id, {'story': True, 'lang': normalize_lang_code(language), 'settings': settings, 'v': 3})
     cached = maybe_get_cached_voice_bytes(key)
+    cached_align = None
+    align_cache_path = Path('.voice_cache') / f'{key}.json'
+    if cached and align_cache_path.exists():
+        try:
+            cached_align = json.loads(align_cache_path.read_text(encoding='utf-8'))
+        except Exception:
+            cached_align = None
     audio_bytes = None
     chars_used = len(spoken_text)
+    warn = None
+    used_voice_id = voice_id
+    used_voice_name = voice_name
+    used_model = model_id
     if cached:
         audio_bytes = cached
         chars_used = 0
+        _story_log_elevenlabs(success=True, characters=0, latency_ms=0, model=model_id, voice_id=voice_id, scene_index=scene_index, note='cache_hit')
     else:
         voices_cache = []
         try: voices_cache = elevenlabs_fetch_voices()
         except Exception: pass
-        audio_bytes, used_voice_id, used_voice_name, warn = elevenlabs_tts_with_fallback(
-            spoken_text, voice_id, voices_cache, model_id=model_id,
-            language_code=language, voice_settings=settings, gender=gender,
-        )
+        t0 = time.time()
+        try:
+            audio_bytes, used_voice_id, used_voice_name, warn, alignment, used_model = elevenlabs_tts_with_fallback(
+                spoken_text, voice_id, voices_cache, model_id=model_id,
+                language_code=language, voice_settings=settings, gender=gender, want_timestamps=True,
+            )
+        except Exception as e:
+            latency_ms = int((time.time() - t0) * 1000)
+            detail = safe_msg(getattr(e, 'detail', '') or str(e))
+            status = getattr(e, 'status_code', None) or getattr(e, 'status', None)
+            _story_log_elevenlabs(success=False, characters=chars_used, latency_ms=latency_ms, model=model_id, voice_id=voice_id, scene_index=scene_index, error=f'status={status} {detail}')
+            raise
+        latency_ms = int((time.time() - t0) * 1000)
         maybe_store_cached_voice_bytes(key, audio_bytes)
+        if alignment:
+            try:
+                align_cache_path.parent.mkdir(parents=True, exist_ok=True)
+                align_cache_path.write_text(json.dumps(alignment, ensure_ascii=False), encoding='utf-8')
+                cached_align = alignment
+            except Exception:
+                cached_align = alignment
+        else:
+            cached_align = None
+        _story_log_elevenlabs(success=True, characters=chars_used, latency_ms=latency_ms, model=used_model or model_id, voice_id=used_voice_id, scene_index=scene_index, note=('fallback_voice' if warn else ''))
         if warn:
             log('story tts warning: ' + str(warn))
+        # update cache key association? not necessary; audio cached under original key
         if scene is not None:
-            scene['_voice_model'] = model_id
+            scene['_voice_model'] = used_model or model_id
             scene['_tts_language'] = normalize_lang_code(language) or ''
+
     raw_path = f'story_scene_{scene_index+1}_voice.mp3'
     with open(raw_path, 'wb') as f: f.write(audio_bytes)
     dur = ffprobe_duration(raw_path)
     if dur <= 0.1:
         dur = max(2.0, float(scene.get('duration_est') or 4.0))
-    # Add a short silent tail so AAC encoding never clips the final syllable.
-    # Video, captions and scene duration all use this same measured duration.
+    # Add a short silent tail so encoding never clips the final syllable.
+    pad = 0.3
     padded = f'story_scene_{scene_index+1}_voice_padded.mp3'
-    pad = 0.25
     code, _, _ = run_cmd([ffmpeg_bin(), '-y', '-i', raw_path, '-af', f'apad=pad_dur={pad:.3f}', '-t', f'{dur+pad:.3f}', '-ar', '44100', '-ac', '2', padded], capture=True)
     if code != 0 or not os.path.exists(padded) or os.path.getsize(padded) <= 0:
         padded = raw_path
-        dur_padded = dur
+        final_dur = dur
     else:
-        measured = ffprobe_duration(padded)
-        dur_padded = measured if measured > 0.1 else (dur + pad)
-    return padded, dur_padded, chars_used
+        final_dur = dur + pad
+
+    # Build word timings from alignment (preferred) or from measured duration.
+    word_timings = _alignment_to_word_timings(cached_align, spoken_text)
+    if not word_timings:
+        word_timings = _approx_word_timings(spoken_text, dur)
+
+    # Upload to storage under story/audio/
+    storage_path = f"{cfg['userId']}/{cfg['projectId']}/story/audio/scene_{scene_index+1}_{key[:12]}.mp3"
+    try:
+        storage_put(padded, storage_path, 'audio/mpeg', bucket=BUCKET)
+    except Exception as e:
+        # keep local path as fallback but surface clearly
+        log('story audio upload failed: ' + safe_msg(e))
+        storage_path = None
+
+    result_path = storage_path or padded
+    if scene is not None:
+        scene['audio_path'] = result_path
+        scene['audio_storage_path'] = storage_path
+        scene['duration_actual'] = final_dur
+        scene['word_timings'] = word_timings
+        scene['tts_voice_id'] = used_voice_id
+        scene['tts_model'] = used_model or model_id
+    return result_path, final_dur, chars_used, word_timings, warn, used_voice_id, used_voice_name
 
 
 def story_make_kenburns(image_path, out_path, duration, fmt, idx):
@@ -8874,11 +9136,22 @@ def _story_render_scene_segment(scene, g, duration, fmt, captions_on, caption_si
                 "x=(w-text_w)/2:y=h*0.12:enable='between(t,0,3)'"
             )
 
-    audio_path = scene.get('audio_path') if (scene.get('audio_path') and os.path.exists(scene.get('audio_path'))) else None
+    audio_path = None
+    raw_audio = str(scene.get('audio_path') or '').strip()
+    if raw_audio and os.path.exists(raw_audio):
+        audio_path = raw_audio
+    elif raw_audio:
+        # storage path or URL - download to local temp
+        local_audio = f'story_scene_{g+1}_audio_dl.mp3'
+        if _story_download_clip(raw_audio, local_audio):
+            audio_path = local_audio
+        else:
+            log(f'scene {g+1}: could not download narration audio: {raw_audio[:120]}')
     cmd = [ffmpeg_bin(), '-y', '-i', kb_path]
     if audio_path:
         cmd += ['-i', audio_path]
     else:
+        # no narration audio available
         cmd += ['-f', 'lavfi', '-i', 'anullsrc=r=44100:cl=stereo']
     cmd += ['-map', '0:v:0', '-map', '1:a:0']
     if vf_parts:
@@ -8891,6 +9164,158 @@ def _story_render_scene_segment(scene, g, duration, fmt, captions_on, caption_si
         raise RuntimeError('scene ffmpeg failed: ' + safe_msg((err or out)[-500:]))
     return out_path
 
+
+
+def story_voice_main():
+    """Real voicing step: synthesize narration for every scene, upload audio, set durations/timings."""
+    project = story_get_project()
+    options = project.get('options') if isinstance(project.get('options'), dict) else {}
+    story = options.get('story') if isinstance(options.get('story'), dict) else {}
+    storyboard = project.get('storyboard') if isinstance(project.get('storyboard'), dict) else {}
+    scenes = storyboard.get('scenes') if isinstance(storyboard.get('scenes'), list) else []
+    if not scenes:
+        raise RuntimeError('No storyboard scenes found.')
+    voiceover_cfg = options.get('voiceover') if isinstance(options.get('voiceover'), dict) else {}
+    voice_requested = bool(voiceover_cfg.get('enabled', True))
+    allow_no_voice_fallback = bool(voiceover_cfg.get('allowNoVoiceFallback', False))
+    if not voice_requested:
+        # Nothing to voice; mark as ready.
+        story_save_project({'status': 'voiced', 'error': None})
+        patch('jobs', 'id=eq.' + cfg['jobId'], {'status': 'done', 'progress': 100, 'stage': 'Voiceover skipped (disabled)'})
+        return
+    if not elevenlabs_key():
+        err_msg = 'Voiceover is enabled but ELEVENLABS_API_KEY is missing. Add it in Vercel environment variables (Production/Preview/Development as needed) or turn voiceover off.'
+        _story_log_elevenlabs(success=False, characters=0, latency_ms=0, model='', voice_id='', scene_index=None, error=err_msg)
+        story_save_project({'status': 'failed', 'error': err_msg})
+        patch('jobs', 'id=eq.' + cfg['jobId'], {'status': 'failed', 'stage': 'Voiceover failed', 'error': err_msg[:500]})
+        raise RuntimeError(err_msg)
+
+    storyboard['scenes'] = scenes
+    scenes, resolved_language = _story_proofread_scenes(project, options, story, storyboard, scenes)
+    storyboard['scenes'] = scenes
+    try:
+        story_save_project({'storyboard': storyboard})
+    except Exception:
+        pass
+    pronunciations = (storyboard.get('pronunciations') or story.get('pronunciations') or options.get('pronunciations'))
+    tts_model = elevenlabs_best_model(resolved_language)
+    voice_gender = _norm_voice_gender(voiceover_cfg.get('gender') or voiceover_cfg.get('voiceGender') or story.get('voiceGender') or story.get('voice_gender'))
+    voice_id = str(voiceover_cfg.get('voiceId') or story.get('voiceId') or voiceover_cfg.get('selectedVoiceId') or '').strip()
+    voice_name = str(voiceover_cfg.get('voiceName') or '').strip()
+    manual = (voiceover_cfg.get('mode') or story.get('voiceMode') or 'auto') == 'manual'
+    if not manual or not voice_id:
+        if voiceover_cfg.get('selectedVoiceId'):
+            voice_id = str(voiceover_cfg.get('selectedVoiceId'))
+            voice_name = str(voiceover_cfg.get('selectedVoiceName') or voice_name)
+        if not voice_id:
+            try:
+                voices_cache = elevenlabs_fetch_voices()
+                pick_id, reason, pick_name, _ = pick_voice_with_llm(
+                    voices_cache,
+                    video_summary=project.get('title') or '',
+                    topics=[],
+                    language=resolved_language or options.get('language') or 'auto',
+                    clip_tone='story narration, tone: ' + str(story.get('tone') or 'cinematic'),
+                    caption_language=resolved_language or options.get('language') or 'auto',
+                    gender=voice_gender,
+                )
+                if pick_id:
+                    voice_id = pick_id
+                    voice_name = pick_name or voice_name
+                if not voice_id:
+                    fb = elevenlabs_pick_premade_fallback(voices_cache, gender=voice_gender)
+                    if fb:
+                        voice_id = fb.get('id', '')
+                        voice_name = fb.get('name', '')
+            except Exception as e:
+                log('voice pick failed: ' + safe_msg(e))
+    if not voice_id:
+        fb = elevenlabs_pick_premade_fallback([], gender=voice_gender)
+        voice_id = (fb or {}).get('id') or ('pNInz6obpgDQGcFmaJgB' if voice_gender == 'male' else '21m00Tcm4TlvDq8ikWAM')
+        voice_name = voice_name or (fb or {}).get('name') or ('Adam' if voice_gender == 'male' else 'Rachel')
+
+    total_chars = 0
+    voice_warnings = []
+    total_scenes = max(1, len(scenes))
+    story_step(2, 'Preparing voiceover', 'voicing')
+    story_save_project({'status': 'voicing', 'error': None})
+    for i, sc in enumerate(scenes):
+        if not isinstance(sc, dict):
+            continue
+        story_step(2 + int(90 * i / total_scenes), f'Voicing scene {i+1}/{len(scenes)}', 'voicing')
+        try:
+            audio_path, dur_actual, chars, word_timings, warn, used_vid, used_vname = _story_scene_audio(
+                sc, i, voice_id, voice_name, options, project, len(scenes),
+                language=resolved_language, pronunciations=pronunciations, model_id=tts_model, gender=voice_gender,
+            )
+            sc['audio_path'] = audio_path
+            sc['duration_actual'] = dur_actual
+            sc['word_timings'] = word_timings or []
+            total_chars += chars
+            if warn:
+                voice_warnings.append(str(warn))
+            if used_vid and used_vid != voice_id:
+                voice_id = used_vid
+                voice_name = used_vname or voice_name
+                voice_warnings.append(f"Used premade voice '{voice_name or voice_id}' instead of the blocked voice.")
+        except Exception as e:
+            detail = safe_msg(getattr(e, 'detail', '') or str(e))
+            status = getattr(e, 'status_code', None) or getattr(e, 'status', None)
+            err_msg = f"Voiceover failed for scene {i+1}: {detail[:400]}"
+            log(err_msg)
+            _story_log_elevenlabs(success=False, characters=len(str(sc.get('narration') or '')), latency_ms=0, model=tts_model, voice_id=voice_id, scene_index=i, error=f'status={status} {detail}')
+            try:
+                opts2 = dict(options)
+                vo2 = dict(voiceover_cfg)
+                vo2['lastError'] = err_msg
+                vo2['lastErrorAt'] = int(time.time())
+                vo2['lastCharsUsed'] = int(total_chars)
+                opts2['voiceover'] = vo2
+                story_save_project({'options': opts2, 'error': err_msg, 'status': 'failed'})
+            except Exception:
+                pass
+            patch('jobs', 'id=eq.' + cfg['jobId'], {'status': 'failed', 'stage': 'Voiceover failed', 'error': err_msg[:500]})
+            if allow_no_voice_fallback:
+                voice_warnings.append(err_msg + ' (continued without voice because fallback is enabled)')
+                sc['audio_path'] = None
+                sc['duration_actual'] = float(sc.get('duration_est') or 4.0)
+                sc['word_timings'] = []
+            else:
+                raise RuntimeError(err_msg)
+        storyboard['scenes'] = scenes
+        try:
+            story_save_project({'storyboard': storyboard, 'status': 'voicing'})
+        except Exception:
+            pass
+        story_step(2 + int(90 * (i + 1) / total_scenes), f'Voiced scene {i+1}/{len(scenes)}', 'voicing')
+
+    opts2 = dict(options)
+    vo2 = dict(voiceover_cfg)
+    vo2['selectedVoiceId'] = voice_id
+    vo2['selectedVoiceName'] = voice_name
+    if voice_gender:
+        vo2['gender'] = voice_gender
+    vo2['lastCharsUsed'] = int(total_chars)
+    vo2['lastError'] = None
+    if voice_warnings:
+        vo2['lastWarning'] = ' | '.join(voice_warnings)[:500]
+    opts2['voiceover'] = vo2
+    storyboard['scenes'] = scenes
+    story_save_project({'storyboard': storyboard, 'options': opts2, 'status': 'voiced', 'error': (' | '.join(voice_warnings)[:500] if voice_warnings else None)})
+    try:
+        insert('ai_logs', {
+            'project_id': cfg['projectId'],
+            'model': 'elevenlabs/story',
+            'prompt_tokens': int(total_chars),
+            'completion_tokens': int(len(scenes)),
+            'success': True,
+            'error': (f"chars={total_chars} scenes={len(scenes)} voice={voice_name or voice_id} model={tts_model} lang={resolved_language or ''} warnings={len(voice_warnings)}")[:280],
+        })
+    except Exception:
+        pass
+    patch('jobs', 'id=eq.' + cfg['jobId'], {'status': 'done', 'progress': 100, 'stage': 'Voiceover ready'})
+    log('story voiceover ready: scenes=' + str(len(scenes)) + ' chars=' + str(total_chars) + ' voice=' + str(voice_name or voice_id))
+    return storyboard
 
 def story_render_main():
     project = story_get_project()
@@ -8908,7 +9333,17 @@ def story_render_main():
     story_render_options = {**options, 'captionFont': caption_font} if caption_font else options
     hook_overlay = bool(options.get('hookOverlay'))
     voiceover_cfg = options.get('voiceover') if isinstance(options.get('voiceover'), dict) else {}
-    voice_enabled = bool(voiceover_cfg.get('enabled', True)) and bool(elevenlabs_key())
+    voice_requested = bool(voiceover_cfg.get('enabled', True))
+    allow_no_voice_fallback = bool(voiceover_cfg.get('allowNoVoiceFallback', False))
+    if voice_requested and not elevenlabs_key():
+        err_msg = 'Voiceover is enabled but ELEVENLABS_API_KEY is missing. Add it in Vercel environment variables (Production/Preview/Development as needed) or turn voiceover off.'
+        _story_log_elevenlabs(success=False, characters=0, latency_ms=0, model='', voice_id='', scene_index=None, error=err_msg)
+        if not allow_no_voice_fallback:
+            story_save_project({'status': 'failed', 'error': err_msg})
+            patch('jobs', 'id=eq.' + cfg['jobId'], {'status': 'failed', 'stage': 'Voiceover failed', 'error': err_msg[:500]})
+            raise RuntimeError(err_msg)
+        log(err_msg + ' (continuing without voice because allowNoVoiceFallback is on)')
+    voice_enabled = voice_requested and bool(elevenlabs_key())
 
     missing = [i for i, sc in enumerate(scenes) if not (isinstance(sc, dict) and sc.get('image_path'))]
     if missing:
@@ -9040,13 +9475,16 @@ def story_render_main():
             voice_id = (fb or {}).get('id') or ('pNInz6obpgDQGcFmaJgB' if voice_gender == 'male' else '21m00Tcm4TlvDq8ikWAM')
             voice_name = voice_name or (fb or {}).get('name') or ('Adam' if voice_gender == 'male' else 'Rachel')
 
+    allow_no_voice_fallback = bool(voiceover_cfg.get('allowNoVoiceFallback', False))
+    voice_warnings = []
     scene_keys = {}
     # Voice stage: reusable rendered scenes are skipped to make Retry resume.
     for i, sc in enumerate(scenes):
         if not isinstance(sc, dict):
             continue
         expected = _story_scene_render_key(sc, i, fmt, captions_on, caption_size, hook_overlay, voice_enabled, voice_id, tts_sig)
-        if sc.get('render_path') and sc.get('render_key') == expected and sc.get('duration_actual'):
+        # Reuse only when audio exists (or voice not requested).
+        if sc.get('render_path') and sc.get('render_key') == expected and sc.get('duration_actual') and ((not voice_enabled) or sc.get('audio_path')):
             scene_keys[i] = expected
             log(f'scene {i+1}: reusable rendered checkpoint, skipping voice')
             if voice_enabled:
@@ -9055,18 +9493,54 @@ def story_render_main():
         if voice_enabled:
             story_step(3 + int(30 * i / total_scenes), f'Voicing scene {i+1}/{len(scenes)}', 'voicing')
             try:
-                audio_path, dur_actual, chars = _story_scene_audio(sc, i, voice_id, voice_name, options, project, len(scenes), language=resolved_language, pronunciations=pronunciations, model_id=tts_model, gender=voice_gender)
+                audio_path, dur_actual, chars, word_timings, warn, used_vid, used_vname = _story_scene_audio(
+                    sc, i, voice_id, voice_name, options, project, len(scenes),
+                    language=resolved_language, pronunciations=pronunciations, model_id=tts_model, gender=voice_gender,
+                )
                 sc['audio_path'] = audio_path
                 sc['duration_actual'] = dur_actual
+                sc['word_timings'] = word_timings or []
                 total_chars += chars
+                if warn:
+                    voice_warnings.append(str(warn))
+                if used_vid and used_vid != voice_id:
+                    # A blocked voice was replaced by a premade fallback.
+                    voice_id = used_vid
+                    voice_name = used_vname or voice_name
+                    voice_warnings.append(f"Used premade voice '{voice_name or voice_id}' instead of the blocked voice.")
             except Exception as e:
-                log(f'voice failed for scene {i+1}: ' + safe_msg(e))
-                sc['audio_path'] = None
-                sc['duration_actual'] = float(sc.get('duration_est') or 4.0)
+                detail = safe_msg(getattr(e, 'detail', '') or str(e))
+                status = getattr(e, 'status_code', None) or getattr(e, 'status', None)
+                err_msg = f"Voiceover failed for scene {i+1}: {detail[:400]}"
+                log(err_msg)
+                _story_log_elevenlabs(success=False, characters=len(str(sc.get('narration') or '')), latency_ms=0, model=tts_model, voice_id=voice_id, scene_index=i, error=f'status={status} {detail}')
+                # Save error visibly and stop (never produce silent video) unless user opted in.
+                try:
+                    opts2 = dict(options)
+                    vo2 = dict(voiceover_cfg)
+                    vo2['lastError'] = err_msg
+                    vo2['lastErrorAt'] = int(time.time())
+                    vo2['lastCharsUsed'] = int(total_chars)
+                    opts2['voiceover'] = vo2
+                    story_save_project({'options': opts2, 'error': err_msg, 'status': 'failed'})
+                except Exception:
+                    pass
+                patch('jobs', 'id=eq.' + cfg['jobId'], {'status': 'failed', 'stage': 'Voiceover failed', 'error': err_msg[:500]})
+                if allow_no_voice_fallback:
+                    log('allowNoVoiceFallback is on; continuing without voice after failure')
+                    voice_warnings.append(err_msg + ' (continued without voice because fallback is enabled)')
+                    sc['audio_path'] = None
+                    sc['duration_actual'] = float(sc.get('duration_est') or 4.0)
+                    sc['word_timings'] = []
+                    # disable further voicing for remaining scenes in this run
+                    # (we keep voice_enabled True in metadata but produce no-audio scenes)
+                else:
+                    raise RuntimeError(err_msg)
             story_step(3 + int(30 * (i + 1) / total_scenes), f'Voiced scene {i+1}/{len(scenes)}', 'voicing')
         else:
             sc['duration_actual'] = float(sc.get('duration_est') or 4.0)
             sc['audio_path'] = None
+            sc['word_timings'] = []
         scene_keys[i] = _story_scene_render_key(sc, i, fmt, captions_on, caption_size, hook_overlay, voice_enabled, voice_id, tts_sig, caption_font)
 
     if voice_enabled:
@@ -9077,23 +9551,25 @@ def story_render_main():
             vo2['selectedVoiceName'] = voice_name
             if voice_gender:
                 vo2['gender'] = voice_gender
-            vo2['lastCharsUsed'] = total_chars
+            vo2['lastCharsUsed'] = int(total_chars)
+            vo2['lastError'] = None
+            if voice_warnings:
+                vo2['lastWarning'] = ' | '.join(voice_warnings)[:500]
             opts2['voiceover'] = vo2
             story_save_project({'options': opts2})
         except Exception:
             pass
-        if total_chars > 0:
-            try:
-                insert('ai_logs', {
-                    'project_id': cfg['projectId'],
-                    'model': 'elevenlabs/story',
-                    'prompt_tokens': int(total_chars),
-                    'completion_tokens': int(len(scenes)),
-                    'success': True,
-                    'error': (f"chars={total_chars} scenes={len(scenes)} voice={voice_name or voice_id} model={tts_model} lang={resolved_language or ''}")[:280],
-                })
-            except Exception:
-                pass
+        try:
+            insert('ai_logs', {
+                'project_id': cfg['projectId'],
+                'model': 'elevenlabs/story',
+                'prompt_tokens': int(total_chars),
+                'completion_tokens': int(len(scenes)),
+                'success': True,
+                'error': (f"chars={total_chars} scenes={len(scenes)} voice={voice_name or voice_id} model={tts_model} lang={resolved_language or ''} warnings={len(voice_warnings)}")[:280],
+            })
+        except Exception:
+            pass
 
     storyboard['scenes'] = scenes
     story_save_project({'storyboard': storyboard, 'status': 'rendering'})
@@ -9122,14 +9598,21 @@ def story_render_main():
                 frames = max(1, min(600, int(round(dur * 30))))
                 total_frames += frames
                 narration_ref = ''
-                audio_local = str(sc.get('audio_path') or '')
+                audio_local = str(sc.get('audio_storage_path') or sc.get('audio_path') or '')
                 try:
                     if audio_local and os.path.exists(audio_local):
-                        audio_storage = f"{cfg['userId']}/{cfg['projectId']}/story/audio_{si + 1}_{story_hash(audio_local, str(sc.get('narration') or ''))[:10]}.mp3"
+                        audio_storage = f"{cfg['userId']}/{cfg['projectId']}/story/audio/scene_{si + 1}_{story_hash(audio_local, str(sc.get('narration') or ''))[:10]}.mp3"
                         storage_put(audio_local, audio_storage, 'audio/mpeg', bucket=BUCKET)
                         narration_ref = audio_storage
+                        sc['audio_storage_path'] = audio_storage
+                        sc['audio_path'] = audio_storage
                     elif audio_local and '/' in audio_local:
                         narration_ref = audio_local
+                    # Prefer a short-lived signed URL created at render time.
+                    if narration_ref and not str(narration_ref).startswith('http'):
+                        signed = storage_signed_url(narration_ref, BUCKET, 3600)
+                        if signed:
+                            narration_ref = signed
                 except Exception as ae:
                     log('story audio upload for animated render failed (scene ' + str(si + 1) + '): ' + safe_msg(ae))
                 story_scenes.append({
@@ -9139,27 +9622,59 @@ def story_render_main():
                     'caption': str(sc.get('narration') or '')[:700],
                     'kenBurns': ken[si % len(ken)],
                 })
-                scene_meta.append({'frames': frames, 'caption': str(sc.get('narration') or '')[:700]})
+                scene_meta.append({
+                    'frames': frames,
+                    'caption': str(sc.get('narration') or '')[:700],
+                    'word_timings': sc.get('word_timings') if isinstance(sc.get('word_timings'), list) else [],
+                    'duration_s': dur,
+                })
+            # Never hand off a "voiced" story with missing audio.
+            if voice_enabled and not allow_no_voice_fallback:
+                missing_audio = [si + 1 for si, s in enumerate(story_scenes) if not str(s.get('narrationUrl') or '').strip()]
+                if missing_audio:
+                    err_msg = 'Voiceover is enabled but audio is missing for scene(s): ' + ', '.join(map(str, missing_audio[:8])) + '. Voiceover did not complete, so the render was stopped.'
+                    story_save_project({'status': 'failed', 'error': err_msg})
+                    patch('jobs', 'id=eq.' + cfg['jobId'], {'status': 'failed', 'stage': 'Voiceover failed', 'error': err_msg[:500]})
+                    raise RuntimeError(err_msg)
             crossfade = 9
             total_frames = max(1, total_frames - crossfade * max(0, len(story_scenes) - 1))
-            # Word-level caption timings distributed across each scene's narration
-            # so StoryAnimated can animate captions with the chosen preset.
+            # Word-level caption timings: prefer real audio alignment, fall back to even spacing.
             story_captions = []
             cursor_ms = 0.0
             for si, meta in enumerate(scene_meta):
-                words_txt = meta['caption'].split()
                 display_ms = meta['frames'] / 30.0 * 1000.0
-                if words_txt:
-                    slot = display_ms / len(words_txt)
-                    for wi, word in enumerate(words_txt):
+                timings = [t for t in (meta.get('word_timings') or []) if isinstance(t, dict) and str(t.get('word') or '').strip()]
+                if timings:
+                    for wi, t in enumerate(timings):
+                        wtxt = str(t.get('word') or '').strip()
+                        s_ms = cursor_ms + max(0.0, float(t.get('start') or 0.0) * 1000.0)
+                        e_ms = cursor_ms + max(float(t.get('start') or 0.0) * 1000.0 + 20.0, float(t.get('end') or 0.0) * 1000.0)
+                        # clamp to scene window
+                        scene_end = cursor_ms + display_ms
+                        s_ms = min(s_ms, scene_end - 20.0)
+                        e_ms = min(max(e_ms, s_ms + 20.0), scene_end)
                         story_captions.append({
-                            'text': (' ' if story_captions else '') + word,
-                            'startMs': int(round(cursor_ms + wi * slot)),
-                            'endMs': int(round(cursor_ms + (wi + 1) * slot)),
+                            'text': (' ' if story_captions else '') + wtxt,
+                            'startMs': int(round(max(0.0, s_ms))),
+                            'endMs': int(round(max(0.0, e_ms))),
                             'timestampMs': None,
                             'confidence': None,
-                            'pageBreakAfter': wi == len(words_txt) - 1,
                         })
+                    if story_captions:
+                        story_captions[-1]['pageBreakAfter'] = True
+                else:
+                    words_txt = meta['caption'].split()
+                    if words_txt:
+                        slot = display_ms / len(words_txt)
+                        for wi, word in enumerate(words_txt):
+                            story_captions.append({
+                                'text': (' ' if story_captions else '') + word,
+                                'startMs': int(round(cursor_ms + wi * slot)),
+                                'endMs': int(round(cursor_ms + (wi + 1) * slot)),
+                                'timestampMs': None,
+                                'confidence': None,
+                                'pageBreakAfter': wi == len(words_txt) - 1,
+                            })
                 cursor_ms += display_ms - (crossfade / 30.0 * 1000.0 if si < len(scene_meta) - 1 else 0)
             lang = remotion_language_info(' '.join(str(s.get('narration') or '') for s in scenes[:8]), resolved_language, resolved_language)
             font = normalize_caption_font(story.get('captionFont') or options.get('captionFont')) or 'anton'
@@ -9362,6 +9877,13 @@ def story_render_main():
 
     if final_dur > 0.1 and abs(final_dur - duration_sum) > 0.35:
         log(f'warning: final duration {final_dur:.2f}s differs from scene total {duration_sum:.2f}s')
+    audio_info = ffprobe_audio_info(final_video) if os.path.exists(final_video) else {'has_audio_stream': False, 'has_audio': False, 'silent': None}
+    has_audio = bool(audio_info.get('has_audio'))
+    voice_name_used = ''
+    try:
+        voice_name_used = str(((options.get('voiceover') or {}).get('selectedVoiceName')) or ((options.get('voiceover') or {}).get('voiceName')) or '').strip()
+    except Exception:
+        voice_name_used = ''
     clip_row = {
         'project_id': cfg['projectId'],
         'title': (storyboard.get('title') or project.get('title') or 'Story video')[:200],
@@ -9378,6 +9900,7 @@ def story_render_main():
         'thumbnail_url': thumb_url,
         'kind': 'story',
         'outputs': {fmt.replace(':', 'x'): output_ref},
+        'breakdown': {'hasAudio': has_audio, 'hasAudioStream': bool(audio_info.get('has_audio_stream')), 'audioSilent': bool(audio_info.get('silent')) if audio_info.get('silent') is not None else None, 'voiceName': voice_name_used, 'voiceId': str(((options.get('voiceover') or {}).get('selectedVoiceId')) or '')},
         'post_copy': {'hook': (scenes[0].get('narration') or '')[:200], 'script': ' '.join([str(sc.get('narration') or '') for sc in scenes])[:2000]},
     }
     try:
@@ -9402,10 +9925,16 @@ def story_main():
         return story_script_main()
     elif stage == 'story_images':
         return story_images_main()
+    elif stage == 'story_voice':
+        return story_voice_main()
+    elif stage == 'story_voice_render':
+        # Re-voice and then render (reuses images/script).
+        story_voice_main()
+        return story_render_main()
     elif stage == 'story_render':
         return story_render_main()
     elif stage == 'story_full':
-        # do images if missing, then render
+        # do images if missing, then voice, then render
         project = story_get_project()
         storyboard = project.get('storyboard') if isinstance(project.get('storyboard'), dict) else {}
         scenes = storyboard.get('scenes') if isinstance(storyboard.get('scenes'), list) else []
@@ -9427,9 +9956,17 @@ def story_main():
             story_save_project({'status': 'storyboard_ready', 'error': (project.get('error') or 'Some images are missing. You can retry to continue.')[:500]})
             patch('jobs', 'id=eq.' + cfg['jobId'], {'status': 'done', 'progress': 100, 'stage': 'Waiting (images incomplete)'})
             return
-        return story_render_main()
-    elif stage == 'story_voice':
-        # voice only - fold into render for simplicity
+        # voice step (real, required when enabled)
+        project = story_get_project()
+        options = project.get('options') if isinstance(project.get('options'), dict) else {}
+        vo = options.get('voiceover') if isinstance(options.get('voiceover'), dict) else {}
+        if bool(vo.get('enabled', True)):
+            # run voicing unless already voiced with audio present
+            storyboard = project.get('storyboard') if isinstance(project.get('storyboard'), dict) else {}
+            scenes = storyboard.get('scenes') if isinstance(storyboard.get('scenes'), list) else []
+            needs_voice = any(isinstance(sc, dict) and not sc.get('audio_path') for sc in scenes)
+            if needs_voice or str(project.get('status') or '') != 'voiced':
+                story_voice_main()
         return story_render_main()
     else:
         raise RuntimeError('Unknown story stage: ' + str(stage))
