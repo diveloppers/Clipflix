@@ -45,6 +45,47 @@ export type TitleDuration = 'full' | '3s' | '10s';
 export type TitlePosition = 'top' | 'center' | 'bottom';
 export type TitleStyle = 'pill' | 'banner' | 'plain';
 export type CaptionAnchor = 'video' | 'canvas';
+export type PresenterCharacter = 'mascot' | 'robot' | 'fox' | 'human' | 'owl' | 'alien' | 'custom';
+export type PresenterPosition = 'bottom-left' | 'bottom-right' | 'top-left' | 'top-right';
+export type PresenterSize = 'S' | 'M' | 'L';
+export type PresenterMode = 'explainer' | 'narrator';
+export type PresenterTone = 'simple' | 'summary' | 'takeaway' | 'funny';
+export type MouthShape = 'closed' | 'small' | 'wide' | 'round' | 'smile';
+
+export type PresenterAlignment = {
+  characters: string[];
+  startTimes: number[];
+  endTimes: number[];
+};
+
+export type PresenterConfig = {
+  enabled: boolean;
+  disabledReason?: string;
+  character: PresenterCharacter;
+  position: PresenterPosition;
+  size: PresenterSize;
+  mode: PresenterMode;
+  tone: PresenterTone;
+  script: string;
+  colors?: {primary?: string; secondary?: string; accent?: string; ink?: string};
+  custom?: {
+    imageUrl: string;
+    mouthClosedUrl: string;
+    mouthOpenUrl: string;
+    hasRights: boolean;
+    name: string;
+  };
+  voice?: {
+    audioUrl: string;
+    text: string;
+    alignment: PresenterAlignment | null;
+    captions: CaptionToken[];
+    voiceId: string;
+    voiceName: string;
+    model: string;
+  } | null;
+  duck?: {volume: number; windows: Array<{start: number; end: number}>; muteDuringSpeech: boolean};
+};
 
 export type ClipProps = {
   format: Format;
@@ -73,6 +114,7 @@ export type ClipProps = {
   titleStyle?: TitleStyle;
   captionPositionY?: number;
   captionAnchor?: CaptionAnchor;
+  presenter?: PresenterConfig;
 };
 
 export type StoryScene = {
@@ -99,6 +141,7 @@ export type StoryProps = {
   crossfadeFrames: number;
   font: FontId;
   creditLine: string;
+  presenter?: PresenterConfig;
 };
 
 export const getTheme = (id: ThemeId): Theme => THEMES[id] || THEMES.viral;
@@ -136,6 +179,18 @@ export const clipDefaultProps: ClipProps = {
   titlePosition: 'top',
   titleStyle: 'pill',
   captionAnchor: 'video',
+  presenter: {
+    enabled: false,
+    character: 'mascot',
+    position: 'bottom-right',
+    size: 'M',
+    mode: 'explainer',
+    tone: 'simple',
+    script: '',
+    custom: {imageUrl: '', mouthClosedUrl: '', mouthOpenUrl: '', hasRights: false, name: ''},
+    voice: null,
+    duck: {volume: 0.15, windows: [], muteDuringSpeech: false},
+  },
 };
 
 export const storyDefaultProps: StoryProps = {
@@ -154,4 +209,16 @@ export const storyDefaultProps: StoryProps = {
   crossfadeFrames: 9,
   font: 'anton',
   creditLine: '',
+  presenter: {
+    enabled: false,
+    character: 'mascot',
+    position: 'bottom-right',
+    size: 'M',
+    mode: 'narrator',
+    tone: 'simple',
+    script: '',
+    custom: {imageUrl: '', mouthClosedUrl: '', mouthOpenUrl: '', hasRights: false, name: ''},
+    voice: null,
+    duck: {volume: 0.15, windows: [], muteDuringSpeech: false},
+  },
 };

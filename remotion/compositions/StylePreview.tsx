@@ -2,8 +2,9 @@ import React, {useMemo} from 'react';
 import {AbsoluteFill, useVideoConfig} from 'remotion';
 import {CaptionLayer} from '../components/CaptionLayer';
 import {HookTitle, ProgressBar} from '../components/Overlays';
+import {Presenter} from '../components/Presenter';
 import {FontLoader} from '../fonts';
-import {getTheme, type CaptionPreset, type CaptionSize, type ClipProps, type FontId, type Language, type ThemeId} from '../props';
+import {getTheme, type CaptionPreset, type CaptionSize, type ClipProps, type FontId, type Language, type PresenterConfig, type ThemeId} from '../props';
 
 const SAMPLE_WORDS = ['This', 'is', 'how', 'ClipFlix', 'animates', 'captions', 'in', 'seconds'];
 
@@ -24,6 +25,7 @@ export type StylePreviewProps = {
   titleDuration?: ClipProps['titleDuration'];
   titlePosition?: ClipProps['titlePosition'];
   titleStyle?: ClipProps['titleStyle'];
+  presenter?: PresenterConfig;
 };
 
 // Browser-only sample used by the Remotion Player on the options screen. It
@@ -99,7 +101,9 @@ export const StylePreview: React.FC<StylePreviewProps> = (props) => {
           captionAnchor={props.captionAnchor || 'video'}
           captionLines={2}
           captionFontSize={72}
+          presenter={props.presenter}
         />
+        <Presenter presenter={props.presenter} demo format={props.format || '9:16'} />
         {props.showCaptions !== false && (
           <CaptionLayer
             captions={captions as ClipProps['captions']}
@@ -118,6 +122,7 @@ export const StylePreview: React.FC<StylePreviewProps> = (props) => {
             titleText={props.hookText}
             titlePosition={props.titlePosition || 'top'}
             titleStyle={props.titleStyle || 'pill'}
+            presenter={props.presenter}
           />
         )}
         <ProgressBar theme={props.theme} visible={props.progressBar} />

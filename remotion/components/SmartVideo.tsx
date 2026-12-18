@@ -1,5 +1,5 @@
 import React, {useMemo} from 'react';
-import {OffthreadVideo, useCurrentFrame, useVideoConfig} from 'remotion';
+import {OffthreadVideo, useCurrentFrame, useVideoConfig, type VolumeProp} from 'remotion';
 import type {CropPlan, FaceSample} from '../props';
 
 function sampleAt(samples: FaceSample[], t: number): FaceSample | null {
@@ -32,7 +32,8 @@ export const SmartVideo: React.FC<{
   trimBefore: number;
   durationInFrames: number;
   crop: CropPlan;
-}> = ({src, trimBefore, durationInFrames, crop}) => {
+  volume?: VolumeProp;
+}> = ({src, trimBefore, durationInFrames, crop, volume = 1}) => {
   const frame = useCurrentFrame();
   const {width, height} = useVideoConfig();
   const samples = useMemo(() => [...(crop.samples || [])].sort((a, b) => a.t - b.t), [crop.samples]);
@@ -58,7 +59,7 @@ export const SmartVideo: React.FC<{
     return {srcW, srcH, scale, x, y};
   }, [point, width, height]);
 
-  const common = {src, trimBefore, durationInFrames};
+  const common = {src, trimBefore, durationInFrames, volume};
 
   if (geo) {
     return (

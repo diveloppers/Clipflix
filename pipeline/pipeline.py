@@ -6475,6 +6475,311 @@ def remotion_captions_from_words(words, start, end):
 
 DEFAULT_CAPTION_Y = {'9:16': 58, '1:1': 70, '4:5': 68, '16:9': 72}
 
+# ---- AI presenter: original cartoon character, voice and lip sync ----------
+PRESENTER_CHARACTERS = ['mascot', 'robot', 'fox', 'human', 'owl', 'alien', 'custom']
+PRESENTER_POSITIONS = ['bottom-left', 'bottom-right', 'top-left', 'top-right']
+PRESENTER_SIZES = ['S', 'M', 'L']
+PRESENTER_MODES = ['explainer', 'narrator']
+PRESENTER_TONES = ['simple', 'summary', 'takeaway', 'funny']
+PRESENTER_MAX_SECONDS = 180
+PRESENTER_FREE_MONTHLY_CHARS = 10000
+PRESENTER_TONE_TEXT = {
+    'simple': 'explain it simply',
+    'summary': 'give a quick summary',
+    'takeaway': 'state the key takeaway',
+    'funny': 'give a funny reaction',
+}
+
+
+def _presenter_pick(value, allowed, fallback):
+    s = str(value or '').strip().lower()
+    for a in allowed:
+        if str(a).lower() == s:
+            return a
+    return fallback
+
+
+def normalize_presenter_config(raw, duration_s=0, fmt='9:16'):
+    p = raw if isinstance(raw, dict) else {}
+    dur = max(0.0, float(duration_s or 0))
+    too_long = dur > PRESENTER_MAX_SECONDS
+    custom = p.get('custom') if isinstance(p.get('custom'), dict) else {}
+    colors = p.get('colors') if isinstance(p.get('colors'), dict) else {}
+    voice = p.get('voice') if isinstance(p.get('voice'), dict) else None
+    duck = p.get('duck') if isinstance(p.get('duck'), dict) else {}
+    windows = []
+    for w in (duck.get('windows') or [])[:500]:
+        if not isinstance(w, dict):
+            continue
+        try:
+            s, e = max(0.0, float(w.get('start') or 0)), max(0.0, float(w.get('end') or 0))
+        except Exception:
+            continue
+        if e > s:
+            windows.append({'start': round(s, 3), 'end': round(e, 3)})
+    return {
+        'enabled': bool(p.get('enabled')) and not too_long,
+        'disabledReason': 'The AI presenter is only available for clips up to 3 minutes.' if too_long else '',
+        'character': _presenter_pick(p.get('character'), PRESENTER_CHARACTERS, 'mascot'),
+        'position': _presenter_pick(p.get('position'), PRESENTER_POSITIONS, 'bottom-right'),
+        'size': _presenter_pick(p.get('size'), PRESENTER_SIZES, 'M'),
+        'mode': _presenter_pick(p.get('mode'), PRESENTER_MODES, 'explainer'),
+        'tone': _presenter_pick(p.get('tone'), PRESENTER_TONES, 'simple'),
+        'script': str(p.get('script') or '')[:1200],
+        'colors': {
+            'primary': str(colors.get('primary') or '')[:24],
+            'secondary': str(colors.get('secondary') or '')[:24],
+            'accent': str(colors.get('accent') or '')[:24],
+            'ink': str(colors.get('ink') or '')[:24],
+        },
+        'custom': {
+            'imageUrl': str(custom.get('imageUrl') or '')[:2000],
+            'mouthClosedUrl': str(custom.get('mouthClosedUrl') or '')[:2000],
+            'mouthOpenUrl': str(custom.get('mouthOpenUrl') or '')[:2000],
+            'hasRights': custom.get('hasRights') is True,
+            'name': str(custom.get('name') or '')[:120],
+        },
+        'voice': voice,
+        'duck': {
+            'volume': max(0.0, min(1.0, float(duck.get('volume', 0.15) or 0))),
+            'windows': windows,
+            'muteDuringSpeech': duck.get('muteDuringSpeech') is True,
+        },
+        'format': fmt,
+        'durationSeconds': round(dur, 3),
+    }
+
+
+def presenter_max_words(duration_s):
+    return max(4, int(round(max(0.0, float(duration_s or 0)) * 2.5)))
+
+
+def presenter_count_words(text, language='en'):
+    t = str(text or '').strip()
+    if not t:
+        return 0
+    code = str(language or 'en').lower().split('-')[0]
+    if code in ('ja', 'zh', 'ko', 'th'):
+        return len(re.sub(r'[\s\W_]+', '', t, flags=re.UNICODE))
+    return len([w for w in re.findall(r'\S+', t) if re.search(r'[\w\d]', w, flags=re.UNICODE)])
+
+
+def validate_explainer_script(text, duration_s, language='en'):
+    words = presenter_count_words(text, language)
+    max_words = presenter_max_words(duration_s)
+    hard_max = int(math.ceil(max_words * 1.15))
+    min_words = max(2, int(round(max_words * 0.35)))
+    if not str(text or '').strip():
+        return False, words, max_words, 'The explainer script is empty.'
+    if words > hard_max:
+        return False, words, max_words, f'Too long: {words} words, about {hard_max} fit at 2.5 words/second.'
+    if words < min_words:
+        return False, words, max_words, f'Very short: {words} words. Aim for about {max_words}.'
+    return True, words, max_words, ''
+
+
+def _presenter_trim_to_words(text, max_words, language='en'):
+    words = str(text or '').split()
+    if presenter_count_words(text, language) <= max_words or not words:
+        return str(text or '').strip()
+    out = ' '.join(words[:max_words]).strip()
+    # Prefer ending on a sentence boundary when it is close enough.
+    cut = max(out.rfind('.'), out.rfind('!'), out.rfind('?'))
+    if cut >= len(out) * 0.6:
+        out = out[:cut + 1]
+    else:
+        out = out.rstrip(',;:') + '.'
+    return out
+
+
+def generate_explainer_script(transcript, summary, ai_query, tone, language, duration_s):
+    max_words = presenter_max_words(duration_s)
+    prompt = (
+        'You write one short spoken line for an original cartoon AI presenter that explains a video clip.\n'
+        f'Tone: {PRESENTER_TONE_TEXT.get(tone, PRESENTER_TONE_TEXT["simple"])}.\n'
+        f'Language: {language or "en"}. Write in that language only.\n'
+        f'Hard limit: at most {max_words} words (about 2.5 words per second for {int(round(float(duration_s or 0)))} seconds).\n'
+        'Use only facts found in the transcript or summary. Never invent names, numbers or quotes.\n'
+        'The presenter is a cartoon character, not a real person. Do not imitate a real person or a copyrighted character.\n'
+        'Return ONLY valid JSON: {"script":"the spoken line"}.\n'
+        + (f'The user asked for: {str(ai_query)[:400]}\n' if ai_query else '')
+        + (f'Video summary: {str(summary)[:900]}\n' if summary else '')
+        + (f'Transcript of this clip: {str(transcript)[:2400]}\n' if transcript else '')
+    )
+    res = llm(prompt, system='You write short presenter lines. Reply with ONLY valid JSON.', temperature=0.5, tag='presenter-script')
+    text = ''
+    if isinstance(res, dict):
+        text = str(res.get('script') or res.get('text') or '').strip()
+    elif isinstance(res, str):
+        text = res.strip()
+    ok, words, _max, reason = validate_explainer_script(text, duration_s, language)
+    if not ok and words > presenter_max_words(duration_s):
+        log('presenter script too long, trimming: ' + reason)
+        text = _presenter_trim_to_words(text, presenter_max_words(duration_s), language)
+    return text[:1200]
+
+
+def _normalize_presenter_alignment(alignment):
+    """Keep only the JSON shape the renderer understands: characters + times."""
+    if not isinstance(alignment, dict):
+        return None
+    chars = alignment.get('characters') or alignment.get('chars') or []
+    starts = alignment.get('character_start_times_seconds') or alignment.get('char_start_times_seconds') or alignment.get('startTimes') or []
+    ends = alignment.get('character_end_times_seconds') or alignment.get('char_end_times_seconds') or alignment.get('endTimes') or []
+    n = min(len(chars), len(starts), len(ends))
+    if not n:
+        return None
+    try:
+        return {
+            'characters': [str(c) for c in chars[:n]],
+            'startTimes': [max(0.0, float(v)) for v in starts[:n]],
+            'endTimes': [max(0.0, float(v)) for v in ends[:n]],
+        }
+    except Exception:
+        return None
+
+
+def _speech_windows_from_alignment(alignment, pad=0.1, min_gap=0.18):
+    if not isinstance(alignment, dict):
+        return []
+    chars = alignment.get('characters') or alignment.get('chars') or []
+    starts = alignment.get('character_start_times_seconds') or alignment.get('char_start_times_seconds') or []
+    ends = alignment.get('character_end_times_seconds') or alignment.get('char_end_times_seconds') or []
+    windows = []
+    for ch, s, e in zip(chars, starts, ends):
+        if not str(ch or '').strip():
+            continue
+        try:
+            s, e = max(0.0, float(s) - pad), max(0.0, float(e) + pad)
+        except Exception:
+            continue
+        if windows and s <= windows[-1]['end'] + min_gap:
+            windows[-1]['end'] = max(windows[-1]['end'], e)
+        else:
+            windows.append({'start': s, 'end': e})
+    return [{'start': round(w['start'], 3), 'end': round(w['end'], 3)} for w in windows]
+
+
+def _presenter_caption_tokens(alignment, duration_s):
+    timings = _alignment_to_word_timings(alignment)
+    out = []
+    for t in timings[:2000]:
+        w = str(t.get('word') or '').strip()
+        if not w:
+            continue
+        out.append({
+            'text': (' ' if out else '') + w,
+            'startMs': max(0, int(round(float(t.get('start') or 0) * 1000))),
+            'endMs': max(1, int(round(float(t.get('end') or 0) * 1000))),
+            'timestampMs': None,
+            'confidence': None,
+        })
+    return out
+
+
+def _resolve_presenter_voice(options, language, caption_language, text):
+    options = options if isinstance(options, dict) else {}
+    vo = options.get('voiceover') if isinstance(options.get('voiceover'), dict) else {}
+    gender = _norm_voice_gender(vo.get('gender') or vo.get('voiceGender') or options.get('voiceGender'))
+    voices = []
+    try:
+        voices = elevenlabs_fetch_voices()
+    except Exception as e:
+        log('presenter: could not load voices: ' + safe_msg(e)[:180])
+    voice_id = str(vo.get('voiceId') or vo.get('voice_id') or vo.get('selectedVoiceId') or '').strip()
+    voice_name = str(vo.get('voiceName') or vo.get('selectedVoiceName') or '').strip()
+    if voice_id:
+        return voice_id, voice_name, voices, 'Selected voice.'
+    picked_id, picked_reason, picked_name, _err = pick_voice_with_llm(
+        voices,
+        video_summary=text[:700],
+        topics=[],
+        language=language,
+        clip_tone='short explainer',
+        caption_language=caption_language,
+        gender=gender,
+    )
+    if picked_id:
+        return picked_id, picked_name or picked_id, voices, picked_reason or 'AI picked a voice.'
+    fb = elevenlabs_pick_premade_fallback(voices, gender=gender)
+    if fb:
+        return fb.get('voice_id'), fb.get('name') or fb.get('voice_id'), voices, 'Default premade voice.'
+    return '', '', voices, 'No ElevenLabs voice available.'
+
+
+def prepare_presenter_for_clip(presenter_raw, *, duration_s, clip_id, words, language, caption_language, options, summary='', ai_query='', source_text='', fmt='9:16'):
+    """Return a render-ready presenter dict. Explainer voices are generated once
+    per clip and stored in Supabase under {userId}/avatars/."""
+    p = normalize_presenter_config(presenter_raw, duration_s, fmt)
+    if not p.get('enabled'):
+        return p
+    if p.get('mode') == 'narrator':
+        # Narrator mode rides the existing narration; no extra voice or ducking.
+        p['voice'] = None
+        p['duck'] = {'volume': p['duck'].get('volume', 0.15), 'windows': [], 'muteDuringSpeech': False}
+        return p
+
+    transcript = source_text or ' '.join(str(w.get('w') or w.get('word') or '') for w in (words or []))
+    text = str(p.get('script') or '').strip()
+    if not text:
+        try:
+            text = generate_explainer_script(transcript, summary, ai_query, p.get('tone'), language, duration_s)
+        except Exception as e:
+            log('presenter script generation failed: ' + safe_msg(e)[:240])
+            text = ''
+    if not text:
+        return p
+    p['script'] = text
+
+    if not elevenlabs_key():
+        log('presenter: ELEVENLABS_API_KEY missing, voice skipped')
+        return p
+    try:
+        voice_id, voice_name, voices, reason = _resolve_presenter_voice(options, language, caption_language, text)
+        if not voice_id:
+            log('presenter: ' + reason)
+            return p
+        lang = normalize_lang_code(language)
+        model_id = elevenlabs_best_model(lang)
+        audio, used_voice, used_name, warning, alignment, used_model = elevenlabs_tts_with_fallback(
+            text, voice_id, voices, model_id=model_id, language_code=lang, want_timestamps=True,
+        )
+        if warning:
+            log('presenter voice warning: ' + warning)
+        keyhash = hashlib.sha256((text + '|' + str(used_voice) + '|' + str(used_model)).encode('utf-8')).hexdigest()[:12]
+        storage_path = f"{cfg.get('userId', '')}/avatars/presenter_{clip_id or 'clip'}_{keyhash}.mp3"
+        local = f'presenter_{clip_id or "clip"}_{keyhash}.mp3'
+        try:
+            with open(local, 'wb') as f:
+                f.write(audio)
+            storage_put(local, storage_path, 'audio/mpeg', bucket=BUCKET)
+        finally:
+            try:
+                os.remove(local)
+            except Exception:
+                pass
+        windows = _speech_windows_from_alignment(alignment)
+        p['voice'] = {
+            'audioUrl': storage_path,
+            'text': text,
+            'alignment': _normalize_presenter_alignment(alignment),
+            'captions': _presenter_caption_tokens(alignment, duration_s),
+            'voiceId': str(used_voice or voice_id),
+            'voiceName': str(used_name or voice_name or ''),
+            'model': str(used_model or model_id or ''),
+        }
+        p['duck'] = {
+            'volume': max(0.0, min(1.0, float(p['duck'].get('volume', 0.15) or 0.15))),
+            'windows': windows,
+            'muteDuringSpeech': bool(p['duck'].get('muteDuringSpeech')),
+        }
+        log(f"presenter voice ready: {len(text)} chars, voice={p['voice']['voiceName'] or used_voice}, windows={len(windows)}")
+    except Exception as e:
+        log('presenter voice failed: ' + safe_msg(e)[:300])
+    return p
+
+
+
 def _norm_title_duration(v):
     s = str(v or '').strip().lower()
     if s in ('3', '3s', 'first3', 'first_3'): return '3s'
@@ -6527,7 +6832,7 @@ def resolve_overlay_config(options, fmt='9:16'):
         'caption': {'positionY': y, 'anchor': anchor},
     }
 
-def build_remotion_clip_props(cs, ce, fmt, options, language, caption_language, words, caption_words, work_source, choice, lower_third=''):
+def build_remotion_clip_props(cs, ce, fmt, options, language, caption_language, words, caption_words, work_source, choice, lower_third='', presenter=None):
     seconds = max(0.5, float(ce) - float(cs))
     frames = max(1, min(5400, int(round(seconds * 30))))
     script_text = ' '.join(str(w.get('w', '')) for w in (caption_words or words or [])[:120])
@@ -6545,6 +6850,10 @@ def build_remotion_clip_props(cs, ce, fmt, options, language, caption_language, 
             log('remotion face tracking unavailable: ' + safe_msg(e))
     overlay = resolve_overlay_config(options, fmt)
     hook = overlay['title'].get('text') or str(choice.get('hook') or '')
+    caption_list = [] if options.get('captions') is False else remotion_captions_from_words(caption_words or words, cs, ce)
+    p_cfg = presenter or {}
+    if p_cfg.get('enabled') and p_cfg.get('mode') == 'explainer' and isinstance(p_cfg.get('voice'), dict) and p_cfg['voice'].get('captions'):
+        caption_list = p_cfg['voice']['captions'][:5000]
     return {
         'format': fmt if fmt in REMOTION_FORMAT_SIZES else '9:16',
         'template': choice.get('template') or 'clip_modern',
@@ -6558,7 +6867,7 @@ def build_remotion_clip_props(cs, ce, fmt, options, language, caption_language, 
         'clipStart': float(cs),
         'clipEnd': float(ce),
         'crop': crop,
-        'captions': [] if options.get('captions') is False else remotion_captions_from_words(caption_words or words, cs, ce),
+        'captions': caption_list,
         'hookText': str(hook)[:300],
         'showHook': bool(overlay['title']['enabled']) and bool(hook),
         'emojis': choice.get('emojis') or {},
@@ -6572,6 +6881,7 @@ def build_remotion_clip_props(cs, ce, fmt, options, language, caption_language, 
         'titleStyle': overlay['title']['style'],
         'captionPositionY': overlay['caption']['positionY'],
         'captionAnchor': overlay['caption']['anchor'],
+        'presenter': presenter or normalize_presenter_config({}, seconds, fmt),
     }
 
 def start_remotion_render(kind, specs, estimate_seconds, editor=None):
@@ -7578,8 +7888,20 @@ def generate_main():
             cw_caps = [w for w in caption_words if float(w['s']) >= cs - 0.05 and float(w['e']) <= ce + 0.05]
             if remotion_engine_for(options, ce - cs) == 'remotion' and not vo_enabled:
                 choice = remotion_plan[i] if isinstance(remotion_plan, list) and i < len(remotion_plan) else {}
+                presenter_cfg = prepare_presenter_for_clip(
+                    options.get('presenter'),
+                    duration_s=ce - cs,
+                    clip_id=str(c['id']),
+                    words=(cw_caps or cw),
+                    language=language,
+                    caption_language=caption_language,
+                    options=options,
+                    summary=((insights.get('summary') or '') if isinstance(insights, dict) else ''),
+                    ai_query=str(cfg.get('aiQuery') or ''),
+                    fmt=(output_formats[0] if output_formats else '9:16'),
+                )
                 for fmt in output_formats:
-                    props = build_remotion_clip_props(cs, ce, fmt, options, language, caption_language, cw, cw_caps, work_source, choice)
+                    props = build_remotion_clip_props(cs, ce, fmt, options, language, caption_language, cw, cw_caps, work_source, choice, presenter=presenter_cfg)
                     remotion_specs.append({
                         'clipId': c['id'], 'index': i, 'format': fmt, 'props': props,
                         'fallbackWords': [
@@ -9904,6 +10226,20 @@ def story_render_main():
             font = normalize_caption_font(story.get('captionFont') or options.get('captionFont')) or 'anton'
             if font not in REMOTION_FONT_IDS:
                 font = 'noto_sans' if lang['dir'] == 'rtl' else 'anton'
+            story_words = [{'w': str(t.get('text') or '').strip(), 's': float(t.get('startMs') or 0) / 1000.0, 'e': float(t.get('endMs') or 0) / 1000.0} for t in story_captions]
+            presenter_cfg = prepare_presenter_for_clip(
+                options.get('presenter'),
+                duration_s=total_frames / 30.0,
+                clip_id='story',
+                words=story_words,
+                language=resolved_language,
+                caption_language=resolved_language,
+                options=options,
+                summary=str(storyboard.get('title') or ''),
+                ai_query=str(cfg.get('aiQuery') or ''),
+                source_text=' '.join(str(s.get('caption') or s.get('narration') or '') for s in scenes[:20]),
+                fmt=fmt,
+            )
             props = {
                 'format': fmt,
                 'template': 'story_animated',
@@ -9920,6 +10256,7 @@ def story_render_main():
                 'crossfadeFrames': crossfade,
                 'font': font,
                 'creditLine': str(options.get('creditLine') or '')[:160],
+                'presenter': presenter_cfg,
             }
             estimate = int(30 + sum(20 + s['durationInFrames'] / 30.0 * 0.7 for s in story_scenes))
             spec = {'clipId': None, 'index': 0, 'format': fmt, 'props': props, 'kind': 'story'}
@@ -10277,8 +10614,21 @@ def rerender_remotion_main():
         for w in words if float(w.get('s', 0)) >= cs - 0.05 and float(w.get('e', 0)) <= ce + 0.05
     ]
     specs = []
+    saved_plan = clip.get('plan') if isinstance(clip.get('plan'), dict) else {}
+    presenter_raw = (saved_plan.get('presenter') if isinstance(saved_plan.get('presenter'), dict) else None) or saved.get('presenter') or options.get('presenter')
+    presenter_cfg = prepare_presenter_for_clip(
+        presenter_raw,
+        duration_s=ce - cs,
+        clip_id=clip_id,
+        words=window_words,
+        language=language,
+        caption_language=caption_language,
+        options=options,
+        ai_query=str(cfg.get('aiQuery') or ''),
+        fmt=formats[0] if formats else '9:16',
+    )
     for fmt in formats:
-        props = build_remotion_clip_props(cs, ce, fmt, options, language, caption_language, words, window_words, work_source, choice)
+        props = build_remotion_clip_props(cs, ce, fmt, options, language, caption_language, words, window_words, work_source, choice, presenter=presenter_cfg)
         specs.append({'clipId': clip_id, 'index': 0, 'format': fmt, 'props': props, 'fallbackWords': window_words})
     rmeta = dict(saved)
     for key in ('template', 'captionPreset', 'theme', 'emojis', 'hook'):
@@ -10316,6 +10666,8 @@ def render_fallback_main():
     fb = options.get('remotionFallback') if isinstance(options.get('remotionFallback'), dict) else {}
     specs = fb.get('specs') if isinstance(fb.get('specs'), list) else []
     warnings = [str(w) for w in (fb.get('warnings') or []) if str(w or '').strip()]
+    if any(isinstance(s, dict) and isinstance(s.get('props'), dict) and (s['props'].get('presenter') or {}).get('enabled') for s in specs):
+        warnings.append('The AI presenter was skipped because the animated render failed; the clip was rendered with Fast (FFmpeg) instead.')
     if not specs:
         patch('jobs', 'id=eq.' + cfg['jobId'], {'status': 'done', 'progress': 100, 'stage': 'Done'})
         patch('projects', 'id=eq.' + cfg['projectId'], {'status': 'done'})
@@ -10692,7 +11044,19 @@ def clip_editor_render_main():
             'hook': title_text,
             'emojis': {},
         }
-        props = build_remotion_clip_props(cs, ce, fmt, options, language, caption_language, words, words, source_file, choice)
+        presenter_cfg = prepare_presenter_for_clip(
+            plan.get('presenter'),
+            duration_s=ce - cs,
+            clip_id=clip_id,
+            words=words,
+            language=language,
+            caption_language=caption_language,
+            options=options,
+            summary=str(project.get('summary') or ''),
+            ai_query=str(cfg.get('aiQuery') or ''),
+            fmt=fmt,
+        )
+        props = build_remotion_clip_props(cs, ce, fmt, options, language, caption_language, words, words, source_file, choice, presenter=presenter_cfg)
         props['sourceUrl'] = 'source.mp4'
         props['hookText'] = title_text
         props['showHook'] = title.get('enabled') is not False and bool(title_text)

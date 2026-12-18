@@ -10,6 +10,7 @@ import {
   estimateRemotionJobSeconds,
   formatEstimate,
 } from '../../lib/remotionOptions.mjs';
+import PresenterOptions from './PresenterOptions';
 
 // The Player is fetched only when this component actually renders the
 // animated preview, so the rest of the app stays light.
@@ -54,6 +55,9 @@ export default function RemotionOptions({
   titleDuration = 'full',
   titlePosition = 'top',
   titleStyle = 'pill',
+  presenter,
+  setPresenter,
+  durationSeconds = 0,
 }) {
   const autoId = useId();
   const radioName = inputName || ('render-engine-' + autoId.replace(/:/g, ''));
@@ -138,14 +142,23 @@ export default function RemotionOptions({
                 hookText='Your hook goes here'
                 showHook
                 showCaptions={showCaptions}
-                format={format}
                 captionPositionY={captionPositionY}
                 captionAnchor={captionAnchor}
                 titleDuration={titleDuration}
                 titlePosition={titlePosition}
                 titleStyle={titleStyle}
+                presenter={presenter}
               />
             </div>
+          )}
+          {setPresenter && (
+            <PresenterOptions
+              presenter={presenter}
+              setPresenter={setPresenter}
+              format={format}
+              durationSeconds={durationSeconds}
+              language={language}
+            />
           )}
         </div>
       )}

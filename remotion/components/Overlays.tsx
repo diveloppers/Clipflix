@@ -1,8 +1,9 @@
 import React from 'react';
 import {interpolate, spring, useCurrentFrame, useVideoConfig} from 'remotion';
 import {captionFontFamily} from '../fonts';
-import {getTheme, type ClipProps} from '../props';
+import {getTheme, type ClipProps, type PresenterConfig} from '../props';
 import {resolveCaptionLayout, resolveTitleLayout, type OverlayLayoutInput} from '../layout';
+import {avoidObstacle, presenterRect} from '../../lib/presenter.mjs';
 
 export const HookTitle: React.FC<{
   text: string;
@@ -18,7 +19,8 @@ export const HookTitle: React.FC<{
   captionLines?: number;
   captionFontSize?: number;
   cropMode?: 'face' | 'blur';
-}> = ({text, theme, font, language, titleDuration = 'full', titlePosition = 'top', titleStyle = 'pill', format = '9:16', captionPositionY, captionAnchor = 'video', captionLines = 2, captionFontSize = 62, cropMode = 'blur'}) => {
+  presenter?: PresenterConfig;
+}> = ({text, theme, font, language, titleDuration = 'full', titlePosition = 'top', titleStyle = 'pill', format = '9:16', captionPositionY, captionAnchor = 'video', captionLines = 2, captionFontSize = 62, cropMode = 'blur', presenter}) => {
   const frame = useCurrentFrame();
   const {fps, durationInFrames, width, height} = useVideoConfig();
   if (!text) return null;
@@ -79,6 +81,17 @@ export const HookTitle: React.FC<{
         if (up >= safeTop) titleY = up;
       }
     }
+  }
+
+  if (presenter?.enabled) {
+    const sa = title.safeAreas;
+    const pr = presenterRect({canvasW: width, canvasH: height, position: presenter.position, size: presenter.size, safeAreas: sa});
+    const moved = avoidObstacle(
+      {x: width * 0.06, y: titleY, w: width * 0.88, h: title.h, right: width * 0.94, bottom: titleY + title.h},
+      pr,
+      {canvasH: height, safeTop: sa.top, safeBottom: sa.bottom, gap: Math.round(height * 0.015)},
+    );
+    titleY = moved.y;
   }
 
   // auto-shrink font to fit 2 lines

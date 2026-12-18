@@ -8,6 +8,8 @@ import { Player } from '@remotion/player';
 import { ClipAnimated } from '../../remotion/compositions/ClipAnimated';
 import { FORMAT_SIZES } from '../../lib/remotionOptions.mjs';
 import { CAPTION_Y_PRESETS } from '../../lib/overlayLayout.mjs';
+import { normalizePresenter } from '../../lib/presenter.mjs';
+import PresenterOptions from './PresenterOptions';
 import { supabase } from '../../lib/supabase';
 import {
   CAPTION_ANCHORS,
@@ -208,6 +210,7 @@ export default function ClipEditor({ projectId, clip, onClose, onChanged }) {
       titleStyle: plan.title.style,
       captionPositionY: plan.captions.positionY,
       captionAnchor: plan.captions.anchor,
+      presenter: plan.presenter,
     };
   }, [captions, plan, previewRange, rawUrl]);
 
@@ -245,8 +248,18 @@ export default function ClipEditor({ projectId, clip, onClose, onChanged }) {
     });
   };
 
-  const setWordText = (idx, text) => {
-    setPlan((prev) => prev ? {...prev, words: prev.words.map((w, i) => (i === idx ? {...w, w: text} : w))} : prev);
+  const setPresenter = (updater) => {
+    setPlan((prev) => {
+      if (!prev) return prev;
+      const next = typeof updater === 'function' ? updater(prev.presenter) : updater;
+      return {
+        ...prev,
+        presenter: normalizePresenter(next, { durationSeconds: prev.trim.end - prev.trim.start, format: prev.format }),
+      };
+    });
+  };
+
+  const setWordText = (idx, text) => {    setPlan((prev) => prev ? {...prev, words: prev.words.map((w, i) => (i === idx ? {...w, w: text} : w))} : prev);
   };
 
   const splitLine = (li, afterIdx) => {
@@ -537,6 +550,21 @@ export default function ClipEditor({ projectId, clip, onClose, onChanged }) {
             </div>
             <p className='tiny' style={{ marginBottom: 0 }}>Estimated render: {formatEstimate(estimateSeconds)}. Sandbox jobs stop at 45 minutes; shorter clips or Fast are safer.</p>
           </div>
+
+          {plan.engine === 'remotion' ? (
+            <PresenterOptions
+              presenter={plan.presenter}
+              setPresenter={setPresenter}
+              format={plan.format}
+              durationSeconds={plan.trim.end - plan.trim.start}
+              language={plan.captions.language}
+              compact
+            />
+          ) : (
+            <div className='editor-section'>
+              <p className='tiny' style={{ margin: 0 }}>The AI presenter is available with the Animated (Remotion) engine. Switch the engine above to add one.</p>
+            </div>
+          )}
         </div>
       </div>
 

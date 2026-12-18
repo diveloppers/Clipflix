@@ -2,8 +2,10 @@ import React, {useMemo} from 'react';
 import {AbsoluteFill, Audio, Img, interpolate, Sequence, useCurrentFrame, useVideoConfig} from 'remotion';
 import {CaptionLayer} from '../components/CaptionLayer';
 import {CreditLine, ProgressBar} from '../components/Overlays';
+import {Presenter} from '../components/Presenter';
 import {captionFontFamily, FontLoader} from '../fonts';
 import {CAPTION_SIZE_PX, getTheme, type KenBurns, type StoryProps} from '../props';
+import {volumeAtTime} from '../../lib/presenter.mjs';
 
 const kenBurnsStyle = (kind: KenBurns, p: number): React.CSSProperties => {
   if (kind === 'zoom-out') return {transform: `scale(${1.16 - p * 0.12})`};
@@ -22,7 +24,11 @@ const Scene: React.FC<{
   first: boolean;
   last: boolean;
   theme: StoryProps['theme'];
-}> = ({src, narrationUrl, durationInFrames, caption, kenBurns, crossfade, first, last, theme}) => {
+  startFrame: number;
+  duckWindows?: Array<{start: number; end: number}>;
+  duckVolume?: number;
+  muteDuringSpeech?: boolean;
+}> = ({src, narrationUrl, durationInFrames, caption, kenBurns, crossfade, first, last, theme, startFrame, duckWindows = [], duckVolume = 0.15, muteDuringSpeech = false}) => {
   const frame = useCurrentFrame();
   const pal = getTheme(theme);
   const progress = interpolate(frame, [0, Math.max(1, durationInFrames - 1)], [0, 1], {
@@ -36,7 +42,14 @@ const Scene: React.FC<{
   return (
     <AbsoluteFill style={{opacity, background: pal.bg}}>
       <Img src={src} style={{width: '100%', height: '100%', objectFit: 'cover', ...kenBurnsStyle(kenBurns, progress)}} />
-      {narrationUrl ? <Audio src={narrationUrl} /> : null}
+      {narrationUrl ? (
+        <Audio
+          src={narrationUrl}
+          volume={duckWindows.length
+            ? (f: number) => volumeAtTime(duckWindows, (startFrame + f) / 30, {duckVolume, muteDuringSpeech})
+            : 1}
+        />
+      ) : null}
       {caption ? (
         <div
           style={{
@@ -92,6 +105,10 @@ export const StoryAnimated: React.FC<StoryProps> = (props) => {
             first={i === 0}
             last={i === props.scenes.length - 1}
             theme={props.theme}
+            startFrame={starts[i]}
+            duckWindows={props.presenter?.enabled ? (props.presenter.duck?.windows || []) : []}
+            duckVolume={props.presenter?.duck?.volume ?? 0.15}
+            muteDuringSpeech={!!props.presenter?.duck?.muteDuringSpeech}
           />
         </Sequence>
       ))}
@@ -105,8 +122,11 @@ export const StoryAnimated: React.FC<StoryProps> = (props) => {
           language={props.language}
           emojis={{}}
           showEmojis={false}
+          format={props.format}
+          presenter={props.presenter}
         />
       )}
+      <Presenter presenter={props.presenter} format={props.format} narrationUrl={props.scenes.find((s) => s.narrationUrl)?.narrationUrl || ''} captions={props.captions} />
       {props.introTitle && (
         <AbsoluteFill
           dir={rtl ? 'rtl' : 'ltr'}
