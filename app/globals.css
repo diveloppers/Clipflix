@@ -198,6 +198,11 @@ input:disabled,select:disabled,textarea:disabled{opacity:.55;cursor:not-allowed}
 .nav-btn .ico{font-size:20px;line-height:1}
 .nav-btn.active{color:#fff;background:var(--accent-soft)}
 .nav-btn.active .ico{color:var(--accent)}
+.nav-btn.nav-create{position:relative;overflow:visible}
+.nav-btn.nav-create .nav-create-ico{width:52px;height:52px;border-radius:999px;background:linear-gradient(135deg,var(--accent),var(--accent2));color:#fff;display:flex;align-items:center;justify-content:center;font-size:28px;line-height:1;box-shadow:0 8px 24px rgba(0,0,0,.35),0 0 0 4px rgba(10,10,14,.95);margin-top:-26px;margin-bottom:2px}
+.nav-btn.nav-create.active{background:transparent;color:#fff}
+.nav-btn.nav-create.active .nav-create-ico{color:#fff}
+.nav-btn.nav-create .nav-create-label{font-size:11px}
 @media(min-width:980px){.bottom-nav{display:none}}
 
 /* Stats */

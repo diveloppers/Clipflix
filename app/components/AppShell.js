@@ -5,20 +5,14 @@ const NAV = [
   { id: 'create', label: 'Create', icon: '＋' },
   { id: 'processing', label: 'Processing', icon: '◔' },
   { id: 'projects', label: 'Projects', icon: '▦' },
-  { id: 'templates', label: 'Templates', icon: '✦' },
-  { id: 'tools', label: 'AI Tools', icon: '⚡' },
-  { id: 'analytics', label: 'Analytics', icon: '◔' },
-  { id: 'notifications', label: 'Notifications', icon: '◌' },
-  { id: 'plans', label: 'Plans', icon: '◈' },
   { id: 'account', label: 'Account', icon: '◉' },
 ];
 
 const MOBILE = [
   { id: 'home', label: 'Home', icon: '⌂' },
-  { id: 'create', label: 'Create', icon: '＋' },
   { id: 'processing', label: 'Processing', icon: '◔' },
+  { id: 'create', label: 'Create', icon: '＋', primary: true },
   { id: 'projects', label: 'Projects', icon: '▦' },
-  { id: 'tools', label: 'Tools', icon: '⚡' },
   { id: 'account', label: 'Account', icon: '◉' },
 ];
 
@@ -63,9 +57,14 @@ export function AppShell({ tab, onTab, activeCount = 0, notifCount = 0, children
 
         <nav className='bottom-nav' aria-label='Mobile navigation'>
           {MOBILE.map((item) => (
-            <button key={item.id} className={'nav-btn' + (tab === item.id ? ' active' : '')} onClick={() => onTab(item.id)}>
-              <span className='ico'>{item.icon}</span>
-              <span>{item.label}</span>
+            <button
+              key={item.id}
+              className={'nav-btn' + (tab === item.id ? ' active' : '') + (item.primary ? ' nav-create' : '')}
+              onClick={() => onTab(item.id)}
+              aria-label={item.label}
+            >
+              <span className={'ico' + (item.primary ? ' nav-create-ico' : '')}>{item.icon}</span>
+              <span className={item.primary ? 'nav-create-label' : ''}>{item.label}</span>
             </button>
           ))}
         </nav>
