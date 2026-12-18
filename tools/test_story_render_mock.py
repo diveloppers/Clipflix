@@ -418,13 +418,14 @@ def main():
 
     tts_meta = []
 
-    def fake_tts(text, voice_id, voices_cache, model_id='eleven_multilingual_v2', language_code=None, voice_settings=None, gender=None):
+    def fake_tts(text, voice_id, voices_cache, model_id='eleven_multilingual_v2', language_code=None, voice_settings=None, gender=None, want_timestamps=False):
         tts_calls.append(text)
-        tts_meta.append({'text': text, 'model_id': model_id, 'language_code': language_code, 'voice_settings': voice_settings})
+        tts_meta.append({'text': text, 'model_id': model_id, 'language_code': language_code, 'voice_settings': voice_settings, 'want_timestamps': want_timestamps})
         out = workroot / f'tts_{len(tts_calls)}.mp3'
         dur, data = make_mp3_bytes(text, out)
         tts_raw_durations[text] = dur
-        return data, voice_id, 'Mock Voice', None
+        # Return (audio, voice_id, voice_name, warning, alignment, model) to match elevenlabs_tts_with_fallback.
+        return data, voice_id, 'Mock Voice', None, None, model_id
 
     orig_pick_voice = pipeline.pick_voice_with_llm
     pipeline.story_llm_json = fake_llm_json
