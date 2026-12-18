@@ -272,7 +272,7 @@ export async function POST(req) {
 
   const hasSource = Array.isArray(project.source_parts) && project.source_parts.length > 0;
   const legacyBlobSource = !hasSource && !!project.source_blob_url && /blob\.vercel-storage\.com/i.test(String(project.source_blob_url));
-  const storyStages = new Set(['story_script','story_images','story_voice','story_render','story_full']);
+  const storyStages = new Set(['story_script','story_images','story_voice','story_render','story_full','story_voice_render']);
   const clipFallbackStage = stage === 'render_clip_fallback';
   const clipRerenderStage = stage === 'rerender_clip_remotion';
   const requestedStage = clipFallbackStage
@@ -310,7 +310,7 @@ export async function POST(req) {
     try {
       const { data: p } = await sb.from('projects').select('status,source_parts').eq('id', j.project_id).maybeSingle();
       const pStatus = String(p?.status || '');
-      const terminal = pStatus === 'done' || pStatus === 'failed' || pStatus === 'fetched' || pStatus === 'storyboard_ready';
+      const terminal = pStatus === 'done' || pStatus === 'failed' || pStatus === 'fetched' || pStatus === 'storyboard_ready' || pStatus === 'voiced';
       if (!terminal) {
         const hasParts = Array.isArray(p?.source_parts) && p.source_parts.length > 0;
         const msg = hasParts
@@ -395,7 +395,7 @@ export async function POST(req) {
     if (!groqKey) return fail('Missing GROQ_API_KEY in Vercel environment variables.');
     if (!openrouterKey && !deepseekKey) return fail('Missing OPENROUTER_API_KEY or DEEPSEEK_API_KEY in Vercel environment variables.');
   }
-  // Story stages need AI keys. Scripting needs LLM; imaging needs Cloudflare (checked in pipeline/UI too); voicing needs ElevenLabs (optional fallback).
+  // Story stages need AI keys. Scripting needs LLM; imaging needs Cloudflare (checked in pipeline/UI too); voicing needs ElevenLabs.
   if (String(requestedStage).startsWith('story_')) {
     if (!openrouterKey && !deepseekKey) return fail('Missing OPENROUTER_API_KEY or DEEPSEEK_API_KEY in Vercel environment variables.');
     // Groq only required when we'll need to transcribe a source video with no transcript (checked loosely here)
@@ -406,10 +406,18 @@ export async function POST(req) {
       if (!trow) return fail('Missing GROQ_API_KEY in Vercel environment variables (needed to transcribe the video).');
     }
     // Cloudflare keys are required for image generation steps
-    if (requestedStage === 'story_images' || requestedStage === 'story_render' || requestedStage === 'story_full') {
+    if (requestedStage === 'story_images' || requestedStage === 'story_render' || requestedStage === 'story_full' || requestedStage === 'story_voice_render') {
       const cfId = (process.env.CLOUDFLARE_ACCOUNT_ID || '').trim();
       const cfTok = (process.env.CLOUDFLARE_API_TOKEN || '').trim();
       if (!cfId || !cfTok) return fail('Missing CLOUDFLARE_ACCOUNT_ID or CLOUDFLARE_API_TOKEN in Vercel environment variables.');
+    }
+    if (requestedStage === 'story_voice' || requestedStage === 'story_voice_render' || requestedStage === 'story_render' || requestedStage === 'story_full') {
+      const vo = (options && options.voiceover && typeof options.voiceover === 'object') ? options.voiceover : {};
+      const voiceEnabled = vo.enabled !== false;
+      const allowNoVoiceFallback = !!vo.allowNoVoiceFallback;
+      if (voiceEnabled && !elevenlabsKey && !allowNoVoiceFallback) {
+        return fail('Missing ELEVENLABS_API_KEY. Add it in Vercel environment variables (Production/Preview/Development as needed) so voiceover can be generated, or turn voiceover off.');
+      }
     }
   }
   // For YouTube fetch we don't need AI keys either.
@@ -419,7 +427,7 @@ export async function POST(req) {
   const initialStatus = requestedStage === 'fetch' ? 'fetching'
     : requestedStage === 'story_script' ? 'scripting'
     : requestedStage === 'story_images' ? 'imaging'
-    : requestedStage === 'story_voice' ? 'voicing'
+    : (requestedStage === 'story_voice' || requestedStage === 'story_voice_render') ? 'voicing'
     : (requestedStage === 'story_render' || requestedStage === 'story_full') ? 'rendering'
     : (requestedStage === 'render_clip_fallback' || requestedStage === 'rerender_clip_remotion') ? 'rendering'
     : 'downloading';
@@ -427,6 +435,7 @@ export async function POST(req) {
     : requestedStage === 'story_script' ? 'Writing script'
     : requestedStage === 'story_images' ? 'Generating images'
     : requestedStage === 'story_voice' ? 'Creating voiceover'
+    : requestedStage === 'story_voice_render' ? 'Creating voiceover and rendering'
     : (requestedStage === 'story_render' || requestedStage === 'story_full') ? 'Rendering story video'
     : requestedStage === 'render_clip_fallback' ? 'Starting FFmpeg fallback'
     : requestedStage === 'rerender_clip_remotion' ? 'Preparing animated clip re-render'
