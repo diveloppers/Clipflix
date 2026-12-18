@@ -1394,6 +1394,11 @@ export default function ProjectPage() {
                           {genVoiceover.mix === 'duck' && <p className='tiny' style={{ marginTop: 6 }}>Original audio will be lowered to about 15% under the voiceover.</p>}
                         </div>
 
+                        <label style={{ display: 'flex', gap: 8, alignItems: 'center', marginTop: 10 }}>
+                          <input type='checkbox' checked={!!genVoiceover.allowNoVoiceFallback} onChange={(e) => setGenVoiceover((v) => ({ ...v, allowNoVoiceFallback: e.target.checked }))} />
+                          <span className='tiny'>Finish without voice if it fails (off by default). When off, a voice error stops the job and shows Retry voice.</span>
+                        </label>
+
                         <div style={{ marginTop: 10, padding: 10, background: '#101014', border: '1px solid #2a2a2f', borderRadius: 10 }}>
                           <div className='tiny'>Estimated voiceover characters: <b style={{ color: overFree ? '#f6c36a' : '#ddd' }}>{estChars.toLocaleString()}</b> ({clipCount} clip{clipCount===1?'':'s'} × ~{Math.round(avgSec)}s)</div>
                           {overFree && <div className='warn' style={{ marginTop: 6, marginBottom: 0 }}>This may be larger than the ElevenLabs free plan monthly limit (often around 10,000 characters). Check your ElevenLabs plan before generating.</div>}
@@ -1890,6 +1895,14 @@ function ClipItem({ c, onToast, onRerender, busy }) {
             <span className='pill' style={{ padding: '3px 9px', fontSize: 11, fontWeight: 800, color: engineVal === 'remotion' ? '#c9b8ff' : '#9fe3b5' }}>
               {engineVal === 'remotion' ? 'Animated' : 'Fast'}
             </span>
+            {(() => {
+              const bd = c.breakdown && typeof c.breakdown === 'object' ? c.breakdown : {};
+              const hasAudio = bd.hasAudio;
+              const voiceName = bd.voiceName || '';
+              if (hasAudio === true) return <span className='pill' style={{ padding: '3px 9px', fontSize: 11, fontWeight: 800, color: '#86efac' }}>Voice{voiceName ? `: ${voiceName}` : ''}</span>;
+              if (hasAudio === false) return <span className='pill' style={{ padding: '3px 9px', fontSize: 11, fontWeight: 800, color: '#fca5a5' }}>No sound</span>;
+              return null;
+            })()}
           </div>
           <div className='muted'>{fmtClock(c.start_seconds)} - {fmtClock(c.end_seconds)} ({dur}s) · {c.status}{resolution ? ` · ${resolution}` : ''}{size ? ` · ${size}` : ''}</div>
         </div>
@@ -1922,6 +1935,7 @@ function ClipItem({ c, onToast, onRerender, busy }) {
           playsInline
           preload='metadata'
           poster={poster || undefined}
+          muted={c?.breakdown?.hasAudio === false}
           onEnded={() => { if (partIndex + 1 < parts.length) setPartIndex(partIndex + 1); }}
         />
       )}
@@ -2238,9 +2252,11 @@ function StoryboardPanel({ project, storyboard, busy, onStart, onReload, showToa
 
       <div style={{ marginTop: 14, display: 'flex', gap: 10, flexWrap: 'wrap', alignItems: 'center' }}>
         {canContinue && !localScenes.some(sc => sc.image_path || sc.image_url) && <button className='btn' onClick={async () => { await saveScenes(localScenes); await onStart('story_images'); }} disabled={busy || saving}>Continue: generate preview images</button>}
-        {canContinue && localScenes.some(sc => sc.image_path || sc.image_url) && <button className='btn' onClick={async () => { await saveScenes(localScenes); await onStart('story_render'); }} disabled={busy || saving}>Continue: create voice & final video</button>}
+        {canContinue && localScenes.some(sc => sc.image_path || sc.image_url) && <button className='btn' onClick={async () => { await saveScenes(localScenes); await onStart('story_voice_render'); }} disabled={busy || saving}>Continue: create voice & final video</button>}
         {canContinue && localScenes.some(sc => sc.image_path || sc.image_url) && <button className='btn ghost' onClick={async () => { await saveScenes(localScenes); await onStart('story_images'); }} disabled={busy || saving}>Regenerate all images</button>}
-        {project?.status === 'failed' && storyboard?.scenes?.length > 0 && <button className='btn' onClick={async () => { await saveScenes(localScenes); await onStart(localScenes.some(sc=>sc.image_path||sc.image_url) ? 'story_render' : 'story_images'); }} disabled={busy || saving}>Resume / retry</button>}
+        {project?.status === 'failed' && storyboard?.scenes?.length > 0 && <button className='btn' onClick={async () => { await saveScenes(localScenes); await onStart(localScenes.some(sc=>sc.image_path||sc.image_url) ? 'story_voice_render' : 'story_images'); }} disabled={busy || saving}>Resume / retry</button>}
+        {project?.status === 'failed' && String(project?.error || '').toLowerCase().includes('voice') && localScenes.some(sc => sc.image_path || sc.image_url) && <button className='btn ghost' onClick={async () => { await saveScenes(localScenes); await onStart('story_voice'); }} disabled={busy || saving}>Retry voice only</button>}
+        {project?.status === 'done' && localScenes.some(sc => sc.image_path || sc.image_url) && <button className='btn ghost' onClick={async () => { await saveScenes(localScenes); await onStart('story_voice_render'); }} disabled={busy || saving}>Add voice and re-render</button>}
         {isBusyStatus && <span className='muted'>Working... {project?.status}</span>}
       </div>
       {(() => {
@@ -2261,6 +2277,11 @@ function StoryboardPanel({ project, storyboard, busy, onStart, onReload, showToa
         );
       })()}
       <p className='tiny' style={{ marginTop: 10 }}>Preview images are generated at low step count first. Voice and final render only start when you press "Create voice & final video". If generation stops, retry resumes from saved scenes.</p>
+      {localScenes.some(sc => sc?.narration) && (() => {
+        const chars = localScenes.reduce((n, sc) => n + String(sc?.narration || '').trim().length, 0);
+        const over = chars > 10000;
+        return <div className='tiny' style={{ marginTop: 6, color: over ? '#f6c36a' : 'var(--muted)' }}>Estimated voiceover: about <b style={{ color: over ? '#f6c36a' : '#ddd' }}>{chars.toLocaleString()}</b> ElevenLabs characters{over ? ' — this may be larger than the free plan limit (~10,000 characters/month).' : ' (free plan is ~10,000 characters/month).'}</div>;
+      })()}
 
       {(project?.status === 'done' || localScenes.some(sc => sc.image_url || sc.image_path)) && (
         <div style={{ marginTop: 14, paddingTop: 14, borderTop: '1px solid #2a2a2f' }}>

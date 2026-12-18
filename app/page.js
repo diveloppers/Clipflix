@@ -1072,6 +1072,95 @@ function fmtRenderSeconds(seconds) {
   return r ? `${m}m ${r}s` : `${m}m`;
 }
 
+function VoiceTestCard() {
+  const [voices, setVoices] = useState([]);
+  const [voiceId, setVoiceId] = useState('21m00Tcm4TlvDq8ikWAM');
+  const [loadingVoices, setLoadingVoices] = useState(false);
+  const [voicesError, setVoicesError] = useState('');
+  const [testing, setTesting] = useState(false);
+  const [result, setResult] = useState({ status: 'idle', message: '', env: '' });
+  const audioRef = useRef(null);
+
+  async function loadVoices() {
+    setLoadingVoices(true); setVoicesError('');
+    try {
+      const { data: sess } = await supabase.auth.getSession();
+      const token = sess?.session?.access_token;
+      if (!token) { setVoicesError('Not signed in.'); return; }
+      const res = await fetch('/api/voices', { headers: { Authorization: 'Bearer ' + token } });
+      const j = await res.json().catch(() => ({}));
+      const list = Array.isArray(j?.voices) ? j.voices : [];
+      setVoices(list);
+      if (j?.error) setVoicesError(String(j.error));
+      if (!voiceId && list[0]?.id) setVoiceId(list[0].id);
+    } catch (e) {
+      setVoicesError(String(e?.message || e));
+    } finally {
+      setLoadingVoices(false);
+    }
+  }
+
+  useEffect(() => { loadVoices(); }, []);
+
+  async function testVoice() {
+    setTesting(true);
+    setResult({ status: 'running', message: 'Checking ElevenLabs key and generating "Hello"...', env: '' });
+    try {
+      const { data: sess } = await supabase.auth.getSession();
+      const token = sess?.session?.access_token;
+      if (!token) { setResult({ status: 'error', message: 'Not signed in.', env: '' }); return; }
+      const v = voices.find((x) => x.id === voiceId);
+      const res = await fetch('/api/voices/test', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Authorization: 'Bearer ' + token },
+        body: JSON.stringify({ voiceId, voiceName: v?.name || '', gender: v?.gender || '' }),
+      });
+      const ct = String(res.headers.get('content-type') || '');
+      const env = res.headers.get('x-vercel-env') || '';
+      if (res.ok && ct.includes('audio')) {
+        const blob = await res.blob();
+        const url = URL.createObjectURL(blob);
+        if (audioRef.current) { audioRef.current.src = url; await audioRef.current.play().catch(() => {}); }
+        else { new Audio(url).play().catch(() => {}); }
+        setResult({ status: 'ok', message: `Voice test OK${v?.name ? ` (${v.name})` : ''}.`, env });
+      } else {
+        const j = await res.json().catch(() => ({}));
+        setResult({ status: 'error', message: String(j?.error || `Voice test failed (HTTP ${res.status})`), env: j?.vercelEnv || env });
+      }
+    } catch (e) {
+      setResult({ status: 'error', message: String(e?.message || e), env: '' });
+    } finally {
+      setTesting(false);
+    }
+  }
+
+  const selected = voices.find((v) => v.id === voiceId);
+  return (
+    <div className='card' style={{ marginBottom: 0 }}>
+      <h2 className='section-title'>Voice (ElevenLabs)</h2>
+      <p className='muted' style={{ marginTop: 0 }}>Test your ElevenLabs key and hear the selected voice. This makes a real "Hello" request.</p>
+      <div style={{ display: 'flex', gap: 8, alignItems: 'center', flexWrap: 'wrap' }}>
+        <select className='input' value={voiceId} onChange={(e) => setVoiceId(e.target.value)} style={{ minWidth: 220, flex: 1 }}>
+          {(voices.length ? voices : [{ id: '21m00Tcm4TlvDq8ikWAM', name: 'Rachel' }]).map((v) => (
+            <option key={v.id} value={v.id}>{v.name || v.id}{v.gender ? ` (${v.gender})` : ''}</option>
+          ))}
+        </select>
+        <button type='button' className='btn-secondary' onClick={loadVoices} disabled={loadingVoices}>{loadingVoices ? 'Loading…' : 'Reload voices'}</button>
+        <button type='button' className='btn-primary' onClick={testVoice} disabled={testing}>{testing ? 'Testing…' : 'Test voice'}</button>
+      </div>
+      {voicesError ? <div className='tiny' style={{ marginTop: 8, color: '#fbbf24' }}>Voice list: {voicesError}</div> : null}
+      {result.message ? (
+        <div style={{ marginTop: 10, padding: 12, borderRadius: 10, border: '1px solid var(--line)', background: '#101017', color: result.status === 'error' ? '#fca5a5' : (result.status === 'ok' ? '#86efac' : 'var(--muted)') }}>
+          <div>{result.message}</div>
+          {result.env ? <div className='tiny' style={{ marginTop: 6, color: 'var(--muted)' }}>Vercel environment: {result.env}</div> : null}
+        </div>
+      ) : null}
+      <audio ref={audioRef} controls style={{ marginTop: 10, width: '100%', display: result.status === 'ok' ? 'block' : 'none' }} />
+      <div className='tiny' style={{ marginTop: 8, color: 'var(--muted)' }}>Selected: {selected?.name || voiceId}</div>
+    </div>
+  );
+}
+
 function AccountTab({ projects, storageUsage, storageBytes, storageLimitBytes, onFreeSpace, onCleanup, onBack, onSignOut }) {
   const [email, setEmail] = useState('');
   const [theme, setTheme] = useState(DEFAULT_THEME);
@@ -1207,6 +1296,10 @@ function AccountTab({ projects, storageUsage, storageBytes, storageLimitBytes, o
         <div style={{ marginTop: 14 }}>
           <StorageMeter usage={storageUsage} storageBytes={storageBytes} storageLimitBytes={storageLimitBytes} onCleanup={onCleanup} onFreeSpace={onFreeSpace} />
         </div>
+      </div>
+
+      <div style={{ marginTop: 14 }}>
+        <VoiceTestCard />
       </div>
 
       <div className='card' style={{ marginTop: 14 }}>
