@@ -8,6 +8,10 @@ const nextConfig = {
       './lib/remotionSchema.mjs',
       './lib/remotionOptions.mjs',
       './lib/presenter.mjs',
+      './lib/animationPlan.mjs',
+      './lib/animationRender.mjs',
+      './lib/animationSchema.mjs',
+      './remotion/animation/vocab.mjs',
       './node_modules/zod/**/*',
     ],
     '/api/remotion/self-test': [

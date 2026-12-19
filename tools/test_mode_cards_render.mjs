@@ -63,6 +63,9 @@ Module._load = function (request, parent, isMain) {
   if (request === './components/StorageMeter') return {
     StorageMeter: () => null, default: () => null,
   };
+  if (request === './components/AnimationStudio') return {
+    __esModule: true, default: () => React.createElement('div', null, 'animation-card'),
+  };
   if (request === './components/AppShell') return {
     AppShell: ({ children, topRight }) => React.createElement('div', null, topRight, children),
   };

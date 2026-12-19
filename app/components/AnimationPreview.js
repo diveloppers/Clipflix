@@ -1,0 +1,50 @@
+'use client';
+
+import {Player} from '@remotion/player';
+import {AnimationVideo} from '../../remotion/compositions/AnimationVideo';
+import {dimensionsFor, sceneDurations, wordsOf, WORDS_PER_SECOND} from '../../lib/animationPlan.mjs';
+
+// Scene-by-scene browser preview. Costs nothing: no LLM, no render, no upload.
+export default function AnimationPreview({
+  plan, scene, narrationUrl = '', wordTimings = [], theme = 'light', accents = [],
+  captionStyle = 'pop', captionSize = 'large', captionPosition = 'lower', showCaptions = true,
+}) {
+  const format = plan?.format || '9:16';
+  const [width, height] = dimensionsFor(format);
+  const oneScene = scene ? {
+    ...plan,
+    scenes: [{...scene, id: scene.id || 'preview'}],
+  } : plan;
+  const duration = scene
+    ? Math.max(2, Number(scene.duration_actual) || (wordsOf(scene.narration).length / WORDS_PER_SECOND))
+    : Math.max(2, sceneDurations(plan).reduce((n, d) => n + d, 0));
+  const durationInFrames = Math.max(30, Math.round(duration * 30));
+  return (
+    <div style={{maxWidth: format === '16:9' ? 520 : 260, margin: '0 auto'}}>
+      <div style={{borderRadius: 14, overflow: 'hidden', border: '1px solid #2a2a36', background: '#050507', width: '100%', aspectRatio: `${width} / ${height}`}}>
+        <Player
+          component={AnimationVideo}
+          inputProps={{
+            plan: oneScene,
+            narrationByScene: narrationUrl ? {[scene?.id || 'preview']: narrationUrl} : {},
+            wordTimingsByScene: wordTimings?.length ? {[scene?.id || 'preview']: wordTimings} : {},
+            audioDurations: scene?.duration_actual ? {[scene?.id || 'preview']: Number(scene.duration_actual)} : {},
+            sfxByScene: {},
+            theme, accents,
+            captionStyle, captionSize, captionPosition, showCaptions,
+            font: 'poppins',
+          }}
+          durationInFrames={durationInFrames}
+          compositionWidth={width}
+          compositionHeight={height}
+          fps={30}
+          style={{width: '100%', height: '100%'}}
+          controls
+          loop
+          autoPlay={false}
+        />
+      </div>
+      <div className='tiny' style={{textAlign: 'center', marginTop: 6}}>Live preview · {format} · {duration.toFixed(1)}s · free</div>
+    </div>
+  );
+}
