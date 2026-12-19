@@ -607,6 +607,25 @@ export async function POST(req) {
     }
     const createdAt = sandbox.createdAt ? new Date(sandbox.createdAt).getTime() : Date.now();
     const sandboxStartedAt = Date.now();
+    // Pre-sign upload URLs for deterministic outputs so the Python worker can
+    // upload without the user JWT. Unknown paths still fall back to the JWT.
+    const signedPaths = [];
+    try {
+      const fmtKeys = (Array.isArray(project.output_formats) && project.output_formats.length ? project.output_formats : ['9:16']).map((f) => String(f).replace(/:/g, 'x'));
+      const { data: projectClips } = await sb.from('clips').select('id').eq('project_id', projectId).limit(50);
+      for (const c of (projectClips || [])) {
+        if (!c?.id) continue;
+        for (const fk of fmtKeys) signedPaths.push(`${user.id}/${projectId}/clip_${c.id}_${fk}.mp4`);
+        signedPaths.push(`${user.id}/${projectId}/thumb_${c.id}.jpg`);
+        signedPaths.push(`${user.id}/${projectId}/raw/clip_${c.id}.mp4`);
+      }
+      const scenes = Array.isArray(project.storyboard?.scenes) ? project.storyboard.scenes : [];
+      for (let i = 1; i <= Math.min(20, scenes.length); i++) signedPaths.push(`${user.id}/${projectId}/animation/mix/scene_${i}.mp3`);
+    } catch (signErr) {
+      console.log('[start] signed upload preparation skipped', JSON.stringify({ error: signErr?.message || String(signErr) }));
+    }
+    const signedUploads = signedPaths.length ? await createSignedUploads(sb, 'clips', signedPaths) : {};
+    console.log('[start] signed uploads ready', JSON.stringify({ count: Object.keys(signedUploads).length }));
     console.log('[start] sandbox created', JSON.stringify({
       sandboxId: sandbox.sandboxId,
       requestedTimeoutMs: sandboxConfig.timeout,
@@ -661,6 +680,7 @@ export async function POST(req) {
       force: force === true,
       aiQuery: project.ai_query || '',
       outputFormats: Array.isArray(project.output_formats) && project.output_formats.length ? project.output_formats : ['9:16'],
+      signedUploads,
     };
 
     await sandbox.writeFiles([

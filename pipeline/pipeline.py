@@ -540,6 +540,13 @@ def storage_put(local_path, path, content_type='application/octet-stream', retri
                                     got = h.headers.get('content-length')
                                     verified = got is None or int(got) == int(size)
                                     break
+                                if h.status_code in (400, 405):
+                                    g = requests.get(dl, headers={'Range': 'bytes=0-0'}, timeout=60)
+                                    if g.ok:
+                                        cr = g.headers.get('content-range') or ''
+                                        got = cr.split('/')[-1] if '/' in cr else g.headers.get('content-length')
+                                        verified = got is None or int(got) == int(size)
+                                    break
                                 if h.status_code == 404:
                                     time.sleep(0.5)
                                     continue
