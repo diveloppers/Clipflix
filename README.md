@@ -111,6 +111,9 @@ Next.js 15 (App Router), Supabase (Postgres, Auth, Realtime, Storage), Vercel Sa
 6. Deploy: push to GitHub and import the repo in Vercel, or run `vercel --prod`.
 7. Open the app and sign up.
 
+### Free cloud worker on GitHub Actions
+When the Vercel Sandbox quota is used up, set `WORKER_MODE=github` plus `GITHUB_WORKER_TOKEN` and the worker runs on GitHub Actions instead. See `docs/github-worker.md` for the one-time setup (workflow must be on `main`, repo secret `SUPABASE_SERVICE_ROLE_KEY` recommended).
+
 ## Reliability, speed and quality
 
 - **Statuses:** `lib/statuses.mjs` (mirrored by `pipeline/statuses.py` and the inline constants in `pipeline.py`) is the only source of project/job/clip statuses. `tools/test_status_constants.mjs` fails if code writes a status outside it. Migration `0013_relax_status_checks.sql` relaxes the database checks to a slug pattern.

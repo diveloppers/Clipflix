@@ -1,0 +1,181 @@
+# Cloud worker on GitHub Actions.
+#
+# Dispatched by /api/start when WORKER_MODE=github. The job config is downloaded
+# from Supabase Storage through a short-lived signed URL, so API keys never
+# appear in the workflow inputs.
+#
+# Modes:
+#   pipeline - runs pipeline/pipeline.py (fetch, generate, story, animation)
+#   remotion - runs lib/remotionRenderScript.mjs (animated clip/story renders)
+#
+# Required repo secrets (Settings -> Secrets and variables -> Actions):
+#   SUPABASE_SERVICE_ROLE_KEY  recommended: long runs outlive the user JWT
+name: worker
+
+on:
+  workflow_dispatch:
+    inputs:
+      mode:
+        description: 'pipeline or remotion'
+        required: true
+        default: 'pipeline'
+      configUrl:
+        description: 'Signed URL of job.json / render-job.json'
+        required: true
+      projectId:
+        description: 'Project id (used for concurrency)'
+        required: false
+      jobId:
+        description: 'Job id'
+        required: false
+      stage:
+        description: 'Pipeline stage'
+        required: false
+
+permissions:
+  contents: read
+
+concurrency:
+  group: worker-${{ inputs.projectId || github.run_id }}
+  cancel-in-progress: false
+
+jobs:
+  pipeline:
+    if: inputs.mode == 'pipeline'
+    runs-on: ubuntu-latest
+    timeout-minutes: 350
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+          cache: 'pip'
+          cache-dependency-path: pipeline/requirements.txt
+
+      - name: Download job config
+        env:
+          CONFIG_URL: ${{ inputs.configUrl }}
+        run: |
+          mkdir -p work
+          curl -fsSL "$CONFIG_URL" -o work/job.json
+          python3 -c "import json;json.load(open('work/job.json'));print('job.json ok')"
+
+      - name: Install pipeline dependencies
+        run: |
+          python3 -m pip install --upgrade pip
+          python3 -m pip install -r pipeline/requirements.txt
+
+      - name: Prepare worker files
+        run: |
+          cp pipeline/pipeline.py work/
+          mkdir -p work/fonts
+          cp -r pipeline/fonts/. work/fonts/
+
+      - name: Inject runtime paths
+        env:
+          SUPABASE_SERVICE_ROLE_KEY: ${{ secrets.SUPABASE_SERVICE_ROLE_KEY }}
+        run: |
+          cd work
+          python3 - <<'PY'
+          import json, os
+          from pathlib import Path
+          import imageio_ffmpeg
+
+          cfg = json.loads(Path('job.json').read_text())
+          service_key = (os.environ.get('SUPABASE_SERVICE_ROLE_KEY') or '').strip()
+          if service_key:
+              cfg['serviceKey'] = service_key
+          ffmpeg = imageio_ffmpeg.get_ffmpeg_exe()
+          cfg['ffmpegPath'] = ffmpeg
+          ffprobe = ffmpeg.replace('ffmpeg', 'ffprobe')
+          cfg['ffprobePath'] = ffprobe if os.path.exists(ffprobe) else 'ffprobe'
+          Path('job.json').write_text(json.dumps(cfg))
+          print('job.json prepared; service key:', bool(service_key))
+          PY
+
+      - name: Run pipeline
+        working-directory: work
+        shell: bash
+        run: |
+          set -o pipefail
+          export PYTHONUNBUFFERED=1
+          python3 pipeline.py 2>&1 | tee run.log
+
+      - name: Upload run log
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: pipeline-run-log-${{ inputs.jobId || github.run_id }}
+          path: work/run.log
+          retention-days: 7
+          if-no-files-found: ignore
+
+  remotion:
+    if: inputs.mode == 'remotion'
+    runs-on: ubuntu-latest
+    timeout-minutes: 350
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: 'npm'
+
+      - name: Install node dependencies
+        run: npm ci
+
+      - name: Build Remotion bundle
+        run: npm run remotion:bundle
+
+      - name: Download render config
+        env:
+          CONFIG_URL: ${{ inputs.configUrl }}
+        run: |
+          curl -fsSL "$CONFIG_URL" -o render-job.json
+          node -e "JSON.parse(require('fs').readFileSync('render-job.json','utf8'));console.log('render-job.json ok')"
+
+      - name: Inject runtime key
+        env:
+          SUPABASE_SERVICE_ROLE_KEY: ${{ secrets.SUPABASE_SERVICE_ROLE_KEY }}
+        run: |
+          node - <<'JS'
+          const fs = require('fs');
+          const job = JSON.parse(fs.readFileSync('render-job.json', 'utf8'));
+          const key = (process.env.SUPABASE_SERVICE_ROLE_KEY || '').trim();
+          if (key) job.serviceKey = key;
+          fs.writeFileSync('render-job.json', JSON.stringify(job));
+          console.log('render-job.json prepared; service key:', Boolean(key));
+          JS
+
+      - name: Prepare render files
+        run: |
+          cp lib/remotionRenderScript.mjs .
+          cp lib/remotionSchema.mjs .
+          cp lib/remotionOptions.mjs .
+          cp lib/presenter.mjs .
+          cp lib/animationRenderPolicy.mjs .
+          mkdir -p lib remotion/animation
+          cp lib/animationPlan.mjs lib/
+          cp remotion/animation/vocab.mjs remotion/animation/
+
+      - name: Ensure browser
+        run: npx remotion browser ensure
+
+      - name: Run render
+        shell: bash
+        env:
+          REMOTION_SERVE_URL: ${{ github.workspace }}/remotion-bundle
+        run: |
+          set -o pipefail
+          node remotionRenderScript.mjs 2>&1 | tee render.log
+
+      - name: Upload render log
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: remotion-run-log-${{ inputs.jobId || github.run_id }}
+          path: render.log
+          retention-days: 7
+          if-no-files-found: ignore

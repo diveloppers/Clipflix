@@ -7,6 +7,7 @@ import { userClient, bearer } from '../../../lib/server';
 import { buildAnimationRenderSpec } from '../../../lib/animationRender.mjs';
 import { snapshotConfig } from '../../../lib/sandboxSnapshot.mjs';
 import { createSignedUploads } from '../../../lib/signedUploads.mjs';
+import { dispatchGithubWorker, isGithubWorkerMode, putWorkerConfig } from '../../../lib/githubWorker.mjs';
 
 export const runtime = 'nodejs';
 export const maxDuration = 300;
@@ -36,6 +37,14 @@ function isFontBinary(buf) {
     sig.toString('ascii') === 'OTTO' ||
     sig.toString('ascii') === 'ttcf' ||
     sig.toString('ascii') === 'true';
+}
+
+// Vercel SDK errors often carry a useful explanation in json.error.message
+// (e.g. sandbox quota) while e.message is only "Status code 402 is not ok".
+function errorReason(e) {
+  const apiMsg = e && e.json && e.json.error && typeof e.json.error.message === 'string' ? e.json.error.message : '';
+  const msg = apiMsg || (e && e.message ? e.message : String(e));
+  return msg.length > 500 ? msg.slice(0, 497) + '...' : msg;
 }
 
 // zod is needed by the shared remotionSchema validator inside the render
@@ -156,59 +165,63 @@ async function startRemotionRender({ sb, token, user, projectId, jobId, project,
     if (kind === 'clips' && !(Array.isArray(project.source_parts) && project.source_parts.length)) {
       throw new Error('No stored source video parts found.');
     }
-    const sandbox = await createSandbox({
-      resources: { vcpus: 4 },
-      timeoutInMilliseconds: MAX_SANDBOX_TIMEOUT_MS,
-      onProgress: async ({ progress, message }) => {
-        try {
-          const pct = Math.max(2, Math.min(30, Math.round(2 + Number(progress || 0) * 28)));
-          await sb.from('jobs').update({ stage: 'Preparing animated renderer: ' + (message || ''), progress: pct }).eq('id', jobId);
-        } catch {}
-      },
-    });
-    console.log('[start] remotion sandbox created', JSON.stringify({ projectId, jobId, sandboxId: sandbox.sandboxId }));
-    try { await sb.from('jobs').update({ stage: 'Uploading Remotion bundle', progress: 32 }).eq('id', jobId); } catch {}
+    const useGithubWorker = isGithubWorkerMode();
+    let sandbox = null;
+    if (!useGithubWorker) {
+      sandbox = await createSandbox({
+        resources: { vcpus: 4 },
+        timeoutInMilliseconds: MAX_SANDBOX_TIMEOUT_MS,
+        onProgress: async ({ progress, message }) => {
+          try {
+            const pct = Math.max(2, Math.min(30, Math.round(2 + Number(progress || 0) * 28)));
+            await sb.from('jobs').update({ stage: 'Preparing animated renderer: ' + (message || ''), progress: pct }).eq('id', jobId);
+          } catch {}
+        },
+      });
+      console.log('[start] remotion sandbox created', JSON.stringify({ projectId, jobId, sandboxId: sandbox.sandboxId }));
+      try { await sb.from('jobs').update({ stage: 'Uploading Remotion bundle', progress: 32 }).eq('id', jobId); } catch {}
 
-    // Ensure bundle exists locally (traced into the function) before upload.
-    const bundleDir = path.join(process.cwd(), 'remotion-bundle');
-    const bundleIndex = path.join(bundleDir, 'index.html');
-    if (!fs.existsSync(bundleDir)) {
-      throw new Error(`Remotion bundle is missing: directory not found at ${bundleDir}`);
-    }
-    if (!fs.existsSync(bundleIndex)) {
-      throw new Error(`Remotion bundle is missing: index.html not found at ${bundleIndex}`);
-    }
-
-    // addBundleToSandbox creates subdirs but not the base dir; create it first.
-    try {
-      if (typeof sandbox.mkDir === 'function') {
-        await sandbox.mkDir('remotion-bundle');
-      } else {
-        await sandbox.runCommand({ cmd: 'mkdir', args: ['-p', 'remotion-bundle'] });
+      // Ensure bundle exists locally (traced into the function) before upload.
+      const bundleDir = path.join(process.cwd(), 'remotion-bundle');
+      const bundleIndex = path.join(bundleDir, 'index.html');
+      if (!fs.existsSync(bundleDir)) {
+        throw new Error(`Remotion bundle is missing: directory not found at ${bundleDir}`);
       }
-    } catch (e) {
-      // Fallback: ensure via shell (mkdir -p is idempotent).
-      try { await sandbox.runCommand({ cmd: 'mkdir', args: ['-p', 'remotion-bundle'] }); } catch {}
-    }
+      if (!fs.existsSync(bundleIndex)) {
+        throw new Error(`Remotion bundle is missing: index.html not found at ${bundleIndex}`);
+      }
 
-    await addBundleToSandbox({ sandbox, bundleDir: 'remotion-bundle' });
-
-    // Verify the bundle actually landed in the sandbox before rendering.
-    try {
-      const check = await sandbox.runCommand({ cmd: 'bash', args: ['-lc', 'if [ -f remotion-bundle/index.html ]; then echo OK; else echo MISSING; echo "---"; ls -la remotion-bundle 2>&1 | head -20; exit 1; fi'] });
-      let text = '';
+      // addBundleToSandbox creates subdirs but not the base dir; create it first.
       try {
-        if (check && typeof check.stdout === 'function') text = String(await check.stdout() || '');
-        else if (check && typeof check.output === 'function') text = String(await check.output() || '');
-      } catch {}
-      const exitCode = typeof check?.exitCode === 'number' ? check.exitCode : (typeof check?.code === 'number' ? check.code : null);
-      if (exitCode !== 0 || text.includes('MISSING')) {
-        throw new Error(`Remotion bundle was not copied into the sandbox: remotion-bundle/index.html is missing after upload. ${text}`.slice(0, 500));
+        if (typeof sandbox.mkDir === 'function') {
+          await sandbox.mkDir('remotion-bundle');
+        } else {
+          await sandbox.runCommand({ cmd: 'mkdir', args: ['-p', 'remotion-bundle'] });
+        }
+      } catch (e) {
+        // Fallback: ensure via shell (mkdir -p is idempotent).
+        try { await sandbox.runCommand({ cmd: 'mkdir', args: ['-p', 'remotion-bundle'] }); } catch {}
       }
-    } catch (e) {
-      if (String(e?.message || e).includes('index.html is missing')) throw e;
-      // Unknown SDK shape; fail clearly rather than rendering blind.
-      throw new Error('Remotion bundle verification failed: remotion-bundle/index.html could not be confirmed in sandbox. ' + String(e?.message || e).slice(0, 200));
+
+      await addBundleToSandbox({ sandbox, bundleDir: 'remotion-bundle' });
+
+      // Verify the bundle actually landed in the sandbox before rendering.
+      try {
+        const check = await sandbox.runCommand({ cmd: 'bash', args: ['-lc', 'if [ -f remotion-bundle/index.html ]; then echo OK; else echo MISSING; echo "---"; ls -la remotion-bundle 2>&1 | head -20; exit 1; fi'] });
+        let text = '';
+        try {
+          if (check && typeof check.stdout === 'function') text = String(await check.stdout() || '');
+          else if (check && typeof check.output === 'function') text = String(await check.output() || '');
+        } catch {}
+        const exitCode = typeof check?.exitCode === 'number' ? check.exitCode : (typeof check?.code === 'number' ? check.code : null);
+        if (exitCode !== 0 || text.includes('MISSING')) {
+          throw new Error(`Remotion bundle was not copied into the sandbox: remotion-bundle/index.html is missing after upload. ${text}`.slice(0, 500));
+        }
+      } catch (e) {
+        if (String(e?.message || e).includes('index.html is missing')) throw e;
+        // Unknown SDK shape; fail clearly rather than rendering blind.
+        throw new Error('Remotion bundle verification failed: remotion-bundle/index.html could not be confirmed in sandbox. ' + String(e?.message || e).slice(0, 200));
+      }
     }
 
     const cwd = process.cwd();
@@ -235,7 +248,7 @@ async function startRemotionRender({ sb, token, user, projectId, jobId, project,
       projectId,
       userId: user.id,
       jobId,
-      sandboxId: sandbox.sandboxId,
+      sandboxId: sandbox ? sandbox.sandboxId : '',
       kind,
       specs,
       editor: rr.editor && typeof rr.editor === 'object' ? rr.editor : null,
@@ -253,6 +266,22 @@ async function startRemotionRender({ sb, token, user, projectId, jobId, project,
       noFallback: kind === 'animation',
       animationOutputDir: kind === 'animation' ? `${user.id}/${projectId}/animation` : '',
     };
+
+    if (useGithubWorker) {
+      const configPath = `${user.id}/${projectId}/worker/render_${jobId}_${Date.now()}.json`;
+      const configUrl = await putWorkerConfig(sb, configPath, renderJob);
+      const dispatched = await dispatchGithubWorker({
+        mode: 'remotion',
+        configUrl,
+        projectId,
+        jobId,
+        stage: 'render_remotion',
+      });
+      console.log('[start] dispatched GitHub remotion worker', JSON.stringify({ projectId, jobId, configPath, ...dispatched }));
+      try { await sb.from('jobs').update({ stage: 'Queued on GitHub worker', progress: 5 }).eq('id', jobId); } catch {}
+      return Response.json({ ok: true, worker: 'github', stage: 'render_remotion', workflow: dispatched.workflow, repository: dispatched.repo });
+    }
+
     const files = [
       { path: 'remotionRenderScript.mjs', content: fs.readFileSync(path.join(cwd, 'lib', 'remotionRenderScript.mjs')) },
       { path: 'remotionSchema.mjs', content: fs.readFileSync(path.join(cwd, 'lib', 'remotionSchema.mjs')) },
@@ -282,7 +311,7 @@ async function startRemotionRender({ sb, token, user, projectId, jobId, project,
     } catch {}
     return Response.json({ ok: true, sandboxId: sandbox.sandboxId, stage: 'render_remotion' });
   } catch (e) {
-    const reason = e && e.message ? e.message : String(e);
+    const reason = errorReason(e);
     const fb = await failWithFallback(reason);
     if (fb && fb.handedOff) {
       return Response.json({ ok: true, handedOffToFallback: true, stage: 'render_clip_fallback', warning: `Animated render failed, used Fast (FFmpeg) instead: ${String(reason).slice(0, 500)}` });
@@ -300,6 +329,10 @@ export async function POST(req) {
   console.log('[start] request', JSON.stringify({ projectId, jobId: jobId || null, stage: stage || null, at: new Date().toISOString() }));
 
   const sb = userClient(token);
+  // GitHub runners can sit in a queue before the worker starts, so a running
+  // job is considered fresh for longer in that mode.
+  const githubWorker = isGithubWorkerMode();
+  const staleJobMs = githubWorker ? 30 * 60 * 1000 : STALE_JOB_MS;
   const { data: ud, error: ue } = await sb.auth.getUser(token);
   if (ue || !ud.user) return Response.json({ error: 'Not signed in' }, { status: 401 });
   const user = ud.user;
@@ -357,7 +390,7 @@ export async function POST(req) {
   const nowMs = Date.now();
   const isFresh = (j) => {
     const updated = new Date(j.updated_at || 0).getTime();
-    return Number.isFinite(updated) && (nowMs - updated) <= STALE_JOB_MS;
+    return Number.isFinite(updated) && (nowMs - updated) <= staleJobMs;
   };
   // Clear stale running jobs first (they must never block anything).
   for (const j of (runningJobs || [])) {
@@ -582,30 +615,33 @@ export async function POST(req) {
     };
     let usedResumeSnapshotId = resumeSnapshotId;
     let sandboxConfig = makeSandboxConfig(resumeSnapshotId || '');
-    console.log('[start] creating sandbox', JSON.stringify({ projectId, jobId: jobRowId, stage: requestedStage, requestedTimeoutMs: sandboxConfig.timeout, snapshot: resumeSnapshotId || snapshotId || null, resumeFetch: !!resumeSnapshotId }));
-    let sandbox;
-    try {
-      sandbox = await Sandbox.create(sandboxConfig);
-    } catch (createErr) {
-      if (!resumeSnapshotId) throw createErr;
-      console.log('[start] resume snapshot failed, starting fresh sandbox', JSON.stringify({ resumeSnapshotId, error: createErr?.message || String(createErr) }));
+    const useGithubWorker = githubWorker;
+    let sandbox = null;
+    if (!useGithubWorker) {
+      console.log('[start] creating sandbox', JSON.stringify({ projectId, jobId: jobRowId, stage: requestedStage, requestedTimeoutMs: sandboxConfig.timeout, snapshot: resumeSnapshotId || snapshotId || null, resumeFetch: !!resumeSnapshotId }));
       try {
-        const { data: freshOptsRow } = await sb.from('projects').select('options').eq('id', projectId).maybeSingle();
-        const curOpts = (freshOptsRow?.options && typeof freshOptsRow.options === 'object') ? { ...freshOptsRow.options } : {};
-        if (curOpts.fetchState) { const fs = { ...curOpts.fetchState }; delete fs.snapshotId; curOpts.fetchState = fs; await sb.from('projects').update({ options: curOpts }).eq('id', projectId); }
-      } catch { /* best effort */ }
-      usedResumeSnapshotId = '';
-      sandboxConfig = makeSandboxConfig('');
-      sandbox = await Sandbox.create(sandboxConfig);
-    }
-    if (Number(sandbox.timeout || 0) > 0 && Number(sandbox.timeout) < sandboxConfig.timeout) {
-      const extra = Math.min(sandboxConfig.timeout - Number(sandbox.timeout), MAX_SANDBOX_TIMEOUT_MS);
-      if (extra > 0) {
-        console.log('[start] extending sandbox timeout to maximum', JSON.stringify({ sandboxId: sandbox.sandboxId, currentMs: sandbox.timeout, extraMs: extra, targetMs: sandboxConfig.timeout }));
-        await sandbox.extendTimeout(extra);
+        sandbox = await Sandbox.create(sandboxConfig);
+      } catch (createErr) {
+        if (!resumeSnapshotId) throw createErr;
+        console.log('[start] resume snapshot failed, starting fresh sandbox', JSON.stringify({ resumeSnapshotId, error: createErr?.message || String(createErr) }));
+        try {
+          const { data: freshOptsRow } = await sb.from('projects').select('options').eq('id', projectId).maybeSingle();
+          const curOpts = (freshOptsRow?.options && typeof freshOptsRow.options === 'object') ? { ...freshOptsRow.options } : {};
+          if (curOpts.fetchState) { const fs = { ...curOpts.fetchState }; delete fs.snapshotId; curOpts.fetchState = fs; await sb.from('projects').update({ options: curOpts }).eq('id', projectId); }
+        } catch { /* best effort */ }
+        usedResumeSnapshotId = '';
+        sandboxConfig = makeSandboxConfig('');
+        sandbox = await Sandbox.create(sandboxConfig);
+      }
+      if (Number(sandbox.timeout || 0) > 0 && Number(sandbox.timeout) < sandboxConfig.timeout) {
+        const extra = Math.min(sandboxConfig.timeout - Number(sandbox.timeout), MAX_SANDBOX_TIMEOUT_MS);
+        if (extra > 0) {
+          console.log('[start] extending sandbox timeout to maximum', JSON.stringify({ sandboxId: sandbox.sandboxId, currentMs: sandbox.timeout, extraMs: extra, targetMs: sandboxConfig.timeout }));
+          await sandbox.extendTimeout(extra);
+        }
       }
     }
-    const createdAt = sandbox.createdAt ? new Date(sandbox.createdAt).getTime() : Date.now();
+    const createdAt = sandbox && sandbox.createdAt ? new Date(sandbox.createdAt).getTime() : Date.now();
     const sandboxStartedAt = Date.now();
     // Pre-sign upload URLs for deterministic outputs so the Python worker can
     // upload without the user JWT. Unknown paths still fall back to the JWT.
@@ -626,17 +662,7 @@ export async function POST(req) {
     }
     const signedUploads = signedPaths.length ? await createSignedUploads(sb, 'clips', signedPaths) : {};
     console.log('[start] signed uploads ready', JSON.stringify({ count: Object.keys(signedUploads).length }));
-    console.log('[start] sandbox created', JSON.stringify({
-      sandboxId: sandbox.sandboxId,
-      requestedTimeoutMs: sandboxConfig.timeout,
-      sdkTimeoutMs: sandbox.timeout,
-      maxAllowedTimeoutMs: MAX_SANDBOX_TIMEOUT_MS,
-      createdAt: new Date(createdAt).toISOString(),
-      jobId: jobRowId,
-      projectId,
-      stage: requestedStage,
-    }));
-    const cfg = {
+    const buildCfg = (sandboxFields) => ({
       supabaseUrl: process.env.NEXT_PUBLIC_SUPABASE_URL,
       supabaseKey: process.env.NEXT_PUBLIC_SUPABASE_PUBLISHABLE_KEY,
       jwt: token,
@@ -661,13 +687,6 @@ export async function POST(req) {
       elevenlabsKey,
       models,
       appUrl: new URL(req.url).origin,
-      sandboxId: sandbox.sandboxId,
-      sandboxTimeoutMs: sandboxConfig.timeout,
-      sdkSandboxTimeoutMs: sandbox.timeout,
-      sandboxCreatedAt: Math.floor(createdAt / 1000),
-      sandboxStartedAt: Math.floor(sandboxStartedAt / 1000),
-      fetchResumeSnapshotId: usedResumeSnapshotId || '',
-      fetchResume: !!usedResumeSnapshotId,
       ytCookies: process.env.YT_COOKIES || '',
       ytdlpProxy: process.env.YTDLP_PROXY || '',
       cloudflareAccountId: process.env.CLOUDFLARE_ACCOUNT_ID || '',
@@ -681,7 +700,53 @@ export async function POST(req) {
       aiQuery: project.ai_query || '',
       outputFormats: Array.isArray(project.output_formats) && project.output_formats.length ? project.output_formats : ['9:16'],
       signedUploads,
-    };
+      ...sandboxFields,
+    });
+
+    if (useGithubWorker) {
+      const nowSeconds = Math.floor(Date.now() / 1000);
+      const cfg = buildCfg({
+        sandboxId: '',
+        sandboxTimeoutMs: 0,
+        sdkSandboxTimeoutMs: 0,
+        sandboxCreatedAt: nowSeconds,
+        sandboxStartedAt: nowSeconds,
+        fetchResumeSnapshotId: '',
+        fetchResume: false,
+      });
+      const configPath = `${user.id}/${projectId}/worker/job_${jobRowId || 'adhoc'}_${Date.now()}.json`;
+      const configUrl = await putWorkerConfig(sb, configPath, cfg);
+      const dispatched = await dispatchGithubWorker({
+        mode: 'pipeline',
+        configUrl,
+        projectId,
+        jobId: jobRowId || '',
+        stage: requestedStage,
+      });
+      console.log('[start] dispatched GitHub worker', JSON.stringify({ projectId, jobId: jobRowId, stage: requestedStage, configPath, ...dispatched }));
+      try { await sb.from('jobs').update({ stage: 'Queued on GitHub worker', progress: 2 }).eq('id', jobRowId); } catch {}
+      return Response.json({ ok: true, worker: 'github', stage: requestedStage, workflow: dispatched.workflow, repository: dispatched.repo });
+    }
+
+    console.log('[start] sandbox created', JSON.stringify({
+      sandboxId: sandbox.sandboxId,
+      requestedTimeoutMs: sandboxConfig.timeout,
+      sdkTimeoutMs: sandbox.timeout,
+      maxAllowedTimeoutMs: MAX_SANDBOX_TIMEOUT_MS,
+      createdAt: new Date(createdAt).toISOString(),
+      jobId: jobRowId,
+      projectId,
+      stage: requestedStage,
+    }));
+    const cfg = buildCfg({
+      sandboxId: sandbox.sandboxId,
+      sandboxTimeoutMs: sandboxConfig.timeout,
+      sdkSandboxTimeoutMs: sandbox.timeout,
+      sandboxCreatedAt: Math.floor(createdAt / 1000),
+      sandboxStartedAt: Math.floor(sandboxStartedAt / 1000),
+      fetchResumeSnapshotId: usedResumeSnapshotId || '',
+      fetchResume: !!usedResumeSnapshotId,
+    });
 
     await sandbox.writeFiles([
       { path: 'pipeline.py', content: Buffer.from(script) },
@@ -733,6 +798,6 @@ export async function POST(req) {
     });
     return Response.json({ ok: true, sandboxId: sandbox.sandboxId, stage: requestedStage });
   } catch (e) {
-    return fail('Could not start cloud worker: ' + (e && e.message ? e.message : String(e)));
+    return fail('Could not start cloud worker: ' + errorReason(e));
   }
 }

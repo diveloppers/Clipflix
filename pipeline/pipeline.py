@@ -69,9 +69,14 @@ NL = chr(10)
 PROCESS_START = time.time()
 SHUTTING_DOWN = False
 
+# serviceKey is only set by the GitHub worker (long runs outlive the user JWT).
+# Without it nothing changes: the user JWT is used like in the sandbox.
+def auth_key():
+    return cfg.get('serviceKey') or cfg.get('jwt', '')
+
 H = {
-    'apikey': cfg.get('supabaseKey', ''),
-    'Authorization': 'Bearer ' + cfg.get('jwt', ''),
+    'apikey': cfg.get('serviceKey') or cfg.get('supabaseKey', ''),
+    'Authorization': 'Bearer ' + auth_key(),
     'Content-Type': 'application/json',
 }
 
@@ -386,8 +391,8 @@ def head_info(url):
 
 def storage_headers(extra=None):
     h = {
-        'apikey': cfg.get('supabaseKey', ''),
-        'Authorization': 'Bearer ' + cfg.get('jwt', ''),
+        'apikey': cfg.get('serviceKey') or cfg.get('supabaseKey', ''),
+        'Authorization': 'Bearer ' + auth_key(),
     }
     if extra:
         h.update(extra)
@@ -403,7 +408,7 @@ def storage_object_url(path, public=True, bucket=BUCKET):
 def storage_signed_url(path, bucket=BUCKET, expires_in=3600):
     try:
         url = cfg['supabaseUrl'].rstrip('/') + f'/storage/v1/object/sign/{bucket}/{str(path).lstrip("/")}'
-        r = requests.post(url, headers={'apikey': cfg['supabaseKey'], 'Authorization': 'Bearer ' + cfg['jwt'], 'Content-Type': 'application/json'}, json={'expiresIn': int(expires_in)}, timeout=30)
+        r = requests.post(url, headers={'apikey': cfg.get('serviceKey') or cfg['supabaseKey'], 'Authorization': 'Bearer ' + auth_key(), 'Content-Type': 'application/json'}, json={'expiresIn': int(expires_in)}, timeout=30)
         if r.ok:
             j = r.json() if r.content else {}
             signed = (j or {}).get('signedURL') or (j or {}).get('signedUrl') or (j or {}).get('signed_url') or ''
@@ -8547,6 +8552,9 @@ def finalize_run(ready_count, failed_count, final_warning=None, failed_errors=No
         cleanup_source_parts()
 
 def stop_sandbox(reason='finished'):
+    # The GitHub worker has no sandbox to stop (the runner ends by itself).
+    if not cfg.get('sandboxId'):
+        return
     # We are voluntarily stopping our own sandbox. Stop the SIGTERM handler
     # from treating the resulting signal as an external crash and overwriting
     # the real job result/error with "Run stopped by signal 15".

@@ -3,6 +3,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { userClient, bearer } from '../../../../lib/server';
 import { computeDependencyVersion } from '../../../../lib/sandboxSnapshot.mjs';
+import { isGithubWorkerMode } from '../../../../lib/githubWorker.mjs';
 
 export const runtime = 'nodejs';
 export const maxDuration = 300;
@@ -15,6 +16,9 @@ export async function POST(req) {
   const sb = userClient(token);
   const { data: ud, error: ue } = await sb.auth.getUser(token);
   if (ue || !ud.user) return Response.json({ error: 'Not signed in' }, { status: 401 });
+  if (isGithubWorkerMode()) {
+    return Response.json({ ok: false, error: 'Fast worker snapshots are not used in GitHub worker mode.' }, { status: 400 });
+  }
 
   const version = computeDependencyVersion();
   let sandbox = null;
