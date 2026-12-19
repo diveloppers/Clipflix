@@ -22,7 +22,7 @@
     "@remotion/vercel": "4.0.550",
     "@supabase/supabase-js": "^2.120.1",
     "@vercel/sandbox": "^1.0.0",
-    "next": "15.5.9",
+    "next": "15.5.31",
     "react": "19.1.2",
     "react-dom": "19.1.2",
     "remotion": "4.0.550",
@@ -33,6 +33,7 @@
     "@types/react": "^19.1.2",
     "@types/react-dom": "^19.1.2",
     "eslint": "^8.57.1",
+    "eslint-config-next": "15.5.31",
     "eslint-plugin-react": "^7.37.5",
     "typescript": "^5.9.2"
   }
