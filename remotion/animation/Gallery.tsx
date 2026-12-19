@@ -1,0 +1,75 @@
+import React from 'react';
+import {AbsoluteFill, useCurrentFrame} from 'remotion';
+import {Rig} from './Rig';
+import {Prop} from './Props';
+import {Background} from './Backgrounds';
+import {POSES, EMOTIONS, PROPS, BACKGROUNDS, CHARACTERS, ANIMATION_THEMES} from './vocab.mjs';
+
+// Dev-only contact sheet. Every pose, emotion, prop, background and character
+// preset is drawn on one page so they can be checked by eye.
+export const AnimationGallery: React.FC<{only?: string}> = ({only = 'all'}) => {
+  const frame = useCurrentFrame();
+  const theme = ANIMATION_THEMES[0];
+  const show = (s: string) => only === 'all' || only === s;
+  const cell = (label: string, node: React.ReactNode, key: string, w = 220, h = 190) => (
+    <div key={key} style={{width: w, height: h, background: '#fff', border: '2px solid #e5e0d6', borderRadius: 12, display: 'flex', flexDirection: 'column', alignItems: 'center', justifyContent: 'flex-end', overflow: 'hidden'}}>
+      <div style={{flex: 1, width: '100%', display: 'flex', alignItems: 'center', justifyContent: 'center'}}>{node}</div>
+      <div style={{fontFamily: 'sans-serif', fontSize: 13, fontWeight: 700, padding: '5px 0', color: '#333'}}>{label}</div>
+    </div>
+  );
+  const figure = (props: React.ComponentProps<typeof Rig>, size = 150) => (
+    <svg viewBox="0 0 200 200" width={size} height={size} aria-hidden="true">
+      <Rig {...props} frame={frame} />
+    </svg>
+  );
+  return (
+    <AbsoluteFill style={{background: theme.bg, padding: 28, fontFamily: 'sans-serif', overflow: 'hidden'}}>
+      <div style={{fontSize: 34, fontWeight: 900, color: theme.ink, marginBottom: 12}}>Animation Studio gallery</div>
+      {show('poses') && (
+        <section style={{marginBottom: 14}}>
+          <h3 style={{color: theme.ink, margin: '0 0 8px'}}>Poses ({POSES.length})</h3>
+          <div style={{display: 'flex', flexWrap: 'wrap', gap: 8}}>
+            {POSES.map((p: {id: string; label: string}) => cell(p.label, figure({character: 'pip', pose: p.id, emotion: 'neutral', mouth: 'closed'}, 110), 'pose-' + p.id, 128, 140))}
+          </div>
+        </section>
+      )}
+      {show('emotions') && (
+        <section style={{marginBottom: 14}}>
+          <h3 style={{color: theme.ink, margin: '0 0 8px'}}>Emotions ({EMOTIONS.length})</h3>
+          <div style={{display: 'flex', flexWrap: 'wrap', gap: 8}}>
+            {EMOTIONS.map((e: {id: string; label: string}) => cell(e.label, figure({character: 'maple', pose: 'talk', emotion: e.id, mouth: e.id === 'surprised' ? 'round' : 'wide'}, 110), 'emo-' + e.id, 128, 140))}
+          </div>
+        </section>
+      )}
+      {show('characters') && (
+        <section style={{marginBottom: 14}}>
+          <h3 style={{color: theme.ink, margin: '0 0 8px'}}>Characters ({CHARACTERS.length})</h3>
+          <div style={{display: 'flex', flexWrap: 'wrap', gap: 8}}>
+            {CHARACTERS.map((c: {id: string; name: string}) => cell(c.name, figure({character: c.id, pose: 'wave', emotion: 'happy', mouth: 'smile'}, 96), 'char-' + c.id, 112, 128))}
+          </div>
+        </section>
+      )}
+      {show('props') && (
+        <section style={{marginBottom: 14}}>
+          <h3 style={{color: theme.ink, margin: '0 0 8px'}}>Props ({PROPS.length})</h3>
+          <div style={{display: 'flex', flexWrap: 'wrap', gap: 6}}>
+            {PROPS.map((p: {id: string; label: string}, i: number) => cell(p.label, <Prop id={p.id} color={['#ff6b6b', '#ffb703', '#48cae4', '#38b000', '#7b61ff'][i % 5]} />, 'prop-' + p.id, 88, 104))}
+          </div>
+        </section>
+      )}
+      {show('backgrounds') && (
+        <section>
+          <h3 style={{color: theme.ink, margin: '0 0 8px'}}>Backgrounds ({BACKGROUNDS.length})</h3>
+          <div style={{display: 'flex', flexWrap: 'wrap', gap: 8}}>
+            {BACKGROUNDS.map((b: {id: string; label: string}) => (
+              <div key={b.id} style={{width: 156, height: 116, border: '2px solid #e5e0d6', borderRadius: 10, overflow: 'hidden', background: '#fff'}}>
+                <div style={{height: 92}}><Background id={b.id} p={0.5} theme={{bg: theme.bg, ink: theme.ink, accent: '#ff6b6b', muted: theme.mute}} /></div>
+                <div style={{fontSize: 12, fontWeight: 700, textAlign: 'center', padding: 3, color: '#333'}}>{b.label}</div>
+              </div>
+            ))}
+          </div>
+        </section>
+      )}
+    </AbsoluteFill>
+  );
+};
