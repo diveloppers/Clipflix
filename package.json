@@ -8,6 +8,7 @@
     "typecheck:remotion": "tsc -p remotion/tsconfig.json --noEmit",
     "remotion:bundle": "remotion bundle remotion/index.ts --out-dir=remotion-bundle --public-dir=remotion/public --disable-git-source --log=error",
     "build": "npm run lint && npm run typecheck:remotion && node tools/audit-css.mjs --warn && npm run remotion:bundle && next build",
+    "prebuild": "node -e \"console.log('\\nReminder: run the layout check at /dev/layout-check before shipping UI changes.\\n')\"",
     "start": "next start",
     "audit:css": "node tools/audit-css.mjs"
   },

@@ -260,6 +260,14 @@ function Dashboard() {
   const [cleanup, setCleanup] = useState(null);
   const { items: toasts, push: toast } = useToasts();
 
+  // Deep links used by the layout checker (and shareable tabs): /?tab=create
+  useEffect(() => {
+    try {
+      const t = new URLSearchParams(window.location.search).get('tab');
+      if (t && ['home', 'create', 'projects', 'templates', 'account', 'processing', 'notifications'].includes(t)) setTab(t);
+    } catch { /* ignore */ }
+  }, []);
+
   useBackLayer(tab !== 'home', (state) => {
     setTab((state && state.cfTab) || 'home');
   }, {
@@ -2237,6 +2245,14 @@ function NewProjectTab({ toast, projects = [], storageUsage, storageBytes, stora
   const [voicesError, setVoicesError] = useState('');
   const [usage, setUsage] = useState({ cfToday: 0, voiceMonth: 0, loaded: false });
   const [selectedMode, setSelectedMode] = useState(null);
+
+  // Deep link used by the layout checker: /?tab=create&mode=animation
+  useEffect(() => {
+    try {
+      const m = new URLSearchParams(window.location.search).get('mode');
+      if (m && ['captions', 'post', 'voiceover', 'long', 'story', 'idea', 'animation'].includes(m)) setSelectedMode(m);
+    } catch { /* ignore */ }
+  }, []);
 
   const loadVoices = useCallback(async (force = false) => {
     setVoicesLoading(true);

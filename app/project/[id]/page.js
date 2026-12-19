@@ -158,6 +158,12 @@ export default function ProjectPage() {
   const [project, setProject] = useState(null);
   const [loading, setLoading] = useState(true);
   const [tab, setTab] = useState('clips');
+  useEffect(() => {
+    try {
+      const t = new URLSearchParams(window.location.search).get('tab');
+      if (t && ['clips', 'dubs', 'transcript', 'insights', 'activity'].includes(t)) setTab(t);
+    } catch { /* ignore */ }
+  }, []);
   const [err, setErr] = useState('');
   const [toast, setToast] = useState('');
   const [busy, setBusy] = useState(false);
