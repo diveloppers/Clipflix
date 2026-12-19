@@ -5,6 +5,7 @@ import {Background, type BackgroundTheme} from './Backgrounds';
 import {Prop} from './Props';
 import {Callouts, Camera, Chart, KineticText, cameraProgress, transitionStyle} from './Effects';
 import {HandDrawn} from './HandDrawn';
+import {OverviewShot} from './Overview';
 import {wordIndexAt, resolveActionTime, activeAction} from '../../lib/animationPlan.mjs';
 import {mouthForChar} from '../../lib/rig.mjs';
 import {ANIMATION_THEMES, pickId, POSE_IDS, EMOTION_IDS} from './vocab.mjs';
@@ -146,6 +147,7 @@ export const AnimationScene: React.FC<AnimationSceneProps> = ({scene, index, dur
         <div style={{position: 'absolute', inset: 0}}>
           <Background id={scene.background} p={progress} theme={theme} />
           <HandDrawn items={scene.handDrawn} frame={frame} fps={fps} theme={{ink: theme.ink, accent: theme.accent}} showHand={scene.background === 'whiteboard'} />
+          <OverviewShot overview={scene.overview} frame={frame} fps={fps} durationInFrames={durationInFrames} theme={{ink: theme.ink, accent: theme.accent, muted: theme.muted}} />
           <Callouts callouts={scene.callouts} theme={{ink: theme.ink, accent: theme.accent}} appear={Math.min(1, frame / Math.max(1, fps * 0.6))} />
           {characters.map((c, i) => (
             <div

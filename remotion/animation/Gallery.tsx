@@ -4,6 +4,7 @@ import {Rig} from './Rig';
 import {Prop} from './Props';
 import {Background} from './Backgrounds';
 import {HandDrawn} from './HandDrawn';
+import {OverviewShot} from './Overview';
 import {POSES, EMOTIONS, PROPS, BACKGROUNDS, CHARACTERS, ANIMATION_THEMES, HAND_DRAWN_TYPES, OVERVIEW_TYPES, STICKERS, BUBBLE_TYPES, EVIDENCE_TYPES, CHAPTER_DESIGNS, CROWD_MOODS, MUSIC_MOODS} from './vocab.mjs';
 
 // Dev-only contact sheet. Every pose, emotion, prop, background and character
@@ -96,6 +97,18 @@ export const AnimationGallery: React.FC<{only?: string}> = ({only = 'all'}) => {
               <div key={h.id} style={{width: 260, height: 180, background: '#fff', border: '2px solid #e5e0d6', borderRadius: 10, overflow: 'hidden', position: 'relative'}}>
                 <HandDrawn items={[{type: h.id, text: h.id === 'text' ? 'Handwriting' : '', x: 0.5, y: 0.55}]} frame={26 + i} fps={30} theme={{ink: theme.ink, accent: '#ff6b6b'}} showHand={i === 0} />
                 <div style={{position: 'absolute', bottom: 4, left: 0, right: 0, textAlign: 'center', fontSize: 12, fontWeight: 700, color: '#333'}}>{h.label}</div>
+              </div>
+            ))}
+            {OVERVIEW_TYPES.map((o: {id: string; label: string}, i: number) => (
+              <div key={o.id} style={{width: 260, height: 220, background: '#fff', border: '2px solid #e5e0d6', borderRadius: 10, overflow: 'hidden', position: 'relative'}}>
+                <OverviewShot
+                  overview={{type: o.id, region: 'africa', title: o.id === 'timeline' ? 'Timeline' : '', events: o.id === 'timeline' ? [{label: 'Start', at: 0}, {label: 'Middle', at: 4}, {label: 'Now', at: 8}] : []}}
+                  frame={40 + i * 6}
+                  fps={30}
+                  durationInFrames={150}
+                  theme={{ink: theme.ink, accent: '#ff6b6b', muted: theme.mute}}
+                />
+                <div style={{position: 'absolute', bottom: 4, left: 0, right: 0, textAlign: 'center', fontSize: 12, fontWeight: 700, color: '#333'}}>{o.label}</div>
               </div>
             ))}
           </div>
