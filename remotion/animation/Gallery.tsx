@@ -7,6 +7,7 @@ import {HandDrawn} from './HandDrawn';
 import {OverviewShot} from './Overview';
 import {Stickers} from './Stickers';
 import {Bubbles} from './Bubbles';
+import {Evidence} from './Evidence';
 import {POSES, EMOTIONS, PROPS, BACKGROUNDS, CHARACTERS, ANIMATION_THEMES, HAND_DRAWN_TYPES, OVERVIEW_TYPES, STICKERS, BUBBLE_TYPES, EVIDENCE_TYPES, CHAPTER_DESIGNS, CROWD_MOODS, MUSIC_MOODS} from './vocab.mjs';
 
 // Dev-only contact sheet. Every pose, emotion, prop, background and character
@@ -131,6 +132,18 @@ export const AnimationGallery: React.FC<{only?: string}> = ({only = 'all'}) => {
                   theme={{ink: theme.ink, accent: '#ff6b6b', bg: theme.bg}}
                 />
                 <div style={{position: 'absolute', bottom: 4, left: 0, right: 0, textAlign: 'center', fontSize: 12, fontWeight: 700, color: '#333'}}>{b.label}</div>
+              </div>
+            ))}
+            {EVIDENCE_TYPES.map((e: {id: string; label: string}, i: number) => (
+              <div key={e.id} style={{width: 300, height: 240, background: '#fff', border: '2px solid #e5e0d6', borderRadius: 10, overflow: 'hidden', position: 'relative'}}>
+                <Evidence
+                  evidence={[{type: e.id, title: e.id === 'document' ? 'Report' : (e.id === 'newspaper' ? 'The headline' : e.label), lines: ['First detail line', 'Second detail line']}]}
+                  frame={40 + i * 5}
+                  fps={30}
+                  theme={{ink: theme.ink, accent: '#ff6b6b', bg: theme.bg}}
+                  format="9:16"
+                />
+                <div style={{position: 'absolute', bottom: 4, left: 0, right: 0, textAlign: 'center', fontSize: 12, fontWeight: 700, color: '#333'}}>{e.label}</div>
               </div>
             ))}
           </div>
