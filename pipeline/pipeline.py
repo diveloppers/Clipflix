@@ -160,6 +160,19 @@ def rest(path, method, body=None):
 
 def patch(table, filt, body):
     validate_status_body(table, body)
+    # Final status writes retry 3 times with backoff, then warn and continue:
+    # a finished run must never be turned into a failure by a transient error.
+    if isinstance(body, dict) and body.get('status') in ('done', 'failed'):
+        last = None
+        for i in range(3):
+            try:
+                return rest(table + '?' + filt, 'PATCH', body)
+            except Exception as e:
+                last = e
+                if i < 2:
+                    sleep(1.0 * (2 ** i))
+        log('final status update failed after 3 attempts (%s %s): %s' % (table, filt, safe_msg(last)))
+        return None
     return rest(table + '?' + filt, 'PATCH', body)
 
 def patch_retry(table, filt, body, attempts=3, base_delay=1.0):

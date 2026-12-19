@@ -410,7 +410,14 @@ export async function POST(req) {
 
   async function fail(message, status = 400) {
     if (jobId) await sb.from('jobs').update({ status: 'failed', error: message }).eq('id', jobId);
-    await sb.from('projects').update({ status: 'failed', error: message }).eq('id', projectId);
+    // Never turn a project that already has a successful output into a failure.
+    let hasOutput = false;
+    try {
+      const { data: ready } = await sb.from('clips').select('id').eq('project_id', projectId).eq('status', 'ready').limit(1);
+      hasOutput = !!(ready && ready.length);
+    } catch { /* best effort */ }
+    if (hasOutput) await sb.from('projects').update({ status: 'done', error: message }).eq('id', projectId);
+    else await sb.from('projects').update({ status: 'failed', error: message }).eq('id', projectId);
     return Response.json({ error: message }, { status });
   }
 
