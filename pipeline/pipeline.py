@@ -33,6 +33,30 @@ STORAGE_BLOCK_BYTES = 900 * 1024 * 1024
 BLOB_HOST = 'blob.vercel-storage.com'
 LEGACY_SOURCE_MSG = 'This old source was stored in the suspended Blob store, please upload it again.'
 
+# Status constants (mirror lib/statuses.mjs and pipeline/statuses.py). No
+# unknown status may ever be written to the database.
+PROJECT_STATUSES = (
+    'queued', 'fetching', 'fetched', 'downloading', 'transcribing', 'analyzing',
+    'rendering', 'scripting', 'imaging', 'voicing', 'storyboard_ready', 'voiced',
+    'done', 'failed',
+)
+JOB_STATUSES = ('queued', 'running', 'done', 'failed')
+CLIP_STATUSES = ('pending', 'queued', 'rendering', 'ready', 'failed', 'upload_failed')
+
+
+def validate_status_body(table, body):
+    if not isinstance(body, dict) or 'status' not in body:
+        return
+    value = body.get('status')
+    if value is None:
+        return
+    allowed = PROJECT_STATUSES if table == 'projects' else (
+        JOB_STATUSES if table == 'jobs' else (CLIP_STATUSES if table == 'clips' else None))
+    if allowed is None:
+        return
+    if str(value) not in allowed:
+        raise ValueError('Unknown %s status: %s' % (table, value))
+
 def _load_cfg():
     p = Path('job.json')
     if not p.exists():
@@ -135,7 +159,31 @@ def rest(path, method, body=None):
     return r.json()
 
 def patch(table, filt, body):
+    validate_status_body(table, body)
     return rest(table + '?' + filt, 'PATCH', body)
+
+def patch_retry(table, filt, body, attempts=3, base_delay=1.0):
+    """Retry a final status write with exponential backoff, then warn and go on.
+    Never raises: a finished run must not be turned into a failure by a
+    transient database error."""
+    last = None
+    for i in range(max(1, attempts)):
+        try:
+            return patch(table, filt, body)
+        except Exception as e:
+            last = e
+            if i < attempts - 1:
+                sleep(base_delay * (2 ** i))
+    log('final status update failed after %d attempts (%s %s): %s' % (attempts, table, filt, safe_msg(last)))
+    return None
+
+def project_has_successful_output():
+    try:
+        rows = rest('clips?project_id=eq.' + cfg['projectId'] + '&or=(status.eq.ready,output_path.not.is.null)&select=id&limit=1', 'GET')
+        return bool(rows)
+    except Exception as e:
+        log('could not check for successful output: ' + safe_msg(e))
+        return False
 
 def insert(table, body):
     return rest(table, 'POST', body)
@@ -574,16 +622,38 @@ def _storage_remaining_paths(bucket, paths):
     return remaining
 
 
-def storage_remove_verified(paths, bucket=BUCKET, retries=2, batch_size=100):
-    """Remove objects through the Storage API in batches, retry failures twice, then verify."""
-    arr = sorted({str(p).strip('/') for p in (paths or []) if str(p or '').strip()})
+def _normalize_remove_path(value, bucket=BUCKET):
+    s = str(value or '').strip()
+    if not s:
+        return ''
+    if s.startswith('http://') or s.startswith('https://'):
+        m = re.search(r'/storage/v1/object/(?:public/|authenticated/|sign/)?([^/]+)/(.+?)(?:\?|$)', s)
+        if not m:
+            return ''
+        b, s = m.group(1), unquote(m.group(2))
+        if b != bucket:
+            return ''
+    s = s.strip('/').replace('//', '/')
+    if bucket and s.startswith(bucket + '/'):
+        s = s[len(bucket) + 1:]
+    if not s or '..' in s or '?' in s or '#' in s:
+        return ''
+    return s
+
+
+def storage_remove_verified(paths, bucket=BUCKET, retries=2, batch_size=50):
+    """Remove objects through the Storage API in batches of at most 50, retry
+    failures twice, then verify. Never raises: a failed delete must never block
+    a run or a retry, and a missing object counts as deleted."""
+    arr = sorted({p for p in (_normalize_remove_path(x, bucket) for x in (paths or [])) if p})
     result = {'ok': True, 'requested': len(arr), 'removed': [], 'failed': [], 'bytes': 0}
     if not arr:
         return result
     sizes = _storage_existing_sizes(bucket, arr)
     url = cfg.get('supabaseUrl', '').rstrip('/') + '/storage/v1/object/' + bucket + '/delete'
-    for i in range(0, len(arr), max(1, int(batch_size))):
-        batch = arr[i:i + max(1, int(batch_size))]
+    batch_size = max(1, min(50, int(batch_size or 50)))
+    for i in range(0, len(arr), batch_size):
+        batch = arr[i:i + batch_size]
         ok = False
         last = ''
         for attempt in range(max(0, int(retries)) + 1):
@@ -598,6 +668,10 @@ def storage_remove_verified(paths, bucket=BUCKET, retries=2, batch_size=100):
                     ok = True
                     break
                 last = 'HTTP ' + str(r.status_code) + ' ' + (r.text or '')[:200]
+                # A missing object is already deleted: do not retry it.
+                if r.status_code == 404:
+                    ok = True
+                    break
             except Exception as e:
                 last = safe_msg(e)
             if attempt < max(0, int(retries)):
@@ -8251,8 +8325,8 @@ def finalize_run(ready_count, failed_count, final_warning=None, failed_errors=No
             fail_msg = 'No clips were ready. Please retry.'
         if final_warning:
             fail_msg = (fail_msg + ' | detail: ' + final_warning)[:2000]
-        patch('jobs', 'id=eq.' + cfg['jobId'], {'status': 'failed', 'progress': 100, 'stage': 'Failed', 'error': fail_msg})
-        patch('projects', 'id=eq.' + cfg['projectId'], {'status': 'failed', 'error': fail_msg})
+        patch_retry('jobs', 'id=eq.' + cfg['jobId'], {'status': 'failed', 'progress': 100, 'stage': 'Failed', 'error': fail_msg})
+        patch_retry('projects', 'id=eq.' + cfg['projectId'], {'status': 'failed', 'error': fail_msg})
         return
     if failed_count > 0:
         note = f'{ready_count} clip(s) ready, {failed_count} failed.'
@@ -8260,8 +8334,8 @@ def finalize_run(ready_count, failed_count, final_warning=None, failed_errors=No
         if failed_errors:
             final_warning += ' | detail: ' + ' || '.join(failed_errors)
         final_warning = final_warning[:2000]
-    patch('jobs', 'id=eq.' + cfg['jobId'], {'status': 'done', 'progress': 100, 'stage': 'Done'})
-    patch('projects', 'id=eq.' + cfg['projectId'], {'status': 'done', 'error': final_warning})
+    patch_retry('jobs', 'id=eq.' + cfg['jobId'], {'status': 'done', 'progress': 100, 'stage': 'Done'})
+    patch_retry('projects', 'id=eq.' + cfg['projectId'], {'status': 'done', 'error': final_warning})
     if cfg.get('keepSource') is False:
         cleanup_source_parts()
 
@@ -11545,13 +11619,16 @@ def main():
 def _fail_run(full):
     """Mark the job/project/clips failed so a crashed run never appears stuck."""
     try:
-        patch('jobs', 'id=eq.' + cfg['jobId'], {'status': 'failed', 'error': full})
+        patch_retry('jobs', 'id=eq.' + cfg['jobId'], {'status': 'failed', 'error': full})
     except Exception:
         pass
-    try:
-        patch('projects', 'id=eq.' + cfg['projectId'], {'status': 'failed', 'error': full})
-    except Exception:
-        pass
+    # A project that already produced a successful output must never be left
+    # failed because of a later, non-critical error.
+    if project_has_successful_output():
+        warn = ('Finished with a warning (output saved): ' + full)[:2000]
+        patch_retry('projects', 'id=eq.' + cfg['projectId'], {'status': 'done', 'error': warn})
+    else:
+        patch_retry('projects', 'id=eq.' + cfg['projectId'], {'status': 'failed', 'error': full})
     # Never leave clips stuck in "rendering" after a failed run.
     try:
         patch(
