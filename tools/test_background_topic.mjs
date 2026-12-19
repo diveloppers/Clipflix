@@ -5,8 +5,8 @@ import {safeAnimationPlan} from '../lib/animationSchema.mjs';
 
 assert.equal(backgroundForTopic('kitchen', 'How video games work'), 'whiteboard');
 assert.equal(backgroundForTopic('kitchen', 'A cooking recipe for pasta'), 'kitchen');
-assert.equal(backgroundForTopic('kitchen', 'The science of black holes in space'), 'space');
-assert.equal(backgroundForTopic('office', 'My daily morning routine at home'), 'room');
+assert.equal(backgroundForTopic('kitchen', 'The science of black holes in space'), 'abstract_gradient');
+assert.equal(backgroundForTopic('office', 'My daily morning routine at home'), 'abstract_gradient');
 assert.ok(['abstract_gradient', 'whiteboard'].includes(backgroundForTopic('kitchen', 'A general idea with no keywords')));
 assert.ok(BACKGROUND_IDS.includes(backgroundForTopic('nope', 'anything')));
 

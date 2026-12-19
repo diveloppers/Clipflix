@@ -388,10 +388,8 @@ export function backgroundForTopic(backgroundId, topicText) {
   const score = (bg) => (bg ? (bg.tags || []).filter((tag) => words.has(tag) || topic.includes(tag)).length : 0);
   const chosen = BACKGROUNDS.find((b) => b.id === id);
   if (score(chosen) > 0) return id;
-  const exact = BACKGROUNDS.map((b) => ({b, n: score(b)})).filter((x) => x.n > 0).sort((a, b) => b.n - a.n)[0];
-  if (exact) return exact.b.id;
-  // No topic clue at all: keep abstract for a general look, whiteboard for a
-  // lesson-style script.
+  // Mismatch: the validator only falls back to a neutral background. It never
+  // invents a new pick, so the AI stays responsible for topic matching.
   return /how|why|explain|learn|guide|tutorial|step/.test(topic) ? 'whiteboard' : 'abstract_gradient';
 }
 

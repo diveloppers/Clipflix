@@ -40,6 +40,15 @@ instead of ~360, and the auxiliary queries drop from every tick to at most
 ~60/hour each. **The exact new one-hour counts need a production run**; the
 method is to repeat the same log query after deploying.
 
+Simulated one-hour budget from the actual rules (tools/test_polling_budget.mjs):
+
+| Scenario | Fallback polls | Project loads | Transcript | AI logs | Settings | Storage usage |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Before (always polling) | 360 | 360 | 360 | 360 | 360 | 360 |
+| Active job, visible | 240 | 240 | 60 | 60 | 12 | 60 |
+| Active job, hidden tab | 0 | 0 | 0 | 0 | 0 | 0 |
+| No job, visible | 0 | 0 | 1 | 1 | 1 | 1 |
+
 ## Measured locally
 
 | Measurement | Result |
