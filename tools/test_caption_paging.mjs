@@ -2,6 +2,7 @@
 // short pages (2-4 words, about 1.5s), never one tiny block with everything.
 import assert from 'node:assert/strict';
 import {captionPages, planCaptions} from '../lib/animationPlan.mjs';
+import {populatePlan} from '../lib/animationSchema.mjs';
 
 const narration = 'This is a very long narration with no real pauses at all and it keeps going for a while so the old pager would put every single word on one giant page';
 const plan = {scenes: [{id: 's1', narration}]};
@@ -26,4 +27,9 @@ const translated = planCaptions({scenes: [{id: 's1', narration: 'Hello there wor
 assert.deepEqual(translated.map((t) => t.text.trim()), ['Hola', 'mundo']);
 assert.equal(translated[0].startMs, 0);
 assert.equal(translated[translated.length - 1].endMs, 1200);
+
+// The render path keeps the translated caption text.
+const rawPlan = {version: 1, style: 'stickman', format: '9:16', targetSeconds: 30, scenes: Array.from({length: 5}, (_, i) => ({narration: `Scene ${i} narration`, caption_text: i === 0 ? 'Texto traducido' : '', characters: [{character: 'milo', pose: 'talk', emotion: 'happy'}]}))};
+const populated = populatePlan(rawPlan, {preserveCharts: true});
+assert.equal(populated.scenes[0].caption_text, 'Texto traducido');
 console.log(`caption paging test passed (${pages.length} pages for ${tokens.length} words)`);

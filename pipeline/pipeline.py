@@ -10726,6 +10726,29 @@ def story_render_main():
     duration_sum = sum(float(sc.get('duration_actual') or sc.get('duration_est') or 0) for sc in scenes if isinstance(sc, dict))
     final_dur = get_duration(final_video)
     duration_total = final_dur if final_dur > 0.1 else duration_sum
+    # Verify the real audio level of the finished render before uploading.
+    voice_on = bool((options.get('voiceover') or {}).get('enabled'))
+    audio_warning = ''
+    try:
+        pre_info = ffprobe_audio_info(final_video)
+        lv = audio_levels(final_video)
+        mean_db = lv.get('mean_db')
+        too_quiet = mean_db is None or mean_db < -35
+        if voice_on and (not pre_info.get('has_audio') or pre_info.get('silent') or too_quiet):
+            audio_warning = 'Voice missing or too quiet (measured %s dB).' % ('?' if mean_db is None else round(mean_db, 1))
+            log(audio_warning)
+            boosted = 'story_boosted_audio.mp4'
+            run_cmd([ffmpeg_bin(), '-y', '-i', final_video, '-af', 'loudnorm=I=-16:TP=-1.5:LRA=11,alimiter=limit=0.95', '-c:v', 'copy', '-c:a', 'aac', '-b:a', '160k', boosted], capture=True, check=True)
+            new_db = (audio_levels(boosted).get('mean_db') if os.path.exists(boosted) else None)
+            if new_db is not None and new_db > (mean_db if mean_db is not None else -120):
+                os.replace(boosted, final_video)
+                audio_warning = 'Voice was too quiet and was remixed. Check the narration before publishing.'
+                log(audio_warning)
+            else:
+                try: os.remove(boosted)
+                except Exception: pass
+    except Exception as ae:
+        log('audio level verification failed: ' + safe_msg(ae))
     try:
         import uuid as _uuid
         clip_id = str(_uuid.uuid4())
@@ -10746,10 +10769,12 @@ def story_render_main():
         run_cmd([ffmpeg_bin(), '-y', '-i', scenes[0]['_img_local'], '-vf', 'scale=640:-2', thumb_local], capture=True)
         if os.path.exists(thumb_local):
             thumb_path = f"{cfg['userId']}/{cfg['projectId']}/story_thumb_{clip_id[:8]}.jpg"
-            with open(thumb_local, 'rb') as f:
-                td = f.read()
-            requests.post(cfg['supabaseUrl'] + '/storage/v1/object/clips/' + thumb_path, headers={'apikey': cfg['supabaseKey'], 'Authorization': 'Bearer ' + cfg['jwt'], 'Content-Type': 'image/jpeg', 'x-upsert': 'true'}, data=td, timeout=60)
-            thumb_url = cfg['supabaseUrl'] + '/storage/v1/object/public/clips/' + thumb_path
+            try:
+                storage_put(thumb_local, thumb_path, content_type='image/jpeg')
+                thumb_url = cfg['supabaseUrl'] + '/storage/v1/object/public/clips/' + thumb_path
+            except Exception as te:
+                log('story thumbnail upload failed: ' + safe_msg(te))
+                thumb_path = None
     except Exception:
         pass
 
@@ -10789,7 +10814,7 @@ def story_render_main():
         insert('clips', clip_row)
 
     story_step(100, 'Done', 'done')
-    story_save_project({'status': 'done', 'error': None})
+    story_save_project({'status': 'done', 'error': audio_warning or None})
     patch('jobs', 'id=eq.' + cfg['jobId'], {'status': 'done', 'progress': 100, 'stage': 'Done'})
     if cfg.get('keepSource') is False:
         cleanup_source_parts()
