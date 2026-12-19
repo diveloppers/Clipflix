@@ -65,6 +65,10 @@ export default function AnimationStoryboard({project, busy, onStart, onReload, s
   const [instructions, setInstructions] = useState({});
   const [expanded, setExpanded] = useState(true);
   const [openPreview, setOpenPreview] = useState(0);
+  const [music, setMusic] = useState(() => ({
+    enabled: true, mood: 'calm', volume: 0.22, uploadPath: '', rightsConfirmed: false,
+    ...(animation.music && typeof animation.music === 'object' ? animation.music : {}),
+  }));
 
   useEffect(() => { setScenes(Array.isArray(storyboard.scenes) ? storyboard.scenes : []); }, [project?.id, storyboard.scenes]);
 
@@ -91,6 +95,35 @@ export default function AnimationStoryboard({project, busy, onStart, onReload, s
 
   function updateLocal(i, patch) {
     setScenes((cur) => cur.map((s, idx) => idx === i ? {...s, ...patch} : s));
+  }
+
+  async function saveMusic(next) {
+    setSaving(true);
+    try {
+      const opts = {...options, animation: {...animation, music: next}};
+      const {error} = await supabase.from('projects').update({options: opts, error: null}).eq('id', project.id);
+      if (error) throw error;
+      setMusic(next);
+      showToast('Music settings saved');
+      if (onReload) await onReload();
+    } catch (e) {
+      showToast('Save failed: ' + ((e && e.message) || String(e)));
+    }
+    setSaving(false);
+  }
+
+  async function uploadMusic(file) {
+    if (!file) return;
+    try {
+      const {data: {user}} = await supabase.auth.getUser();
+      const safeName = String(file.name || 'track').replace(/[^a-zA-Z0-9._-]+/g, '_').slice(-80);
+      const path = `${user.id}/${project.id}/animation/music/${Date.now()}_${safeName}`;
+      const {error} = await supabase.storage.from('clips').upload(path, file, {upsert: true, contentType: file.type || 'audio/mpeg'});
+      if (error) throw error;
+      await saveMusic({...music, enabled: true, uploadPath: path});
+    } catch (e) {
+      showToast('Upload failed: ' + ((e && e.message) || String(e)));
+    }
   }
 
   function updateCharacter(i, ci, patch) {
@@ -344,6 +377,30 @@ export default function AnimationStoryboard({project, busy, onStart, onReload, s
         <div className='summary-row'><span>ElevenLabs characters</span><b>{voiceChars.toLocaleString()}</b></div>
         <div className='summary-row'><span>Voice</span><b>{voiceStatus === 'voiced' ? `Added${voiceName ? ' · ' + voiceName : ''}` : (voiceStatus === 'failed' ? 'Not added (see banner)' : 'Not added')}</b></div>
         <div className='summary-row'><span>Scenes</span><b>{scenes.length}</b></div>
+        <div className='music-box' style={{marginTop: 10, borderTop: '1px solid rgba(127,127,127,.25)', paddingTop: 10}}>
+          <div className='summary-row'><span>Background music</span><b>{music.enabled ? (music.uploadPath ? 'My track' : (MUSIC_MOODS.find((m) => m.id === music.mood)?.label || 'Calm')) : 'Off'}</b></div>
+          <div className='scene-field' style={{marginTop: 6}}>
+            <label className='scene-label'>Mood (original, generated music)</label>
+            <select value={music.mood || 'calm'} disabled={!music.enabled || Boolean(music.uploadPath)} onChange={(e) => saveMusic({...music, mood: e.target.value})}>
+              {MUSIC_MOODS.map((m) => <option key={m.id} value={m.id}>{m.label}</option>)}
+            </select>
+          </div>
+          <div className='scene-field'>
+            <label className='scene-label'>Volume · {Math.round((music.volume ?? 0.22) * 100)}%</label>
+            <input type='range' min={0} max={1} step={0.05} value={music.volume ?? 0.22} disabled={!music.enabled} onChange={(e) => setMusic((m) => ({...m, volume: Number(e.target.value)}))} onMouseUp={() => saveMusic(music)} onTouchEnd={() => saveMusic(music)} />
+          </div>
+          <label className='tiny' style={{display: 'flex', alignItems: 'center', gap: 8, margin: '6px 0'}}>
+            <input type='checkbox' checked={!music.enabled} onChange={(e) => saveMusic({...music, enabled: !e.target.checked})} /> Off (no background music)
+          </label>
+          <div className='scene-field'>
+            <label className='scene-label'>Use my own track</label>
+            <input type='file' accept='audio/*' onChange={(e) => uploadMusic(e.target.files && e.target.files[0])} />
+            {music.uploadPath ? <button type='button' className='btn ghost small' onClick={() => saveMusic({...music, uploadPath: ''})}>Use generated music instead</button> : null}
+          </div>
+          <label className='tiny' style={{display: 'flex', alignItems: 'center', gap: 8}}>
+            <input type='checkbox' checked={Boolean(music.rightsConfirmed)} onChange={(e) => saveMusic({...music, rightsConfirmed: e.target.checked})} /> I have the rights to this track
+          </label>
+        </div>
         <p className='tiny' style={{marginTop: 8, marginBottom: 0, color: '#f6c36a'}}>Drawn 2D animation, not AI generated video.</p>
         <p className='tiny' style={{marginTop: 6, marginBottom: 0}}>Render limit: 180 seconds per animation. If it fails, one retry runs at 720p; the storyboard and preview are always kept.</p>
       </div>

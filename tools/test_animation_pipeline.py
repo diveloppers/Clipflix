@@ -48,6 +48,25 @@ def main():
                 v = pipeline._animation_sfx_sample(name, t, dur, rnd)
                 assert_true(-1.0 <= v <= 1.0, f'{name} sample in range: {v}')
 
+        # Ambient music: six moods, exact 8 second loop, deterministic.
+        assert_true(pipeline.ANIMATION_MUSIC_MOODS == ['calm', 'tense', 'epic', 'sad', 'curious', 'upbeat'], 'six music moods')
+        assert_true(pipeline.ANIMATION_MUSIC_LOOP_SECONDS == 8, 'music loop is 8 seconds')
+        for mood in pipeline.ANIMATION_MUSIC_MOODS:
+            path = str(Path(tmp) / ('music_' + mood + '.wav'))
+            pipeline.animation_music_wav(mood, path)
+            with wave.open(path, 'rb') as w:
+                assert_true(w.getnchannels() == 1, mood + ' mono')
+                assert_true(w.getframerate() == pipeline.ANIMATION_MUSIC_SR, mood + ' sample rate')
+                assert_true(w.getnframes() == pipeline.ANIMATION_MUSIC_SR * pipeline.ANIMATION_MUSIC_LOOP_SECONDS, mood + ' loop length')
+            first = Path(path).read_bytes()
+            pipeline.animation_music_wav(mood, path)
+            assert_true(Path(path).read_bytes() == first, mood + ' music is deterministic')
+            rnd_m = pipeline._random.Random('music-test')
+            for i in range(0, 120):
+                t = pipeline.ANIMATION_MUSIC_LOOP_SECONDS * i / 120.0
+                v = pipeline._animation_music_sample(mood, t, rnd_m)
+                assert_true(-1.0 <= v <= 1.0, f'{mood} music sample in range: {v}')
+
     print('\nall animation pipeline tests passed')
 
 
