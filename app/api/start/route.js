@@ -5,6 +5,8 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { userClient, bearer } from '../../../lib/server';
 import { buildAnimationRenderSpec } from '../../../lib/animationRender.mjs';
+import { snapshotConfig } from '../../../lib/sandboxSnapshot.mjs';
+import { createSignedUploads } from '../../../lib/signedUploads.mjs';
 
 export const runtime = 'nodejs';
 export const maxDuration = 300;
@@ -210,6 +212,21 @@ async function startRemotionRender({ sb, token, user, projectId, jobId, project,
     }
 
     const cwd = process.cwd();
+    // Signed upload URLs are created now, while the user is authenticated, and
+    // stay valid for about 2 hours. The sandbox never relies on the user JWT.
+    const uploadStamp = Date.now();
+    const fmtKeyOf = (s) => String(s?.format || s?.props?.format || s?.props?.plan?.format || '9:16').replace(/:/g, 'x');
+    const expectedUploads = [];
+    if (kind === 'clips') {
+      for (const s of specs) if (s && s.clipId) expectedUploads.push(`${user.id}/${projectId}/clip_${s.clipId}_${fmtKeyOf(s)}.mp4`);
+    } else if (kind === 'story') {
+      expectedUploads.push(`${user.id}/${projectId}/${uploadStamp}_${String(jobId || 'job').slice(0, 8)}_${fmtKeyOf(specs[0])}.mp4`);
+    } else {
+      const dir = `${user.id}/${projectId}/animation`;
+      expectedUploads.push(`${dir}/${uploadStamp}_${String(jobId || 'job').slice(0, 8)}_${fmtKeyOf(specs[0])}.mp4`);
+      expectedUploads.push(`${dir}/thumb_${uploadStamp}.jpg`);
+    }
+    const signedUploads = await createSignedUploads(sb, 'clips', expectedUploads);
     const renderJob = {
       supabaseUrl: process.env.NEXT_PUBLIC_SUPABASE_URL,
       supabaseKey: process.env.NEXT_PUBLIC_SUPABASE_PUBLISHABLE_KEY || '',
@@ -230,6 +247,8 @@ async function startRemotionRender({ sb, token, user, projectId, jobId, project,
       outputTargetBytes: 46 * 1024 * 1024,
       estimateSeconds: Number(rr.estimateSeconds) || 0,
       vcpus: 4,
+      uploadStamp,
+      signedUploads,
       existingError,
       noFallback: kind === 'animation',
       animationOutputDir: kind === 'animation' ? `${user.id}/${projectId}/animation` : '',
@@ -538,7 +557,11 @@ export async function POST(req) {
     if (!fontFiles.length) {
       console.warn('[start] No caption font files found in pipeline/fonts - captions will be disabled');
     }
-    const snapshotId = (process.env.SANDBOX_SNAPSHOT_ID || '').trim();
+    const snap = snapshotConfig();
+    const snapshotId = snap.valid ? snap.id : '';
+    if (snap.id && !snap.valid) {
+      console.log('[start] ignoring stale worker snapshot', JSON.stringify({ configured: snap.version, current: snap.current }));
+    }
     const resumeSnapshotId = (requestedStage === 'fetch' && options?.fetchState?.snapshotId) ? String(options.fetchState.snapshotId) : '';
     const makeSandboxConfig = (resumeId) => {
       const c = {

@@ -20,4 +20,10 @@ assert.deepEqual(flat, tokens.map((t) => t.text));
 // Most pages are the preferred 2-4 words.
 const short = pages.filter((p) => p.tokens.length < 2).length;
 assert.ok(short <= 1, 'at most one trailing one-word page');
+
+// Translated caption text is rendered (the voice narration stays untouched).
+const translated = planCaptions({scenes: [{id: 's1', narration: 'Hello there world', caption_text: 'Hola mundo'}]}, {wordTimingsByScene: {s1: [{word: 'Hello', start: 0, end: 0.4}, {word: 'there', start: 0.4, end: 0.8}, {word: 'world', start: 0.8, end: 1.2}]}});
+assert.deepEqual(translated.map((t) => t.text.trim()), ['Hola', 'mundo']);
+assert.equal(translated[0].startMs, 0);
+assert.equal(translated[translated.length - 1].endMs, 1200);
 console.log(`caption paging test passed (${pages.length} pages for ${tokens.length} words)`);

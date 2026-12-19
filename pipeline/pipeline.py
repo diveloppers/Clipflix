@@ -218,6 +218,17 @@ def step(progress, stage, status):
 TIMINGS = {}
 TIMINGS_LOCK = threading.Lock()
 
+def timing_add(key, ms):
+    with TIMINGS_LOCK:
+        TIMINGS[key] = round(float(TIMINGS.get(key) or 0) + float(ms), 1)
+
+def timing_record(key, ms, extra=None):
+    with TIMINGS_LOCK:
+        if extra:
+            TIMINGS.setdefault(key, []).append({'ms': round(float(ms), 1), **extra})
+        else:
+            TIMINGS[key] = round(float(ms), 1)
+
 def push_timings():
     try:
         with TIMINGS_LOCK:
@@ -483,12 +494,65 @@ def storage_download(path, dest, bucket=BUCKET, public=None):
 
 
 def storage_put(local_path, path, content_type='application/octet-stream', retries=3, progress_cb=None, bucket=BUCKET):
-    """PUT one object to Supabase Storage, retrying transient failures."""
+    """PUT one object to Supabase Storage, retrying transient failures.
+
+    When the server pre-created a signed upload URL for this path it is used
+    without the user JWT (which expires after about an hour).
+    """
     size = os.path.getsize(local_path) if os.path.exists(local_path) else 0
     if size > FILE_LIMIT_BYTES:
         raise RuntimeError('Supabase Storage allows only 50 MB per file.')
+    signed = (cfg.get('signedUploads') or {}).get(str(path))
+    if isinstance(signed, dict) and signed.get('signedUrl'):
+        last = None
+        t_upload = time.time()
+        for attempt in range(1, 5):
+            try:
+                with open(local_path, 'rb') as f:
+                    r = requests.put(
+                        signed['signedUrl'],
+                        headers={'Content-Type': content_type, 'x-upsert': 'true'},
+                        data=f,
+                        timeout=300,
+                    )
+                if r.ok:
+                    verified = True
+                    dl = signed.get('downloadUrl')
+                    if dl:
+                        verified = False
+                        for _ in range(3):
+                            try:
+                                h = requests.head(dl, timeout=60)
+                                if h.ok:
+                                    got = h.headers.get('content-length')
+                                    verified = got is None or int(got) == int(size)
+                                    break
+                                if h.status_code == 404:
+                                    time.sleep(0.5)
+                                    continue
+                                break
+                            except Exception:
+                                time.sleep(0.5)
+                    if verified:
+                        timing_add('upload_ms', (time.time() - t_upload) * 1000)
+                        out = {'path': str(path), 'size': size, 'signed': True}
+                        if bucket == BUCKET:
+                            out['publicUrl'] = storage_public_url(path, bucket=bucket)
+                        return out
+                    last = RuntimeError('Uploaded object could not be verified')
+                else:
+                    last = RuntimeError('Upload ' + str(r.status_code) + ': ' + (r.text or '')[:200])
+                    if r.status_code in (400, 403, 413):
+                        break
+            except Exception as e:
+                last = e
+            if attempt < 4:
+                time.sleep(0.5 * (2 ** (attempt - 1)))
+        timing_add('upload_ms', (time.time() - t_upload) * 1000)
+        raise RuntimeError('Upload failed after 4 attempts: ' + safe_msg(last))
     url = cfg.get('supabaseUrl', '').rstrip('/') + '/storage/v1/object/' + bucket + '/' + quote(str(path).lstrip('/'), safe='/')
     last = None
+    t_upload = time.time()
     for attempt in range(1, max(1, retries) + 1):
         try:
             with open(local_path, 'rb') as f:
@@ -499,6 +563,7 @@ def storage_put(local_path, path, content_type='application/octet-stream', retri
                     timeout=300,
                 )
             if r.ok:
+                timing_add('upload_ms', (time.time() - t_upload) * 1000)
                 if progress_cb:
                     try:
                         progress_cb(attempt, size)
@@ -520,6 +585,7 @@ def storage_put(local_path, path, content_type='application/octet-stream', retri
         log(f'storage upload attempt {attempt} failed for {path}: ' + safe_msg(last))
         if attempt < retries:
             time.sleep(2 * attempt)
+    timing_add('upload_ms', (time.time() - t_upload) * 1000)
     raise last or RuntimeError('Supabase Storage upload failed')
 
 
@@ -3072,6 +3138,7 @@ def llm(user, system=SYSTEM, temperature=0.3, json_mode=True, tag='llm', max_tok
             j = r.json() if r.text else {}
             if not r.ok or j.get('error'):
                 raise RuntimeError(json.dumps(j.get('error') or j)[:300])
+            timing_record('ai_calls', (time.time() - t0) * 1000, {'tag': tag, 'model': item['model'], 'ok': True})
             text = (((j.get('choices') or [{}])[0].get('message') or {}).get('content') or '')
             text = re.sub(r'<think>[\s\S]*?</think>', '', text).strip()
             a = text.find('{')
@@ -3093,6 +3160,7 @@ def llm(user, system=SYSTEM, temperature=0.3, json_mode=True, tag='llm', max_tok
             return parsed
         except Exception as e:
             last = item['model'] + ': ' + str(e)
+            timing_record('ai_calls', (time.time() - t0) * 1000, {'tag': tag, 'model': item['model'], 'ok': False})
             log('llm failed (' + item['model'] + '): ' + safe_msg(e)[-300])
             try:
                 insert('ai_logs', {
@@ -7255,7 +7323,9 @@ def generate_main():
         if existing_parts and all(os.path.getsize(p) > 1000 for p in existing_parts):
             log('reusing %d extracted audio part(s)' % len(existing_parts))
         else:
+            t_extract = time.time()
             ff(['-y', '-i', work_source, '-vn', '-ac', '1', '-ar', '16000', '-b:a', '32k', '-f', 'segment', '-segment_time', '1200', '-reset_timestamps', '1', 'aud_%03d.mp3'], check=True)
+            timing_record('audio_extract_ms', (time.time() - t_extract) * 1000)
         parts = sorted([p.name for p in Path('.').iterdir() if p.name.startswith('aud_') and p.suffix == '.mp3'])
         if not parts:
             raise RuntimeError('This video has no audio track')
@@ -7306,7 +7376,9 @@ def generate_main():
         def transcribe_one(i_part):
             i, part = i_part
             step(12 + int(23 * i / max(1, len(parts))), f'Transcribing ({i+1}/{len(parts)})', 'transcribing')
+            t_chunk = time.time()
             t_res = groq_transcribe(part, i * 1200, language=transcribe_lang)
+            timing_record('groq_chunks', (time.time() - t_chunk) * 1000, {'part': i + 1, 'parts': len(parts)})
             return i, t_res
         results_by_i = {}
         with ThreadPoolExecutor(max_workers=3) as ex:
@@ -8264,22 +8336,12 @@ def generate_main():
                 if code_t == 0 and os.path.exists(thumb_local) and os.path.getsize(thumb_local) > 0:
                     t_ut = time.time()
                     thumb_path = cfg['userId'] + '/' + cfg['projectId'] + '/thumb_' + str(c['id']) + '.jpg'
-                    with open(thumb_local, 'rb') as tf:
-                        up_t = requests.post(
-                            cfg['supabaseUrl'] + '/storage/v1/object/clips/' + thumb_path,
-                            headers={
-                                'apikey': cfg['supabaseKey'],
-                                'Authorization': 'Bearer ' + cfg['jwt'],
-                                'Content-Type': 'image/jpeg',
-                                'x-upsert': 'true',
-                            },
-                            data=tf,
-                            timeout=120,
-                        )
-                    upload_ms_total += int((time.time() - t_ut) * 1000)
-                    if not up_t.ok:
-                        log('thumbnail upload failed: ' + safe_msg(up_t.text[:200]))
+                    try:
+                        storage_put(thumb_local, thumb_path, content_type='image/jpeg')
+                    except Exception as up_e:
+                        log('thumbnail upload failed: ' + safe_msg(up_e))
                         thumb_path = None
+                    upload_ms_total += int((time.time() - t_ut) * 1000)
                 try: os.remove(thumb_local)
                 except Exception: pass
             except Exception as te:
@@ -8308,10 +8370,11 @@ def generate_main():
         except Exception as e:
             failed_count += 1
             err_msg = safe_msg(e)[:800]
+            is_upload_error = err_msg.lower().startswith('upload') or 'upload failed' in err_msg.lower()
             failed_errors.append('Clip ' + str(i + 1) + ' (' + ', '.join(output_formats) + '): ' + err_msg)
             log('render failed for clip: ' + err_msg)
             try:
-                patch('clips', 'id=eq.' + c['id'], {'status': 'failed', 'error': err_msg})
+                patch('clips', 'id=eq.' + c['id'], {'status': 'upload_failed' if is_upload_error else 'failed', 'error': err_msg})
             except Exception:
                 try:
                     # fallback for schemas without clips.error
@@ -11025,6 +11088,34 @@ def _animation_mix_scenes(project):
     return storyboard
 
 
+def _animation_translate_captions(storyboard, options):
+    """Translate caption text per scene when a caption language is chosen.
+    The narration (voice) is untouched; only the on-screen captions change.
+    Returns (storyboard, info)."""
+    options = options if isinstance(options, dict) else {}
+    raw = str(options.get('captionLanguage') or 'original').strip().lower()
+    if raw in ('', 'original', 'auto', 'same'):
+        return storyboard, None
+    target = normalize_lang_code(raw) or raw
+    source = normalize_lang_code(((storyboard.get('meta') or {}).get('language')) or options.get('language') or '') or ''
+    if target and source and target == source:
+        return storyboard, None
+    scenes = storyboard.get('scenes') if isinstance(storyboard.get('scenes'), list) else []
+    if not scenes:
+        return storyboard, None
+    segs = [{'s': 0, 'e': 0, 't': str(s.get('narration') or '')} for s in scenes]
+    translated = translate_segment_texts(segs, target)
+    changed = 0
+    for sc, original, text in zip(scenes, segs, translated):
+        t = str(text or '').strip()
+        if t and t != original['t']:
+            sc['caption_text'] = t
+            changed += 1
+    if changed == 0:
+        return storyboard, {'translated': False, 'warning': 'Caption translation failed; the original text is used.', 'language': language_label(source)}
+    return storyboard, {'translated': True, 'language': language_label(target), 'translatedFrom': language_label(source), 'scenes': changed}
+
+
 def animation_script_main():
     project = story_get_project()
     options = project.get('options') if isinstance(project.get('options'), dict) else {}
@@ -11060,6 +11151,9 @@ def animation_script_main():
             'repaired': data.get('repaired') or [],
         },
     }
+    storyboard, caption_info = _animation_translate_captions(storyboard, options)
+    if caption_info:
+        storyboard.setdefault('meta', {})['captionTranslation'] = caption_info
     story_save_project({'storyboard': storyboard, 'status': 'storyboard_ready', 'title': storyboard['title'], 'error': None})
     patch('jobs', 'id=eq.' + cfg['jobId'], {'status': 'done', 'progress': 100, 'stage': 'Animation storyboard ready'})
     log('animation storyboard ready: scenes=' + str(len(plan['scenes'])))
@@ -11773,6 +11867,20 @@ def clip_editor_render_main():
 def main():
     job_type = cfg.get('jobType') or 'process_video'
     stage = str(cfg.get('stage') or '')
+    # Queue wait and sandbox start cost (for the timing report).
+    try:
+        rows = rest('jobs?id=eq.' + cfg['jobId'] + '&select=created_at&limit=1', 'GET')
+        created = rows[0].get('created_at') if isinstance(rows, list) and rows else None
+        if created:
+            ts = datetime.fromisoformat(str(created).replace('Z', '+00:00')).timestamp()
+            timing_record('queue_wait_ms', max(0, (PROCESS_START - ts) * 1000))
+    except Exception as e:
+        log('queue wait timing failed: ' + safe_msg(e))
+    try:
+        started = _num(cfg.get('sandboxStartedAt'), PROCESS_START)
+        timing_record('sandbox_start_ms', max(0, (PROCESS_START - started) * 1000))
+    except Exception:
+        pass
     # Any older running job for this project is stale (Retry/restart supersedes it).
     try:
         if cfg.get('jobId'):
@@ -11816,8 +11924,25 @@ def main():
     else:
         generate_main()
 
+def step_name_for_error():
+    stage = str(cfg.get('stage') or '').lower()
+    jt = str(cfg.get('jobType') or '').lower()
+    if 'fetch' in stage or jt == 'fetch':
+        return 'download'
+    if 'voice' in stage or 'voice' in jt:
+        return 'voice'
+    if 'image' in stage:
+        return 'AI'
+    if 'render' in stage or 'render' in jt:
+        return 'render'
+    if 'script' in stage:
+        return 'AI'
+    return 'process'
+
+
 def _fail_run(full):
     """Mark the job/project/clips failed so a crashed run never appears stuck."""
+    full = '[' + step_name_for_error() + '] ' + str(full or 'Unknown error')
     try:
         patch_retry('jobs', 'id=eq.' + cfg['jobId'], {'status': 'failed', 'error': full})
     except Exception:

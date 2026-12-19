@@ -1242,6 +1242,16 @@ function AccountTab({ projects, storageUsage, storageBytes, storageLimitBytes, o
   const [health, setHealth] = useState(null);
   const [remotionTest, setRemotionTest] = useState({ status: 'idle', message: '' });
   const [threeDTest, setThreeDTest] = useState({ status: 'idle' });
+  const [fastWorker, setFastWorker] = useState({ status: 'idle', message: '', snapshotId: '', version: '' });
+  const prepareFastWorker = async () => {
+    setFastWorker({ status: 'running', message: 'Building the worker snapshot. This can take a few minutes…', snapshotId: '', version: '' });
+    try {
+      const r = await authedPost('/api/snapshot/prepare', {});
+      setFastWorker({ status: 'ok', message: 'Snapshot ready. Set these in Vercel, then redeploy.', snapshotId: r.snapshotId || '', version: r.version || '' });
+    } catch (e) {
+      setFastWorker({ status: 'error', message: (e && e.message) || String(e), snapshotId: '', version: '' });
+    }
+  };
   useEffect(() => {
     try {
       const raw = window.localStorage.getItem('clipflix:animation3d');
@@ -1440,6 +1450,20 @@ function AccountTab({ projects, storageUsage, storageBytes, storageLimitBytes, o
               </div>
               <button type='button' className='btn ghost sm' onClick={run3DTest} disabled={threeDTest.status === 'running'}>
                 {threeDTest.status === 'running' ? 'Testing…' : 'Test 3D'}
+              </button>
+            </div>
+          </div>
+          <div style={{ marginTop: 14, padding: 14, background: '#101017', border: '1px solid #2a2a38', borderRadius: 10 }}>
+            <div style={{ display: 'flex', justifyContent: 'space-between', gap: 10, alignItems: 'center', flexWrap: 'wrap' }}>
+              <div>
+                <div style={{ fontSize: 13, fontWeight: 800 }}>Fast worker snapshot</div>
+                <div className='tiny' style={{ marginTop: 4, color: fastWorker.status === 'ok' ? '#7ee2a0' : (fastWorker.status === 'error' ? '#f6c36a' : '#cfcfd8') }}>
+                  {fastWorker.status === 'idle' ? 'Install dependencies, fonts and the renderer once so new jobs start faster.' : fastWorker.message}
+                </div>
+                {fastWorker.snapshotId && <div className='tiny' style={{ marginTop: 6 }}>SANDBOX_SNAPSHOT_ID=<b>{fastWorker.snapshotId}</b><br />SANDBOX_SNAPSHOT_VERSION=<b>{fastWorker.version}</b></div>}
+              </div>
+              <button type='button' className='btn ghost sm' onClick={prepareFastWorker} disabled={fastWorker.status === 'running'}>
+                {fastWorker.status === 'running' ? 'Preparing…' : 'Prepare fast worker'}
               </button>
             </div>
           </div>
