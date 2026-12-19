@@ -62,6 +62,16 @@ async function waitForJob(jobId, onProgress) {
   throw new Error('The cloud job is still running. Check the Activity tab for progress.');
 }
 
+// Debounce expensive preview work (300 ms) while sliders and text are edited.
+function useDebouncedValue(value, ms = 300) {
+  const [debounced, setDebounced] = useState(value);
+  useEffect(() => {
+    const t = setTimeout(() => setDebounced(value), ms);
+    return () => clearTimeout(t);
+  }, [value, ms]);
+  return debounced;
+}
+
 function languageOf(code) {
   const s = String(code || '').toLowerCase();
   const use = (!s || s === 'original' || s === 'auto') ? 'en' : s;
@@ -161,35 +171,39 @@ export default function ClipEditor({ projectId, clip, onClose, onChanged }) {
     return plan.trim.start < rawRange.start - 0.06 || plan.trim.end > rawRange.end + 0.06;
   }, [plan, rawRange]);
 
+  // The editor preview only needs to update after the user pauses, not on
+  // every keystroke or slider tick.
+  const previewPlan = useDebouncedValue(plan, 300);
+
   const previewRange = useMemo(() => {
-    if (!plan || !rawRange) return {start: 0, end: 1};
-    const start = Math.max(plan.trim.start, rawRange.start);
-    const end = Math.min(plan.trim.end, rawRange.end);
+    if (!previewPlan || !rawRange) return {start: 0, end: 1};
+    const start = Math.max(previewPlan.trim.start, rawRange.start);
+    const end = Math.min(previewPlan.trim.end, rawRange.end);
     return {start, end: Math.max(start + 0.1, end)};
-  }, [plan, rawRange]);
+  }, [previewPlan, rawRange]);
 
   const captions = useMemo(() => {
-    if (!plan) return [];
-    const lineStarts = new Set((plan.lines || []).map((l) => l[0]));
-    return plan.words.map((w, i) => ({
+    if (!previewPlan) return [];
+    const lineStarts = new Set((previewPlan.lines || []).map((l) => l[0]));
+    return previewPlan.words.map((w, i) => ({
       text: (lineStarts.has(i) ? '' : ' ') + w.w,
       startMs: Math.max(0, (w.s - previewRange.start) * 1000),
       endMs: Math.max(1, (w.e - previewRange.start) * 1000),
       timestampMs: null,
       confidence: null,
     })).filter((t) => t.endMs > 0 && t.startMs < (previewRange.end - previewRange.start) * 1000 + 200);
-  }, [plan, previewRange]);
+  }, [previewPlan, previewRange]);
 
   const playerProps = useMemo(() => {
-    if (!plan) return null;
+    if (!previewPlan) return null;
     const dur = Math.max(0.1, previewRange.end - previewRange.start);
     return {
-      format: plan.format,
-      template: plan.template || 'clip_modern',
-      captionPreset: plan.captions.preset,
-      captionSize: plan.captions.size,
-      theme: plan.theme || 'viral',
-      language: languageOf(plan.captions.language),
+      format: previewPlan.format,
+      template: previewPlan.template || 'clip_modern',
+      captionPreset: previewPlan.captions.preset,
+      captionSize: previewPlan.captions.size,
+      theme: previewPlan.theme || 'viral',
+      language: languageOf(previewPlan.captions.language),
       fps: 30,
       durationInFrames: Math.max(1, Math.min(5400, Math.round(dur * 30))),
       sourceUrl: rawUrl,
@@ -197,22 +211,22 @@ export default function ClipEditor({ projectId, clip, onClose, onChanged }) {
       clipEnd: dur,
       crop: {mode: 'blur', samples: []},
       captions,
-      hookText: plan.title.enabled ? plan.title.text : '',
-      showHook: plan.title.enabled && !!plan.title.text,
+      hookText: previewPlan.title.enabled ? previewPlan.title.text : '',
+      showHook: previewPlan.title.enabled && !!previewPlan.title.text,
       emojis: {},
       showEmojis: false,
       lowerThird: '',
       creditLine: '',
-      font: plan.captions.font,
+      font: previewPlan.captions.font,
       progressBar: true,
-      titleDuration: plan.title.duration,
-      titlePosition: plan.title.position,
-      titleStyle: plan.title.style,
-      captionPositionY: plan.captions.positionY,
-      captionAnchor: plan.captions.anchor,
-      presenter: plan.presenter,
+      titleDuration: previewPlan.title.duration,
+      titlePosition: previewPlan.title.position,
+      titleStyle: previewPlan.title.style,
+      captionPositionY: previewPlan.captions.positionY,
+      captionAnchor: previewPlan.captions.anchor,
+      presenter: previewPlan.presenter,
     };
-  }, [captions, plan, previewRange, rawUrl]);
+  }, [captions, previewPlan, previewRange, rawUrl]);
 
   const estimateSeconds = useMemo(() => {
     if (!plan) return 0;
@@ -397,6 +411,10 @@ export default function ClipEditor({ projectId, clip, onClose, onChanged }) {
   }
 
   const [pw, ph] = FORMAT_SIZES[plan.format] || FORMAT_SIZES['9:16'];
+  // The live preview renders at half resolution: same layout, a quarter of the
+  // pixels, much cheaper on a phone. The final render is always full quality.
+  const previewW = Math.max(180, Math.round(pw / 2));
+  const previewH = Math.max(180, Math.round((previewW * ph) / pw));
   const tlMin = hasSource ? Math.max(0, plan.trim.originalStart - 30) : plan.trim.originalStart;
   const tlMax = hasSource ? Math.max(plan.trim.originalEnd + 60, plan.trim.end + 1) : plan.trim.originalEnd;
   const pct = (v) => Math.max(0, Math.min(100, ((v - tlMin) / Math.max(0.1, tlMax - tlMin)) * 100));
@@ -425,8 +443,8 @@ export default function ClipEditor({ projectId, clip, onClose, onChanged }) {
                   component={ClipAnimated}
                   inputProps={playerProps}
                   durationInFrames={playerProps.durationInFrames}
-                  compositionWidth={pw}
-                  compositionHeight={ph}
+                  compositionWidth={previewW}
+                  compositionHeight={previewH}
                   fps={30}
                   style={{ width: '100%', height: '100%' }}
                   controls

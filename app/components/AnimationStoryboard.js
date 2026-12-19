@@ -1,8 +1,14 @@
 'use client';
 
 import {useEffect, useMemo, useRef, useState} from 'react';
+import dynamic from 'next/dynamic';
 import {supabase} from '../../lib/supabase';
-import AnimationPreview from './AnimationPreview';
+
+// The Remotion Player is only loaded when the storyboard is actually open.
+const AnimationPreview = dynamic(() => import('./AnimationPreview'), {
+  ssr: false,
+  loading: () => <div className='tiny' style={{textAlign: 'center', padding: 18}}>Loading preview…</div>,
+});
 import {
   POSES, EMOTIONS, BACKGROUNDS, PROPS, CAMERA_MOVES, TRANSITIONS,
   STICKMAN_CHARACTERS, CARTOON_CHARACTERS, HAND_DRAWN_TYPES, OVERVIEW_TYPES,
@@ -211,6 +217,8 @@ export default function AnimationStoryboard({project, busy, onStart, onReload, s
 
   const previewScene = scenes[openPreview] || scenes[0] || null;
   const previewAudio = publicClipUrl(previewScene?.mix_path || previewScene?.audio_path);
+  // Memoized so unrelated state (menus, saving flags) does not rebuild the plan.
+  const previewPlan = useMemo(() => ({...storyboard, style, format, scenes}), [storyboard, style, format, scenes]);
 
   return (
     <div className='card storyboard-editor'>
@@ -228,7 +236,7 @@ export default function AnimationStoryboard({project, busy, onStart, onReload, s
           const char = scene.characters?.[0] || {};
           const isPreview = openPreview === i;
           return (
-            <div key={scene.id || i} className='scene-card scene-card-v2'>
+            <div key={scene.id || i} className={'scene-card scene-card-v2' + (scenes.length > 8 ? ' scene-virtual' : '')}>
               <div className='scene-head-v2'>
                 <div className='scene-head-main'>
                   <span className='scene-number'>Scene {i + 1}</span>
@@ -244,7 +252,7 @@ export default function AnimationStoryboard({project, busy, onStart, onReload, s
               {isPreview && previewScene ? (
                 <div className='scene-preview-block'>
                   <AnimationPreview
-                    plan={{...storyboard, style, format, scenes}}
+                    plan={previewPlan}
                     scene={previewScene}
                     narrationUrl={previewAudio}
                     wordTimings={previewScene?.word_timings || []}

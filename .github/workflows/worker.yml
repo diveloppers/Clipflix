@@ -1,50 +1,112 @@
 # Cloud worker on GitHub Actions.
 #
-# Dispatched by /api/start when WORKER_MODE=github. The job config is downloaded
-# from Supabase Storage through a short-lived signed URL, so API keys never
-# appear in the workflow inputs.
+# Dispatched by /api/start when WORKER_BACKEND is github (the default). The job
+# config is downloaded from Supabase Storage through a short-lived signed URL,
+# so provider API keys never appear in the workflow inputs. They are read from
+# repository secrets at run time.
 #
 # Modes:
 #   pipeline - runs pipeline/pipeline.py (fetch, generate, story, animation)
 #   remotion - runs lib/remotionRenderScript.mjs (animated clip/story renders)
+#   test     - checks secrets (names only), tools, Chrome and Supabase writes
 #
-# Required repo secrets (Settings -> Secrets and variables -> Actions):
-#   SUPABASE_SERVICE_ROLE_KEY  recommended: long runs outlive the user JWT
+# Required repository secrets (Settings -> Secrets and variables -> Actions):
+#   SUPABASE_URL
+#   SUPABASE_SERVICE_ROLE_KEY
+#   GROQ_API_KEY
+#   OPENROUTER_API_KEY  (or DEEPSEEK_API_KEY)
+#   DEEPSEEK_API_KEY    (optional but recommended)
+#   ELEVENLABS_API_KEY  (voice, dub and animation voice)
+#   CLOUDFLARE_ACCOUNT_ID / CLOUDFLARE_API_TOKEN (story images)
 name: worker
 
 on:
   workflow_dispatch:
     inputs:
       mode:
-        description: 'pipeline or remotion'
+        description: 'pipeline, remotion or test'
         required: true
         default: 'pipeline'
       configUrl:
-        description: 'Signed URL of job.json / render-job.json'
-        required: true
+        description: 'Signed URL of job.json / render-job.json (empty for test)'
+        required: false
+        default: ''
+      configPath:
+        description: 'Storage path of the config (deleted when the run ends)'
+        required: false
+        default: ''
       projectId:
-        description: 'Project id (used for concurrency)'
+        description: 'Project id'
         required: false
       jobId:
-        description: 'Job id'
+        description: 'Job id (also in the run name)'
         required: false
       stage:
         description: 'Pipeline stage'
         required: false
 
+run-name: worker ${{ inputs.mode }} ${{ inputs.jobId || github.run_id }}
+
 permissions:
   contents: read
 
+# One group per job id (never a global group). A newer run for the same job
+# waits instead of cancelling work.
 concurrency:
-  group: worker-${{ inputs.projectId || github.run_id }}
+  group: worker-${{ inputs.jobId || github.run_id }}
   cancel-in-progress: false
+
+env:
+  SUPABASE_URL: ${{ secrets.SUPABASE_URL }}
+  SUPABASE_SERVICE_ROLE_KEY: ${{ secrets.SUPABASE_SERVICE_ROLE_KEY }}
 
 jobs:
   pipeline:
     if: inputs.mode == 'pipeline'
     runs-on: ubuntu-latest
-    timeout-minutes: 350
+    timeout-minutes: 60
     steps:
+      # First step: visible heartbeat with stage, time, vCPU count and run URL.
+      - name: Worker started
+        env:
+          JOB_ID: ${{ inputs.jobId }}
+          STAGE: ${{ inputs.stage }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+          GROQ_API_KEY: ${{ secrets.GROQ_API_KEY }}
+          OPENROUTER_API_KEY: ${{ secrets.OPENROUTER_API_KEY }}
+          DEEPSEEK_API_KEY: ${{ secrets.DEEPSEEK_API_KEY }}
+        run: |
+          set -euo pipefail
+          VCPU=$(nproc)
+          echo "Worker started: job=${JOB_ID:-none} stage=${STAGE:-none} vcpu=$VCPU"
+          echo "Run: $RUN_URL"
+          missing=""
+          for name in SUPABASE_URL SUPABASE_SERVICE_ROLE_KEY GROQ_API_KEY; do
+            [ -n "${!name:-}" ] || missing="$missing $name"
+          done
+          if [ -z "${OPENROUTER_API_KEY:-}" ] && [ -z "${DEEPSEEK_API_KEY:-}" ]; then
+            missing="$missing OPENROUTER_API_KEY_or_DEEPSEEK_API_KEY"
+          fi
+          if [ -n "$missing" ]; then
+            echo "::error::Missing required repository secrets:$missing"
+            exit 1
+          fi
+          if [ -n "${JOB_ID:-}" ]; then
+            python3 - "$JOB_ID" "$RUN_URL" "$VCPU" "$STAGE" <<'PY'
+          import json, os, sys, time, urllib.request
+          job_id, run_url, vcpu, stage, base, key = sys.argv[1], sys.argv[2], sys.argv[3], sys.argv[4], os.environ['SUPABASE_URL'], os.environ['SUPABASE_SERVICE_ROLE_KEY']
+          headers = {'apikey': key, 'Authorization': 'Bearer ' + key, 'Content-Type': 'application/json'}
+          req = urllib.request.Request(base + '/rest/v1/jobs?id=eq.' + job_id + '&select=timings', headers=headers)
+          rows = json.loads(urllib.request.urlopen(req, timeout=20).read() or b'[]')
+          timings = (rows[0].get('timings') if rows and isinstance(rows[0].get('timings'), dict) else {}) or {}
+          timings.update({'workerStartedAt': int(time.time() * 1000), 'workerRunUrl': run_url, 'workerVcpus': int(vcpu), 'workerStage': stage or ''})
+          body = json.dumps({'stage': 'Worker started', 'timings': timings}).encode()
+          req = urllib.request.Request(base + '/rest/v1/jobs?id=eq.' + job_id, data=body, headers=headers, method='PATCH')
+          urllib.request.urlopen(req, timeout=20).read()
+          print('heartbeat saved')
+          PY
+          fi
+
       - uses: actions/checkout@v4
 
       - uses: actions/setup-python@v5
@@ -102,6 +164,13 @@ jobs:
       - name: Run pipeline
         working-directory: work
         shell: bash
+        env:
+          GROQ_API_KEY: ${{ secrets.GROQ_API_KEY }}
+          OPENROUTER_API_KEY: ${{ secrets.OPENROUTER_API_KEY }}
+          DEEPSEEK_API_KEY: ${{ secrets.DEEPSEEK_API_KEY }}
+          ELEVENLABS_API_KEY: ${{ secrets.ELEVENLABS_API_KEY }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
         run: |
           set -o pipefail
           export PYTHONUNBUFFERED=1
@@ -116,11 +185,56 @@ jobs:
           retention-days: 7
           if-no-files-found: ignore
 
+      - name: Delete job config
+        if: always()
+        env:
+          CONFIG_PATH: ${{ inputs.configPath }}
+        run: |
+          [ -n "${CONFIG_PATH:-}" ] || exit 0
+          BASE="$SUPABASE_URL"
+          if [ -f work/job.json ]; then BASE=$(python3 -c "import json;print(json.load(open('work/job.json'))['supabaseUrl'])"); fi
+          curl -fsS -X DELETE "$BASE/storage/v1/object/sources/$CONFIG_PATH" \
+            -H "apikey: $SUPABASE_SERVICE_ROLE_KEY" -H "Authorization: Bearer $SUPABASE_SERVICE_ROLE_KEY" || true
+
   remotion:
     if: inputs.mode == 'remotion'
     runs-on: ubuntu-latest
-    timeout-minutes: 350
+    timeout-minutes: 60
     steps:
+      - name: Worker started
+        env:
+          JOB_ID: ${{ inputs.jobId }}
+          STAGE: ${{ inputs.stage }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          set -euo pipefail
+          VCPU=$(nproc)
+          echo "Worker started: job=${JOB_ID:-none} stage=${STAGE:-none} vcpu=$VCPU"
+          echo "Run: $RUN_URL"
+          missing=""
+          for name in SUPABASE_URL SUPABASE_SERVICE_ROLE_KEY; do
+            [ -n "${!name:-}" ] || missing="$missing $name"
+          done
+          if [ -n "$missing" ]; then
+            echo "::error::Missing required repository secrets:$missing"
+            exit 1
+          fi
+          if [ -n "${JOB_ID:-}" ]; then
+            python3 - "$JOB_ID" "$RUN_URL" "$VCPU" "$STAGE" <<'PY'
+          import json, os, sys, time, urllib.request
+          job_id, run_url, vcpu, stage, base, key = sys.argv[1], sys.argv[2], sys.argv[3], sys.argv[4], os.environ['SUPABASE_URL'], os.environ['SUPABASE_SERVICE_ROLE_KEY']
+          headers = {'apikey': key, 'Authorization': 'Bearer ' + key, 'Content-Type': 'application/json'}
+          req = urllib.request.Request(base + '/rest/v1/jobs?id=eq.' + job_id + '&select=timings', headers=headers)
+          rows = json.loads(urllib.request.urlopen(req, timeout=20).read() or b'[]')
+          timings = (rows[0].get('timings') if rows and isinstance(rows[0].get('timings'), dict) else {}) or {}
+          timings.update({'workerStartedAt': int(time.time() * 1000), 'workerRunUrl': run_url, 'workerVcpus': int(vcpu), 'workerStage': stage or ''})
+          body = json.dumps({'stage': 'Worker started', 'timings': timings}).encode()
+          req = urllib.request.Request(base + '/rest/v1/jobs?id=eq.' + job_id, data=body, headers=headers, method='PATCH')
+          urllib.request.urlopen(req, timeout=20).read()
+          print('heartbeat saved')
+          PY
+          fi
+
       - uses: actions/checkout@v4
 
       - uses: actions/setup-node@v4
@@ -136,7 +250,24 @@ jobs:
       - name: Install node dependencies
         run: npm ci
 
+      - name: Cache Remotion Chrome headless shell
+        uses: actions/cache@v4
+        with:
+          path: ~/.cache/remotion
+          key: remotion-chrome-${{ runner.os }}-${{ hashFiles('package-lock.json') }}
+          restore-keys: remotion-chrome-${{ runner.os }}-
+
+      # The bundle is built once per commit and reused by every job for it.
+      - name: Cache Remotion bundle
+        id: bundle-cache
+        uses: actions/cache@v4
+        with:
+          path: remotion-bundle
+          key: remotion-bundle-${{ runner.os }}-${{ github.sha }}
+          restore-keys: remotion-bundle-${{ runner.os }}-
+
       - name: Build Remotion bundle
+        if: steps.bundle-cache.outputs.cache-hit != 'true'
         run: npm run remotion:bundle
 
       - name: Download render config
@@ -189,3 +320,84 @@ jobs:
           path: render.log
           retention-days: 7
           if-no-files-found: ignore
+
+      - name: Delete job config
+        if: always()
+        env:
+          CONFIG_PATH: ${{ inputs.configPath }}
+        run: |
+          [ -n "${CONFIG_PATH:-}" ] || exit 0
+          BASE="$SUPABASE_URL"
+          if [ -f render-job.json ]; then BASE=$(node -e "console.log(JSON.parse(require('fs').readFileSync('render-job.json','utf8')).supabaseUrl)"); fi
+          curl -fsS -X DELETE "$BASE/storage/v1/object/sources/$CONFIG_PATH" \
+            -H "apikey: $SUPABASE_SERVICE_ROLE_KEY" -H "Authorization: Bearer $SUPABASE_SERVICE_ROLE_KEY" || true
+
+  test:
+    if: inputs.mode == 'test'
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - name: Worker test
+        env:
+          JOB_ID: ${{ inputs.jobId }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+          GROQ_API_KEY: ${{ secrets.GROQ_API_KEY }}
+          OPENROUTER_API_KEY: ${{ secrets.OPENROUTER_API_KEY }}
+          DEEPSEEK_API_KEY: ${{ secrets.DEEPSEEK_API_KEY }}
+          ELEVENLABS_API_KEY: ${{ secrets.ELEVENLABS_API_KEY }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+        shell: bash
+        run: |
+          set -uo pipefail
+          VCPU=$(nproc)
+          echo "VCPU: $VCPU"
+          missing=""
+          for name in SUPABASE_URL SUPABASE_SERVICE_ROLE_KEY GROQ_API_KEY OPENROUTER_API_KEY DEEPSEEK_API_KEY ELEVENLABS_API_KEY CLOUDFLARE_ACCOUNT_ID CLOUDFLARE_API_TOKEN; do
+            if [ -z "${!name:-}" ]; then missing="$missing $name"; fi
+          done
+          missing=$(echo "$missing" | xargs)
+          if [ -n "$missing" ]; then echo "MISSING_SECRETS: $missing"; fi
+          echo "TOOL: python=$(python3 -c 'import sys;print(".".join(map(str,sys.version_info[:3])))' 2>/dev/null || echo missing)"
+          echo "TOOL: node=$(node --version 2>/dev/null || echo missing)"
+          echo "TOOL: ffmpeg=$(ffmpeg -version 2>/dev/null | head -1 | awk '{print $3}' || echo missing)"
+          CHROME=$(google-chrome --version 2>/dev/null || chromium --version 2>/dev/null || chromium-browser --version 2>/dev/null || echo missing)
+          echo "TOOL: chrome=$CHROME"
+          SUPABASE_MS=0
+          if [ -n "${SUPABASE_URL:-}" ] && [ -n "${SUPABASE_SERVICE_ROLE_KEY:-}" ]; then
+            OUT=$(python3 - <<'PY'
+          import os, time, urllib.request
+          base = os.environ['SUPABASE_URL'].rstrip('/')
+          key = os.environ['SUPABASE_SERVICE_ROLE_KEY']
+          path = 'worker-test/%d.txt' % int(time.time() * 1000)
+          url = base + '/storage/v1/object/sources/' + path
+          headers = {'apikey': key, 'Authorization': 'Bearer ' + key, 'Content-Type': 'text/plain', 'x-upsert': 'true'}
+          t0 = time.time()
+          try:
+              req = urllib.request.Request(url, data=b'clipflix worker test', headers=headers, method='POST')
+              urllib.request.urlopen(req, timeout=30).read()
+              ms = int((time.time() - t0) * 1000)
+              req = urllib.request.Request(url, headers=headers, method='DELETE')
+              urllib.request.urlopen(req, timeout=30).read()
+              print('SUPABASE_WRITE_MS: %d' % ms)
+          except Exception as e:
+              print('SUPABASE_WRITE_ERROR: %s' % str(e)[:200])
+          PY
+            )
+            echo "$OUT"
+            SUPABASE_MS=$(echo "$OUT" | sed -n 's/^SUPABASE_WRITE_MS: //p' | head -1)
+          fi
+          if [ -z "${missing:-}" ] && [ -n "${SUPABASE_MS:-}" ] && [ "$SUPABASE_MS" != "0" ] && [ "$CHROME" != "missing" ]; then
+            echo "TEST_RESULT: PASS vcpu=$VCPU supabase_ms=$SUPABASE_MS"
+          else
+            echo "TEST_RESULT: FAIL vcpu=$VCPU supabase_ms=${SUPABASE_MS:-0} chrome=$CHROME"
+          fi
+          echo "Run: $RUN_URL"
+          {
+            echo "## GitHub worker test"
+            echo "- Runner vCPUs: **$VCPU**"
+            echo "- Missing secrets: **${missing:-none}**"
+            echo "- Supabase write: **${SUPABASE_MS:-n/a} ms**"
+            echo "- Chrome: $CHROME"
+            echo "- Run: $RUN_URL"
+          } >> "$GITHUB_STEP_SUMMARY"

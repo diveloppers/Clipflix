@@ -1,15 +1,23 @@
-// GitHub worker dispatch: mode detection, request shape, error handling and
-// config upload/signing. No network: fetch and the Supabase client are faked.
-import assert from 'node:assert';
-import { dispatchGithubWorker, isGithubWorkerMode, putWorkerConfig } from '../lib/githubWorker.mjs';
+// GitHub worker dispatch: backend selection, request shape, error handling,
+// config upload/signing, run lookup and cancel. No network: fetch is faked.
+import assert from 'node:assert/strict';
+import {
+  cancelWorkflowRun, dispatchGithubWorker, findWorkflowRun, getWorkflowRun,
+  getWorkflowRunJobs, isGithubWorkerMode, putWorkerConfig, workerBackend,
+} from '../lib/githubWorker.mjs';
 
 process.env.GITHUB_WORKER_TOKEN = 'test-token';
 process.env.GITHUB_WORKER_REPO = 'owner/repo';
+delete process.env.WORKER_BACKEND;
 delete process.env.WORKER_MODE;
-assert.equal(isGithubWorkerMode(), false, 'sandbox mode by default');
-process.env.WORKER_MODE = 'GitHub';
-assert.equal(isGithubWorkerMode(), true, 'WORKER_MODE=github enables the worker');
-delete process.env.WORKER_MODE;
+assert.equal(workerBackend(), 'github', 'github is the default backend');
+assert.equal(isGithubWorkerMode(), true);
+process.env.WORKER_BACKEND = 'vercel';
+assert.equal(workerBackend(), 'vercel');
+assert.equal(isGithubWorkerMode(), false);
+process.env.WORKER_BACKEND = 'github';
+assert.equal(workerBackend(), 'github');
+delete process.env.WORKER_BACKEND;
 
 let seen = null;
 const okFetch = async (url, init) => {
@@ -31,8 +39,48 @@ assert.deepEqual(body.inputs, { mode: 'pipeline', configUrl: 'https://example.te
 const failFetch = async () => ({ status: 404, text: async () => 'Not Found' });
 await assert.rejects(() => dispatchGithubWorker({ mode: 'pipeline' }, { fetchImpl: failFetch }), /HTTP 404/);
 
+// Run lookup matches the run-name (display_title) that contains the job id.
+const runs = [
+  { id: 10, display_title: 'worker pipeline other-job', html_url: 'https://github.com/owner/repo/actions/runs/10' },
+  { id: 11, display_title: 'worker pipeline job-abc', html_url: 'https://github.com/owner/repo/actions/runs/11' },
+];
+let listCalls = 0;
+const runFetch = async (url) => {
+  assert.equal(url, 'https://api.github.com/repos/owner/repo/actions/workflows/worker.yml/runs?event=workflow_dispatch&per_page=20');
+  listCalls += 1;
+  return { ok: true, status: 200, text: async () => JSON.stringify({ workflow_runs: runs }) };
+};
+const found = await findWorkflowRun('job-abc', { fetchImpl: runFetch, attempts: 1 });
+assert.equal(String(found.id), '11');
+assert.equal(listCalls, 1);
+
+// A run that appears only on a later attempt is found after a retry.
+let tries = 0;
+const lateFetch = async () => {
+  tries += 1;
+  const list = tries < 2 ? [] : [{ id: 12, display_title: 'worker pipeline late-job' }];
+  return { ok: true, status: 200, text: async () => JSON.stringify({ workflow_runs: list }) };
+};
+const late = await findWorkflowRun('late-job', { fetchImpl: lateFetch, attempts: 3, delayMs: 0, sleepFn: async () => {} });
+assert.equal(String(late.id), '12');
+assert.equal(tries, 2);
+
+const statusFetch = async (url) => {
+  if (url.endsWith('/actions/runs/11')) return { ok: true, status: 200, text: async () => JSON.stringify({ id: 11, status: 'in_progress' }) };
+  if (url.includes('/actions/runs/11/jobs')) return { ok: true, status: 200, text: async () => JSON.stringify({ jobs: [{ id: 1, name: 'pipeline', steps: [] }] }) };
+  if (url.endsWith('/actions/runs/11/cancel')) return { ok: true, status: 202, text: async () => '' };
+  throw new Error('unexpected url ' + url);
+};
+assert.equal((await getWorkflowRun(11, { fetchImpl: statusFetch })).status, 'in_progress');
+assert.equal((await getWorkflowRunJobs(11, { fetchImpl: statusFetch })).length, 1);
+assert.deepEqual(await cancelWorkflowRun(11, { fetchImpl: statusFetch }), { ok: true, alreadyFinished: false });
+
+const cancelDone = async () => ({ ok: false, status: 409, text: async () => 'already finished' });
+assert.deepEqual(await cancelWorkflowRun(11, { fetchImpl: cancelDone }), { ok: true, alreadyFinished: true });
+
 delete process.env.GITHUB_WORKER_TOKEN;
 await assert.rejects(() => dispatchGithubWorker({ mode: 'pipeline' }, { fetchImpl: okFetch }), /GITHUB_WORKER_TOKEN/);
+await assert.rejects(() => findWorkflowRun('x', { fetchImpl: runFetch }), /GITHUB_WORKER_TOKEN/);
 process.env.GITHUB_WORKER_TOKEN = 'test-token';
 
 const uploads = [];
