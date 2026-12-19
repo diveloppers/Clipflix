@@ -18,8 +18,10 @@ import { normalizeOutputRef, resolveOutputRefs, isUnavailableOutput } from '../.
 import { ConfirmSheet } from '../../components/ConfirmSheet';
 import AnimationStoryboard from '../../components/AnimationStoryboard';
 import AddVoiceSheet from '../../components/AddVoiceSheet';
+import ErrorBoundary from '../../components/ErrorBoundary';
 import { estimateVoiceChars } from '../../../lib/animationPlan.mjs';
 import { friendlyVoiceError } from '../../../lib/voiceCredits.mjs';
+import { resolveProjectAction } from '../../../lib/projectAction.mjs';
 
 // The editor ships the Remotion Player, so load it only when a clip is edited.
 const ClipEditor = dynamic(() => import('../../components/ClipEditor'), {
@@ -177,6 +179,7 @@ export default function ProjectPage() {
   const [err, setErr] = useState('');
   const [toast, setToast] = useState('');
   const [busy, setBusy] = useState(false);
+  const [blockedJob, setBlockedJob] = useState(null); // guard: another job is running
   const [confirmAction, setConfirmAction] = useState(null); // 'delete' | 'free_space' | {type}
   const [deleteResult, setDeleteResult] = useState(null);
   const [deleteError, setDeleteError] = useState('');
@@ -495,6 +498,27 @@ export default function ProjectPage() {
     return () => { supabase.removeChannel(ch); clearInterval(t); document.removeEventListener('visibilitychange', onVisible); };
   }, [id, load]);
 
+  // Ask the server watcher about the GitHub run every 15 seconds while a job is
+  // queued or running. It records runner waits, failed steps and stale runs.
+  useEffect(() => {
+    const latest = project ? [...(project.jobs || [])].sort((a, b) => (a.created_at < b.created_at ? 1 : -1))[0] : null;
+    if (!latest || !['queued', 'running'].includes(String(latest.status || ''))) return undefined;
+    const tick = async () => {
+      if (document.hidden) return;
+      try {
+        const { data: { session } } = await supabase.auth.getSession();
+        await fetch('/api/worker/status', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json', Authorization: 'Bearer ' + (session?.access_token || '') },
+          body: JSON.stringify({ jobId: latest.id }),
+        });
+      } catch { /* best effort */ }
+    };
+    tick();
+    const t = setInterval(tick, 15000);
+    return () => clearInterval(t);
+  }, [project?.id, project?.jobs]);
+
   async function startStage(stage, extra = {}) {
     if (!project) return;
     setBusy(true); setErr('');
@@ -608,7 +632,11 @@ export default function ProjectPage() {
         body: JSON.stringify({ projectId: project.id, jobId: j.id, stage }),
       });
       const jj = await r.json().catch(() => ({}));
-      if (!r.ok) throw new Error(jj.error || 'Start failed');
+      if (!r.ok) {
+        if (jj.code === 'job_running' && jj.jobId) setBlockedJob({ id: jj.jobId, runUrl: jj.runUrl || '' });
+        throw new Error(jj.error || 'Start failed');
+      }
+      setBlockedJob(null);
       const isDub = genOutputType === 'dub' && stage === 'generate';
       const msg = stage === 'fetch' ? 'Fetch started'
         : stage === 'animation_script' ? 'Animation storyboard started'
@@ -771,6 +799,27 @@ export default function ProjectPage() {
     return startStage(stage);
   }
 
+  async function cancelRunningJob(jobIdOverride = '') {
+    const runJob = jobIdOverride ? { id: jobIdOverride } : [...(project?.jobs || [])].sort((a, b) => (a.created_at < b.created_at ? 1 : -1))[0];
+    if (!runJob?.id) { setErr('No running job to cancel.'); return; }
+    setBusy(true); setErr('');
+    try {
+      const { data: { session } } = await supabase.auth.getSession();
+      const r = await fetch('/api/worker/cancel', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Authorization: 'Bearer ' + (session?.access_token || '') },
+        body: JSON.stringify({ jobId: runJob.id }),
+      });
+      const j = await r.json().catch(() => ({}));
+      if (!r.ok) throw new Error(j.error || ('HTTP ' + r.status));
+      showToast(j.message || 'Job cancelled.');
+      await load();
+    } catch (e) {
+      setErr((e && e.message) || String(e));
+    }
+    setBusy(false);
+  }
+
   async function reuploadSourceFile(file) {
     if (!project || !file) return;
     setBusy(true); setErr('');
@@ -885,6 +934,8 @@ export default function ProjectPage() {
   const transcript = project ? (project.transcript || (Array.isArray(project.transcripts) ? project.transcripts[0] : (project.transcripts && project.transcripts.id ? project.transcripts : null))) : null;
   const readyClips = clips.filter((c) => c.status === 'ready').length;
   const stuck = job && (job.status === 'queued' || (job.status === 'running' && Date.now() - new Date(job.updated_at).getTime() > 20 * 60 * 1000));
+  const action = project ? resolveProjectAction(project) : null;
+  const activeRunUrl = job?.timings?.githubRunUrl || job?.timings?.workerRunUrl || '';
   const isFetched = project?.status === 'fetched';
   const hasSourceParts = Array.isArray(project?.source_parts) && project.source_parts.length > 0;
   const isLegacySource = !hasSourceParts && !!project?.source_blob_url;
@@ -927,6 +978,7 @@ export default function ProjectPage() {
         : (genOutputType === 'story' && storyLenSec > 180 ? 'Animated rendering is only available for stories up to 3 minutes.' : '');
 
   return (
+    <ErrorBoundary onReset={() => { setErr(''); load(); }}>
     <>
       <div className='topbar'>
         <div className='brand'>
@@ -941,7 +993,16 @@ export default function ProjectPage() {
         <Link href='/' className='back-btn' style={{ textDecoration: 'none' }}>← Back</Link>
 
         {loading && <div className='card'><div className='skel' style={{ height: 120 }} /></div>}
-        {!loading && !project && <div className='empty'><h3>Project not found</h3><p>This project may have been deleted.</p></div>}
+        {!loading && !project && (
+          <div className='empty'>
+            <h3>Project not found</h3>
+            <p>{err || 'This project may have been deleted, or part of its data could not be loaded.'}</p>
+            <div style={{display: 'flex', gap: 8, justifyContent: 'center', flexWrap: 'wrap', marginTop: 12}}>
+              <Link href='/' className='btn small' style={{textDecoration: 'none'}}>Back to projects</Link>
+              <button className='btn ghost small' onClick={() => { setLoading(true); load(); }}>Reload</button>
+            </div>
+          </div>
+        )}
 
         {project && (
           <>
@@ -980,6 +1041,29 @@ export default function ProjectPage() {
                   </div>
                 </div>
               )}
+              {action && (
+                <div style={{ marginTop: 10, padding: 12, background: '#101017', border: '1px solid var(--line)', borderRadius: 10 }}>
+                  <div style={{ display: 'flex', justifyContent: 'space-between', gap: 10, alignItems: 'center', flexWrap: 'wrap' }}>
+                    <div style={{ minWidth: 0 }}>
+                      <div style={{ fontSize: 13, fontWeight: 800 }}>{action.label}</div>
+                      <div className='tiny' style={{ marginTop: 3 }}>{action.explanation}</div>
+                    </div>
+                    <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
+                      {action.canRetry
+                        ? <button className='btn small' onClick={retry} disabled={busy}>Retry step</button>
+                        : action.kind === 'generate_storyboard' || action.kind === 'generate_clips' || action.kind === 'generate_long_cut'
+                          ? <button className='btn small' onClick={retry} disabled={busy}>{action.label}</button>
+                          : action.kind === 'render_animation'
+                            ? <button className='btn small' onClick={() => startStage('render_animation')} disabled={busy}>{action.label}</button>
+                            : action.kind === 'render_story'
+                              ? <button className='btn small' onClick={() => startStage('story_render')} disabled={busy}>{action.label}</button>
+                              : <Link href={action.href} className='btn small' style={{ textDecoration: 'none' }}>{action.label}</Link>}
+                      {action.canCancel && <button className='btn ghost small' onClick={() => cancelRunningJob()} disabled={busy}>Cancel job</button>}
+                      {activeRunUrl && <a href={activeRunUrl} target='_blank' rel='noreferrer' className='btn ghost small' style={{ textDecoration: 'none' }}>Open GitHub run</a>}
+                    </div>
+                  </div>
+                </div>
+              )}
               {project.error && (
                 <div className={project.status === 'failed' ? 'err' : 'warn'} style={{ marginTop: 10 }}>
                   <div>{friendlyErr(project.error)}</div>
@@ -989,7 +1073,15 @@ export default function ProjectPage() {
                   </details>
                 </div>
               )}
-              {err && <div className='err'><div>{friendlyErr(err)}</div><details style={{ marginTop: 6 }}><summary style={{ cursor: 'pointer', color: '#cfcfd6' }}>Show details</summary><div style={{ whiteSpace: 'pre-wrap', marginTop: 6, fontSize: 12, opacity: 0.9, wordBreak: 'break-word' }}>{String(err)}</div></details></div>}
+              {err && <div className='err'>
+                <div>{friendlyErr(err)}</div>
+                {(blockedJob || /another job is already running/i.test(String(err))) && (
+                  <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap', marginTop: 8 }}>
+                    <button className='btn ghost small' onClick={() => cancelRunningJob(blockedJob?.id || '')} disabled={busy}>Cancel that job</button>
+                    {(blockedJob?.runUrl) && <a href={blockedJob.runUrl} target='_blank' rel='noreferrer' className='btn ghost small' style={{ textDecoration: 'none' }}>Open GitHub run</a>}
+                  </div>
+                )}
+                <details style={{ marginTop: 6 }}><summary style={{ cursor: 'pointer', color: '#cfcfd6' }}>Show details</summary><div style={{ whiteSpace: 'pre-wrap', marginTop: 6, fontSize: 12, opacity: 0.9, wordBreak: 'break-word' }}>{String(err)}</div></details></div>}
               {missingSource && !isLegacySource && project.source_type !== 'idea' && (project.status === 'failed' || project.status === 'done' || project.status === 'fetched' || stuck) && (
                 <div className='warn' style={{ marginTop: 10 }}>
                   <div style={{ fontWeight: 700 }}>No uploaded source found. Please upload the video again.</div>
@@ -1724,6 +1816,7 @@ export default function ProjectPage() {
         />
       )}
     </>
+    </ErrorBoundary>
   );
 }
 
@@ -2854,6 +2947,7 @@ function ActivityTab({ project, job, disabled, onRetryStep }) {
   const hasError = !!activityError;
   const retryStage = retryStageForError(activityError, project);
   const timings = job?.timings || {};
+  const githubRunUrl = timings.githubRunUrl || timings.workerRunUrl || '';
   const animCaption = project?.storyboard?.meta?.captionTranslation;
 
   return (
@@ -2875,6 +2969,7 @@ function ActivityTab({ project, job, disabled, onRetryStep }) {
             <div>
               <div style={{ fontWeight: 700, fontSize: 14 }}>Processing: {job.stage || job.status}</div>
               <div className='tiny'>{job.progress || 0}% · {job.status}{job.updated_at ? ` · ${fmtDate(job.updated_at)}` : ''}</div>
+              {githubRunUrl && <div className='tiny' style={{marginTop: 3}}><a href={githubRunUrl} target='_blank' rel='noreferrer'>Open GitHub run</a></div>}
             </div>
           </div>
         )}
@@ -2913,9 +3008,12 @@ function ActivityTab({ project, job, disabled, onRetryStep }) {
           <h4 style={{ margin: '0 0 10px', fontSize: 14 }}>Timings</h4>
           <div style={{ fontSize: 13, lineHeight: 1.8 }}>
             {typeof timings.queue_wait_ms === 'number' && <div>Queue wait: <b>{fmtMs(timings.queue_wait_ms)}</b></div>}
+            {typeof timings.githubRunnerWaitMs === 'number' && <div>GitHub runner wait: <b>{fmtMs(timings.githubRunnerWaitMs)}</b></div>}
+            {typeof timings.workerStartedAt === 'number' && <div>Worker started: <b>{fmtDate(timings.workerStartedAt)}</b>{timings.workerVcpus ? ` · ${timings.workerVcpus} vCPU` : ''}</div>}
             {typeof timings.sandbox_start_ms === 'number' && <div>Sandbox start: <b>{fmtMs(timings.sandbox_start_ms)}</b></div>}
             {typeof timings.dependency_setup_ms === 'number' && <div>Dependency setup: <b>{fmtMs(timings.dependency_setup_ms)}</b></div>}
             {typeof timings.download_ms === 'number' && <div>Download (source): <b>{fmtMs(timings.download_ms)}</b></div>}
+            {typeof timings.source_download_ms === 'number' && <div>Source parts download: <b>{fmtMs(timings.source_download_ms)}</b>{timings.source_download_parts ? ` · ${timings.source_download_parts} parts` : ''}</div>}
             {typeof timings.fetch_download_ms === 'number' && <div>Fetch download (YouTube/URL): <b>{fmtMs(timings.fetch_download_ms)}</b></div>}
             {typeof timings.fetch_upload_ms === 'number' && <div>Fetch upload (to storage): <b>{fmtMs(timings.fetch_upload_ms)}</b></div>}
             {typeof timings.audio_extract_ms === 'number' && <div>Audio extract: <b>{fmtMs(timings.audio_extract_ms)}</b></div>}

@@ -16,6 +16,7 @@ import { PageHeader, StatCard, SectionHead, DemoTag, ProgressBar } from './compo
 import { ConfirmSheet } from './components/ConfirmSheet';
 import { StorageMeter } from './components/StorageMeter';
 import AnimationStudioCard from './components/AnimationStudio';
+import { resolveProjectAction, latestJob } from '../lib/projectAction.mjs';
 
 function fmtDur(s) {
   const n = Math.max(0, Math.round(Number(s) || 0));
@@ -340,6 +341,21 @@ function Dashboard() {
     return () => { supabase.removeChannel(ch); clearInterval(t); document.removeEventListener('visibilitychange', onVisible); };
   }, [load]);
 
+  // Server watcher for GitHub worker jobs: every 15 seconds while a job is
+  // queued or running. The route checks the run and records a clear reason.
+  useEffect(() => {
+    const tick = async () => {
+      if (document.hidden) return;
+      const activeJobs = [];
+      for (const p of projects) for (const j of (p.jobs || [])) if (j && (j.status === 'queued' || j.status === 'running')) activeJobs.push(j);
+      for (const j of activeJobs.slice(0, 3)) {
+        try { await authedPost('/api/worker/status', { jobId: j.id }); } catch { /* best effort */ }
+      }
+    };
+    const t = setInterval(tick, 15000);
+    return () => clearInterval(t);
+  }, [projects]);
+
   useEffect(() => {
     if (!confirm) return undefined;
     if (confirm.type === 'delete_project' && !confirm.preview) {
@@ -468,6 +484,18 @@ function Dashboard() {
     }
   }
 
+  async function cancelJob(p) {
+    const job = latestJob(p);
+    if (!job?.id) { toast('No running job to cancel.', 'error'); return; }
+    try {
+      const r = await authedPost('/api/worker/cancel', { jobId: job.id });
+      toast(r.message || 'Job cancelled.', 'success');
+      await load();
+    } catch (e) {
+      toast(friendlyErr((e && e.message) || String(e)), 'error');
+    }
+  }
+
   async function doConfirm() {
     if (!confirm) return;
     setBusyAction(true);
@@ -534,10 +562,10 @@ function Dashboard() {
         </div>
       )}
 
-      {tab === 'home' && <HomeTab projects={recent} all={projects} loading={loading} onNew={() => goTab('create')} onSeeAll={() => goTab('projects')} onDelete={(p) => { setConfirmError(''); setConfirm({ type: 'delete_project', project: p }); }} onRetry={retryProject} onOpenProcessing={() => goTab('processing')} onOpenTemplates={() => goTab('templates')} />}
+      {tab === 'home' && <HomeTab projects={recent} all={projects} loading={loading} onNew={() => goTab('create')} onSeeAll={() => goTab('projects')} onDelete={(p) => { setConfirmError(''); setConfirm({ type: 'delete_project', project: p }); }} onRetry={retryProject} onCancel={cancelJob} onOpenProcessing={() => goTab('processing')} onOpenTemplates={() => goTab('templates')} />}
       {tab === 'create' && <NewProjectTab toast={toast} projects={projects} storageUsage={storageUsage} storageBytes={storageBytes} storageLimitBytes={storageLimitBytes} onFreeSpace={() => { setConfirmError(''); setConfirm({ type: 'free_space' }); }} onCleanup={openCleanup} onBack={() => backOne(() => setTab('home'))} onCreated={() => { goTab('projects'); load(); }} onGoLibrary={() => goTab('projects')} />}
       {tab === 'processing' && <ProcessingPage projects={projects} loading={loading} onBack={() => backOne(() => setTab('home'))} onOpenProject={(id) => window.location.assign('/project/' + id)} />}
-      {tab === 'projects' && <LibraryTab projects={projects} loading={loading} onBack={() => backOne(() => setTab('home'))} onNew={() => goTab('create')} onDelete={(p) => { setConfirmError(''); setConfirm({ type: 'delete_project', project: p }); }} onDeleteFailed={() => { setConfirmError(''); setConfirm({ type: 'delete_failed' }); }} onFreeSpace={() => { setConfirmError(''); setConfirm({ type: 'free_space' }); }} storageUsage={storageUsage} storageBytes={storageBytes} storageLimitBytes={storageLimitBytes} onRetry={retryProject} onCleanup={openCleanup} />}
+      {tab === 'projects' && <LibraryTab projects={projects} loading={loading} onBack={() => backOne(() => setTab('home'))} onNew={() => goTab('create')} onDelete={(p) => { setConfirmError(''); setConfirm({ type: 'delete_project', project: p }); }} onDeleteFailed={() => { setConfirmError(''); setConfirm({ type: 'delete_failed' }); }} onFreeSpace={() => { setConfirmError(''); setConfirm({ type: 'free_space' }); }} storageUsage={storageUsage} storageBytes={storageBytes} storageLimitBytes={storageLimitBytes} onRetry={retryProject} onCancel={cancelJob} onCleanup={openCleanup} />}
       {tab === 'templates' && <TemplatesPage onUse={(mode) => { goTab('create'); toast(mode + ' selected. Configure it in Create.', 'success'); }} onBack={() => backOne(() => setTab('home'))} />}
       {tab === 'analytics' && <AnalyticsPage projects={projects} loading={loading} onBack={() => backOne(() => setTab('home'))} />}
       {tab === 'notifications' && <NotificationsPage projects={projects} loading={loading} onBack={() => backOne(() => setTab('home'))} />}
@@ -641,15 +669,17 @@ function Dashboard() {
     </AppShell>
   );
 }
-function ProjectCard({ p, onDelete, onRetry }) {
+function ProjectCard({ p, onDelete, onRetry, onCancel }) {
   const clips = p.clips || [];
   const ready = clips.filter((c) => c.status === 'ready').length;
-  const job = [...(p.jobs || [])].sort((a, b) => (a.created_at < b.created_at ? 1 : -1))[0];
+  const job = latestJob(p);
   const prog = job ? (job.progress || 0) : 0;
   const active = !['done', 'failed', 'fetched'].includes(p.status);
   const isFetched = p.status === 'fetched';
   const isFailed = p.status === 'failed';
   const resolution = (p.source_width && p.source_height) ? `${p.source_width}x${p.source_height}` : '';
+  const action = resolveProjectAction(p);
+  const runUrl = job?.timings?.githubRunUrl || job?.timings?.workerRunUrl || '';
   return (
     <div className='pcard' style={{ display: 'block' }}>
       <Link href={'/project/' + p.id} style={{ textDecoration: 'none', color: 'inherit', display: 'block' }}>
@@ -682,10 +712,20 @@ function ProjectCard({ p, onDelete, onRetry }) {
         </div>
         {active && <div className='bar'><div style={{ width: prog + '%' }} /></div>}
         <div style={{ marginTop: 10, display: 'flex', gap: 8, alignItems: 'center', flexWrap: 'wrap' }}>
-          {isFetched && <Link href={'/project/' + p.id} className='btn small' style={{ textDecoration: 'none' }}>Generate clips</Link>}
-          {isFailed && onRetry && <button className='btn small' onClick={(e) => { e.preventDefault(); e.stopPropagation(); onRetry(p); }}>Retry</button>}
+          {action.canRetry && onRetry
+            ? <button className='btn small' onClick={(e) => { e.preventDefault(); e.stopPropagation(); onRetry(p); }}>{action.label}</button>
+            : action.label
+              ? <Link href={action.href || ('/project/' + p.id)} className={'btn small' + (action.tone === 'muted' ? ' ghost' : '')} style={{ textDecoration: 'none' }}>{action.label}</Link>
+              : null}
+          {action.canCancel && onCancel && <button className='btn ghost small' onClick={(e) => { e.preventDefault(); e.stopPropagation(); onCancel(p); }}>Cancel</button>}
           {onDelete && <button className='btn ghost small' onClick={(e) => { e.preventDefault(); e.stopPropagation(); onDelete(p); }}>Delete</button>}
         </div>
+        <p className='tiny' style={{ marginTop: 8, lineHeight: 1.4, color: action.tone === 'err' ? '#f3a6a6' : 'var(--muted)' }}>{action.explanation}</p>
+        {runUrl && active && (
+          <p className='tiny' style={{ marginTop: 4 }}>
+            <a href={runUrl} target='_blank' rel='noreferrer'>Open GitHub run</a>
+          </p>
+        )}
         {isFailed && p.error && (
           <p className='tiny' style={{ marginTop: 8, color: '#f3a6a6', lineHeight: 1.4 }}>{friendlyErr(p.error)}</p>
         )}
@@ -725,7 +765,7 @@ function EmptyState({ icon = '🎬', title, body, action, onAction }) {
 
 function fmtStatus(s) { return s === 'fetched' ? 'Ready' : String(s || 'queued').replace(/_/g, ' '); }
 
-function HomeTab({ projects, all, loading, onNew, onSeeAll, onDelete, onRetry, onOpenProcessing, onOpenTemplates }) {
+function HomeTab({ projects, all, loading, onNew, onSeeAll, onDelete, onRetry, onCancel, onOpenProcessing, onOpenTemplates }) {
   const done = all.filter((p) => p.status === 'done').length;
   const clips = all.reduce((n, p) => n + (p.clips || []).filter((c) => c.status === 'ready').length, 0);
   const active = all.filter((p) => !['done', 'failed', 'fetched'].includes(p.status));
@@ -788,13 +828,16 @@ function HomeTab({ projects, all, loading, onNew, onSeeAll, onDelete, onRetry, o
               {all.slice(0, 5).map((p, i, arr) => {
                 const ok = p.status === 'done' || p.status === 'fetched';
                 const err = p.status === 'failed';
+                const j = latestJob(p);
+                const runUrl = j?.timings?.githubRunUrl || j?.timings?.workerRunUrl || '';
                 return (
                   <div key={p.id} className='tl-item'>
                     <div className={'tl-dot ' + (ok ? 'ok' : err ? 'err' : 'run')} />
                     {i < arr.length - 1 ? <div className='tl-line' /> : null}
                     <div style={{ minWidth: 0 }}>
                       <div style={{ fontSize: 13, fontWeight: 700, whiteSpace: 'nowrap', overflow: 'hidden', textOverflow: 'ellipsis' }}>{p.video_title || p.title || 'Untitled project'}</div>
-                      <div className='tiny' style={{ marginTop: 2 }}>{fmtStatus(p.status)} · {fmtDate(p.updated_at || p.created_at)}</div>
+                      <div className='tiny' style={{ marginTop: 2 }}>{fmtStatus(p.status)} · {j?.stage ? j.stage + ' · ' : ''}{fmtDate(p.updated_at || p.created_at)}</div>
+                      {runUrl && <div className='tiny' style={{ marginTop: 2 }}><a href={runUrl} target='_blank' rel='noreferrer'>Open GitHub run</a></div>}
                     </div>
                   </div>
                 );
@@ -814,12 +857,12 @@ function HomeTab({ projects, all, loading, onNew, onSeeAll, onDelete, onRetry, o
 
       {loading ? <SkeletonGrid n={4} /> :
         projects.length === 0 ? <EmptyState title='No projects yet' body='Create your first project and turn a long video into shorts.' action='Create a project' onAction={onNew} /> :
-        <div className='grid'>{projects.map((p) => <ProjectCard key={p.id} p={p} onDelete={onDelete} onRetry={onRetry} />)}</div>}
+        <div className='grid'>{projects.map((p) => <ProjectCard key={p.id} p={p} onDelete={onDelete} onRetry={onRetry} onCancel={onCancel} />)}</div>}
     </>
   );
 }
 
-function LibraryTab({ projects, loading, onBack, onNew, onDelete, onDeleteFailed, onFreeSpace, storageUsage, storageBytes, storageLimitBytes, onRetry, onCleanup }) {
+function LibraryTab({ projects, loading, onBack, onNew, onDelete, onDeleteFailed, onFreeSpace, storageUsage, storageBytes, storageLimitBytes, onRetry, onCancel, onCleanup }) {
   const [query, setQuery] = useState('');
   const [filter, setFilter] = useState('all');
   const [view, setView] = useState('grid');
@@ -901,7 +944,7 @@ function LibraryTab({ projects, loading, onBack, onNew, onDelete, onDeleteFailed
             })}
           </div>
         ) : (
-          <div className='grid'>{filtered.map((p) => <ProjectCard key={p.id} p={p} onDelete={onDelete} onRetry={onRetry} />)}</div>
+          <div className='grid'>{filtered.map((p) => <ProjectCard key={p.id} p={p} onDelete={onDelete} onRetry={onRetry} onCancel={onCancel} />)}</div>
         )}
     </>
   );
@@ -1250,6 +1293,45 @@ function AccountTab({ projects, storageUsage, storageBytes, storageLimitBytes, o
   const [remotionTest, setRemotionTest] = useState({ status: 'idle', message: '' });
   const [threeDTest, setThreeDTest] = useState({ status: 'idle' });
   const [fastWorker, setFastWorker] = useState({ status: 'idle', message: '', snapshotId: '', version: '' });
+  const [ghTest, setGhTest] = useState({ status: 'idle', message: '', runUrl: '', missingSecrets: [], result: '', vcpus: '', supabaseMs: '', tools: {} });
+  const ghPollRef = useRef(null);
+  useEffect(() => () => { if (ghPollRef.current) clearInterval(ghPollRef.current); }, []);
+  const runGithubWorkerTest = async () => {
+    setGhTest({ status: 'running', message: 'Dispatching a test run…', runUrl: '', missingSecrets: [], result: '', vcpus: '', supabaseMs: '', tools: {} });
+    try {
+      const { data: sess } = await supabase.auth.getSession();
+      const token = sess?.session?.access_token;
+      if (!token) throw new Error('Not signed in.');
+      const res = await fetch('/api/worker/test', { method: 'POST', headers: { Authorization: 'Bearer ' + token } });
+      const j = await res.json().catch(() => ({}));
+      if (!res.ok) throw new Error(j.error || ('HTTP ' + res.status));
+      setGhTest({ status: 'running', message: j.message || 'Test run dispatched. Waiting for the runner…', runUrl: j.runUrl || '', missingSecrets: [], result: '', vcpus: '', supabaseMs: '', tools: {} });
+      if (ghPollRef.current) clearInterval(ghPollRef.current);
+      if (!j.runId) return;
+      ghPollRef.current = setInterval(async () => {
+        try {
+          const r = await fetch('/api/worker/test?runId=' + encodeURIComponent(j.runId), { headers: { Authorization: 'Bearer ' + token } });
+          const d = await r.json().catch(() => ({}));
+          if (!r.ok) return;
+          const done = String(d.run?.status || '') === 'completed';
+          const passed = /^PASS/i.test(String(d.result || ''));
+          setGhTest({
+            status: done ? (passed ? 'ok' : 'error') : 'running',
+            message: done ? (d.result || ('Run finished: ' + (d.run?.conclusion || ''))) : ('Run ' + (d.run?.status || 'queued') + '…'),
+            runUrl: d.run?.url || j.runUrl || '',
+            missingSecrets: d.missingSecrets || [],
+            result: d.result || '',
+            vcpus: d.vcpus || '',
+            supabaseMs: d.supabaseMs || '',
+            tools: d.tools || {},
+          });
+          if (done && ghPollRef.current) { clearInterval(ghPollRef.current); ghPollRef.current = null; }
+        } catch { /* keep polling */ }
+      }, 15000);
+    } catch (e) {
+      setGhTest({ status: 'error', message: (e && e.message) || String(e), runUrl: '', missingSecrets: [], result: '', vcpus: '', supabaseMs: '', tools: {} });
+    }
+  };
   const prepareFastWorker = async () => {
     setFastWorker({ status: 'running', message: 'Building the worker snapshot. This can take a few minutes…', snapshotId: '', version: '' });
     try {
@@ -1471,6 +1553,22 @@ function AccountTab({ projects, storageUsage, storageBytes, storageLimitBytes, o
               </div>
               <button type='button' className='btn ghost sm' onClick={prepareFastWorker} disabled={fastWorker.status === 'running'}>
                 {fastWorker.status === 'running' ? 'Preparing…' : 'Prepare fast worker'}
+              </button>
+            </div>
+          </div>
+          <div style={{ marginTop: 14, padding: 14, background: '#101017', border: '1px solid #2a2a38', borderRadius: 10 }}>
+            <div style={{ display: 'flex', justifyContent: 'space-between', gap: 10, alignItems: 'center', flexWrap: 'wrap' }}>
+              <div style={{ minWidth: 0 }}>
+                <div style={{ fontSize: 13, fontWeight: 800 }}>GitHub worker</div>
+                <div className='tiny' style={{ marginTop: 4, color: ghTest.status === 'ok' ? '#7ee2a0' : (ghTest.status === 'error' ? '#f6c36a' : '#cfcfd8'), wordBreak: 'break-word' }}>
+                  {ghTest.status === 'idle' ? 'Checks secret names (never values), Python, Node, FFmpeg, Chrome and Supabase writes on the runner.' : ghTest.message}
+                </div>
+                {(ghTest.vcpus || ghTest.supabaseMs) && <div className='tiny' style={{ marginTop: 4 }}>vCPUs: {ghTest.vcpus || '?'} · Supabase write: {ghTest.supabaseMs ? ghTest.supabaseMs + ' ms' : 'n/a'}{Object.keys(ghTest.tools || {}).length ? ' · ' + Object.entries(ghTest.tools).map(([k, v]) => k + '=' + v).join(' ') : ''}</div>}
+                {ghTest.missingSecrets?.length > 0 && <div className='tiny' style={{ marginTop: 4, color: '#f6c36a' }}>Missing secrets: {ghTest.missingSecrets.join(', ')}</div>}
+                {ghTest.runUrl && <div className='tiny' style={{ marginTop: 4 }}><a href={ghTest.runUrl} target='_blank' rel='noreferrer'>Open GitHub run</a></div>}
+              </div>
+              <button type='button' className='btn ghost sm' onClick={runGithubWorkerTest} disabled={ghTest.status === 'running'}>
+                {ghTest.status === 'running' ? 'Testing…' : 'Test GitHub worker'}
               </button>
             </div>
           </div>

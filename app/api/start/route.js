@@ -7,11 +7,15 @@ import { userClient, bearer } from '../../../lib/server';
 import { buildAnimationRenderSpec } from '../../../lib/animationRender.mjs';
 import { snapshotConfig } from '../../../lib/sandboxSnapshot.mjs';
 import { createSignedUploads } from '../../../lib/signedUploads.mjs';
-import { dispatchGithubWorker, isGithubWorkerMode, putWorkerConfig } from '../../../lib/githubWorker.mjs';
-import { isFreshJob } from '../../../lib/jobs.mjs';
+import { dispatchGithubWorker, findWorkflowRun, isGithubWorkerMode, putWorkerConfig } from '../../../lib/githubWorker.mjs';
+import { githubRunInfo, guardMessage, isJobBlocking, queuedWithoutStart } from '../../../lib/jobs.mjs';
 
 export const runtime = 'nodejs';
 export const maxDuration = 300;
+
+// A running job is healthy only while it heartbeats. The guard uses this
+// window (plus the 3 minute queue grace for GitHub jobs).
+const STALE_JOB_MS = 5 * 60 * 1000;
 
 // Installed @vercel/sandbox docs: Hobby maximum session duration is 45 minutes
 // (Pro/Enterprise: 5 hours in the installed SDK README; this project is Hobby).
@@ -44,6 +48,34 @@ function errorReason(e) {
   const apiMsg = e && e.json && e.json.error && typeof e.json.error.message === 'string' ? e.json.error.message : '';
   const msg = apiMsg || (e && e.message ? e.message : String(e));
   return msg.length > 500 ? msg.slice(0, 497) + '...' : msg;
+}
+
+// Find the just-dispatched run (run-name contains the job id) and store its id
+// and URL in jobs.timings so Activity can link to it and the watcher can poll
+// it. Retries for about 20 seconds; a missing run never fails the dispatch.
+async function rememberGithubRun(sb, jobId, { stage, progress } = {}) {
+  if (!jobId) return { runId: '', runUrl: '' };
+  let run = null;
+  try {
+    run = await findWorkflowRun(jobId, { attempts: 10, delayMs: 2000 });
+  } catch (e) {
+    console.log('[start] GitHub run lookup failed', JSON.stringify({ jobId, error: String(e?.message || e).slice(0, 200) }));
+  }
+  const runId = run ? String(run.id) : '';
+  const runUrl = run ? String(run.html_url || '') : '';
+  try {
+    const { data: row } = await sb.from('jobs').select('timings').eq('id', jobId).maybeSingle();
+    const timings = {
+      ...((row && row.timings && typeof row.timings === 'object') ? row.timings : {}),
+      githubDispatchedAt: Date.now(),
+      ...(runId ? { githubRunId: runId } : {}),
+      ...(runUrl ? { githubRunUrl: runUrl } : {}),
+    };
+    await sb.from('jobs').update({ stage, progress, timings }).eq('id', jobId);
+  } catch (e) {
+    console.log('[start] could not save GitHub run info', JSON.stringify({ jobId, error: String(e?.message || e).slice(0, 200) }));
+  }
+  return { runId, runUrl };
 }
 
 // zod is needed by the shared remotionSchema validator inside the render
@@ -272,13 +304,14 @@ async function startRemotionRender({ sb, token, user, projectId, jobId, project,
       const dispatched = await dispatchGithubWorker({
         mode: 'remotion',
         configUrl,
+        configPath,
         projectId,
         jobId,
         stage: 'render_remotion',
       });
       console.log('[start] dispatched GitHub remotion worker', JSON.stringify({ projectId, jobId, configPath, ...dispatched }));
-      try { await sb.from('jobs').update({ stage: 'Queued on GitHub worker', progress: 5 }).eq('id', jobId); } catch {}
-      return Response.json({ ok: true, worker: 'github', stage: 'render_remotion', workflow: dispatched.workflow, repository: dispatched.repo });
+      const run = await rememberGithubRun(sb, jobId, { stage: 'Queued on GitHub worker', progress: 5 });
+      return Response.json({ ok: true, worker: 'github', stage: 'render_remotion', workflow: dispatched.workflow, repository: dispatched.repo, ...run });
     }
 
     const files = [
@@ -374,24 +407,38 @@ export async function POST(req) {
   else if (requestedStage === 'prepare_clip_raw') jobType = 'prepare_clip_raw';
   else if (requestedStage === 'clip_editor_render') jobType = 'clip_editor_render';
 
-  // Only one healthy running job per user at a time. Never stop/kill a healthy
-  // job just because a request is repeated, a page refreshed, or a double start
+  // Only one healthy job per user at a time. Never stop/kill a healthy job just
+  // because a request is repeated, a page refreshed, or a double start
   // happened. Repeated starts for the same running job are idempotent.
-  // Stale rule: only status='running' updated within the last 5 minutes counts.
-  // Failed/done jobs never block. Any older running job is marked failed.
+  // A job blocks only while it heartbeat within the last 5 minutes, or while it
+  // is a queued GitHub job younger than 3 minutes (status='running' or queued).
+  // Failed/done jobs never block.
   const { data: runningJobs } = await sb
     .from('jobs')
-    .select('id,project_id,status,stage,type,updated_at')
+    .select('id,project_id,status,stage,type,updated_at,timings,error')
     .eq('user_id', user.id)
-    .eq('status', 'running')
+    .in('status', ['queued', 'running'])
     .limit(10);
   const nowMs = Date.now();
-  const isFresh = (j) => isFreshJob(j, nowMs);
-  // Clear stale running jobs first (they must never block anything).
+  const isFresh = (j) => isJobBlocking(j, nowMs);
+  // Clear stale running jobs first (they must never block anything). A queued
+  // GitHub job with no worker heartbeat after 3 minutes fails with the exact
+  // reason and its run link; every other stale job says it timed out.
   for (const j of (runningJobs || [])) {
     if (isFresh(j)) continue;
-    console.log('[start] clearing stale running job', JSON.stringify({ staleJobId: j.id, projectId: j.project_id, updatedAt: j.updated_at }));
-    await sb.from('jobs').update({ status: 'failed', error: 'Run timed out (no progress updates).', updated_at: new Date().toISOString() }).eq('id', j.id).eq('status', 'running');
+    const noStart = queuedWithoutStart(j, nowMs);
+    const run = githubRunInfo(j);
+    const runLink = run.runUrl ? ' Run: ' + run.runUrl : '';
+    const reason = noStart
+      ? ('GitHub worker did not start.' + runLink + ' Tap Retry to dispatch it again.').slice(0, 1000)
+      : 'Run timed out (no progress updates).';
+    console.log('[start] clearing stale running job', JSON.stringify({ staleJobId: j.id, projectId: j.project_id, updatedAt: j.updated_at, noStart, runUrl: run.runUrl || null }));
+    await sb.from('jobs').update({
+      status: 'failed',
+      stage: noStart ? 'GitHub worker did not start' : 'Run timed out',
+      error: reason,
+      updated_at: new Date().toISOString(),
+    }).eq('id', j.id).in('status', ['queued', 'running']);
     // Also unstick the project so the user gets a clear retry/upload action.
     try {
       const { data: p } = await sb.from('projects').select('status,source_parts').eq('id', j.project_id).maybeSingle();
@@ -399,9 +446,11 @@ export async function POST(req) {
       const terminal = pStatus === 'done' || pStatus === 'failed' || pStatus === 'fetched' || pStatus === 'storyboard_ready' || pStatus === 'voiced';
       if (!terminal) {
         const hasParts = Array.isArray(p?.source_parts) && p.source_parts.length > 0;
-        const msg = hasParts
-          ? 'Run timed out (no progress updates). Tap Retry to continue.'
-          : 'Run timed out (no progress updates). Upload the video again to continue.';
+        const msg = noStart
+          ? reason
+          : (hasParts
+            ? 'Run timed out (no progress updates). Tap Retry to continue.'
+            : 'Run timed out (no progress updates). Upload the video again to continue.');
         await sb.from('projects').update({ status: 'failed', error: msg }).eq('id', j.project_id).in('status', ['queued','fetching','downloading','transcribing','analyzing','rendering','scripting','imaging','voicing']);
       }
     } catch {}
@@ -426,14 +475,16 @@ export async function POST(req) {
   const freshAfterHandoff = freshRunning.filter((j) => !(jobId && j.id === jobId && (requestedStage === 'render_clip_fallback' || requestedStage === 'rerender_clip_remotion')));
   const healthySameProject = freshAfterHandoff.find((j) => j.project_id === projectId);
   if (healthySameProject) {
+    const message = guardMessage(healthySameProject, project?.video_title || project?.title || '');
     console.log('[start] refusing duplicate start: project already has a healthy running job', JSON.stringify({ projectId, runningJobId: healthySameProject.id, newJobId: jobId || null, runningStage: healthySameProject.stage || null }));
-    if (jobId) await sb.from('jobs').update({ status: 'failed', error: 'Another job is already running for this project. Wait for it to finish.' }).eq('id', jobId).neq('status', 'running');
-    return Response.json({ error: 'A job is already running for this project. Wait for it to finish, then try again.', code: 'job_running', jobId: healthySameProject.id }, { status: 409 });
+    if (jobId) await sb.from('jobs').update({ status: 'failed', error: message }).eq('id', jobId).neq('status', 'running');
+    return Response.json({ error: message, code: 'job_running', jobId: healthySameProject.id, runUrl: githubRunInfo(healthySameProject).runUrl, canCancel: true }, { status: 409 });
   }
   const otherRunning = freshAfterHandoff.find((j) => j.project_id !== projectId);
   if (otherRunning) {
-    if (jobId) await sb.from('jobs').update({ status: 'failed', error: 'Another job is already running. Wait for it to finish, then try again.' }).eq('id', jobId).neq('status', 'running');
-    return Response.json({ error: 'Another job is already running. Wait for it to finish, then try again.' }, { status: 409 });
+    const message = guardMessage(otherRunning, '');
+    if (jobId) await sb.from('jobs').update({ status: 'failed', error: message }).eq('id', jobId).neq('status', 'running');
+    return Response.json({ error: message, code: 'job_running', jobId: otherRunning.id, runUrl: githubRunInfo(otherRunning).runUrl, canCancel: true }, { status: 409 });
   }
 
   async function fail(message, status = 400) {
@@ -709,18 +760,24 @@ export async function POST(req) {
         fetchResumeSnapshotId: '',
         fetchResume: false,
       });
+      // Provider API keys are injected from GitHub Actions secrets at run
+      // time. The stored config holds only ids and non-secret options.
+      for (const key of ['groqKey', 'openrouterKey', 'deepseekKey', 'elevenlabsKey', 'cloudflareAccountId', 'cloudflareApiToken', 'ytCookies', 'ytdlpProxy']) {
+        delete cfg[key];
+      }
       const configPath = `${user.id}/${projectId}/worker/job_${jobRowId || 'adhoc'}_${Date.now()}.json`;
       const configUrl = await putWorkerConfig(sb, configPath, cfg);
       const dispatched = await dispatchGithubWorker({
         mode: 'pipeline',
         configUrl,
+        configPath,
         projectId,
         jobId: jobRowId || '',
         stage: requestedStage,
       });
       console.log('[start] dispatched GitHub worker', JSON.stringify({ projectId, jobId: jobRowId, stage: requestedStage, configPath, ...dispatched }));
-      try { await sb.from('jobs').update({ stage: 'Queued on GitHub worker', progress: 2 }).eq('id', jobRowId); } catch {}
-      return Response.json({ ok: true, worker: 'github', stage: requestedStage, workflow: dispatched.workflow, repository: dispatched.repo });
+      const run = await rememberGithubRun(sb, jobRowId, { stage: 'Queued on GitHub worker', progress: 2 });
+      return Response.json({ ok: true, worker: 'github', stage: requestedStage, workflow: dispatched.workflow, repository: dispatched.repo, ...run });
     }
 
     console.log('[start] sandbox created', JSON.stringify({

@@ -59,9 +59,22 @@ def validate_status_body(table, body):
 
 def _load_cfg():
     p = Path('job.json')
-    if not p.exists():
-        return {}
-    return json.loads(p.read_text())
+    data = json.loads(p.read_text()) if p.exists() else {}
+    # On the GitHub worker provider keys come from Actions secrets in the
+    # environment. The stored job config never contains them.
+    for key, env in (
+        ('groqKey', 'GROQ_API_KEY'),
+        ('openrouterKey', 'OPENROUTER_API_KEY'),
+        ('deepseekKey', 'DEEPSEEK_API_KEY'),
+        ('elevenlabsKey', 'ELEVENLABS_API_KEY'),
+        ('cloudflareAccountId', 'CLOUDFLARE_ACCOUNT_ID'),
+        ('cloudflareApiToken', 'CLOUDFLARE_API_TOKEN'),
+        ('ytCookies', 'YT_COOKIES'),
+        ('ytdlpProxy', 'YTDLP_PROXY'),
+    ):
+        if not data.get(key) and os.environ.get(env):
+            data[key] = os.environ[env]
+    return data
 
 cfg = _load_cfg()
 BS = chr(92)
@@ -1072,22 +1085,43 @@ def download_source_to_local(ref, out='source.mp4'):
     if isinstance(ref, list) and ref:
         local_parts = []
         manifest_total = 0
+        dl_started = time.time()
+        local_by_index = {}
         try:
+            items = []
             for i, part in enumerate(ref):
                 path = part.get('path') if isinstance(part, dict) else str(part)
                 if not path:
                     raise RuntimeError('A stored source part is missing. Fetch or upload the video again.')
+                want = int(_num(part.get('size'), 0)) if isinstance(part, dict) else 0
+                items.append((i, path, want))
+            # Parts are independent: download up to 4 at once, then join in order.
+            from concurrent.futures import ThreadPoolExecutor, as_completed
+
+            def _download_part(item):
+                i, path, want = item
                 local = f'source-part-dl-{i + 1:04d}.bin'
                 try:
                     storage_download(path, local, bucket=SOURCE_BUCKET)
                 except Exception:
                     raise RuntimeError('A stored source part is missing. Fetch or upload the video again.')
                 got = os.path.getsize(local)
-                want = int(_num(part.get('size'), 0)) if isinstance(part, dict) else 0
                 if want and got != want:
                     raise RuntimeError('A stored source part is incomplete. Fetch or upload the video again.')
-                manifest_total += got
-                local_parts.append({'index': i + 1, 'local': local})
+                return i, local, got
+
+            with ThreadPoolExecutor(max_workers=min(4, len(items))) as ex:
+                futures = [ex.submit(_download_part, item) for item in items]
+                for fut in as_completed(futures):
+                    i, local, got = fut.result()
+                    local_by_index[i] = {'index': i + 1, 'local': local}
+                    manifest_total += got
+            local_parts = [local_by_index[i] for i in sorted(local_by_index)]
+            log('downloaded %d source part(s) in parallel (%d bytes) in %.1fs' % (
+                len(local_parts), manifest_total, time.time() - dl_started))
+            timing_record('source_download_ms', (time.time() - dl_started) * 1000)
+            timing_record('source_download_parts', len(local_parts))
+            push_timings()
             if not local_parts:
                 raise RuntimeError('A stored source part is missing. Fetch or upload the video again.')
             if expected and manifest_total != expected:
@@ -1105,9 +1139,12 @@ def download_source_to_local(ref, out='source.mp4'):
                 raise RuntimeError('The stored source parts do not match the expected size. Fetch or upload the video again.')
             return out
         except Exception:
-            for p in local_parts:
+            # Clean every part that made it to disk, including a partial batch.
+            leftovers = {p['local'] for p in local_parts}
+            leftovers.update(p['local'] for p in local_by_index.values() if p.get('local'))
+            for local in leftovers:
                 try:
-                    os.remove(p['local'])
+                    os.remove(local)
                 except Exception:
                     pass
             raise

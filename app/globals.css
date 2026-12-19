@@ -550,6 +550,8 @@ textarea{resize:vertical}
 .storyboard-list{display:flex;flex-direction:column;gap:12px;margin-top:12px;min-width:0}
 
 .scene-card.scene-card-v2{display:block;padding:14px;margin-top:0;min-width:0;background:var(--card2)}
+/* Long storyboards: the browser skips layout/paint for offscreen cards. */
+.scene-card.scene-virtual{content-visibility:auto;contain-intrinsic-size:auto 520px}
 .scene-head-v2{display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap;min-width:0}
 .scene-head-main{display:flex;align-items:center;gap:8px;min-width:0;flex-wrap:wrap}
 .scene-number{font-weight:800;font-size:15px;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
