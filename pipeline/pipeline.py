@@ -11926,6 +11926,10 @@ def main():
         timing_record('sandbox_start_ms', max(0, (PROCESS_START - started) * 1000))
     except Exception:
         pass
+    try:
+        timing_record('dependency_setup_ms', int(Path('setup_ms.txt').read_text().strip()))
+    except Exception:
+        pass
     # Any older running job for this project is stale (Retry/restart supersedes it).
     try:
         if cfg.get('jobId'):

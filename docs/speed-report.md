@@ -76,7 +76,7 @@ Simulated one-hour budget from the actual rules (tools/test_polling_budget.mjs):
 
 Every job records timings in `jobs.timings` and the Activity tab shows them:
 
-- `queue_wait_ms`, `sandbox_start_ms`
+- `queue_wait_ms`, `sandbox_start_ms`, `dependency_setup_ms`
 - `download_ms`, `fetch_download_ms`, `fetch_upload_ms`, `audio_extract_ms`
 - `transcription_ms` (+ `transcription_reused`), `groq_chunks[]`
 - `ai_ms`, `ai_calls[]` (tag, model, ms, ok)

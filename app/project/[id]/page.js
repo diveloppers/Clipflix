@@ -2902,6 +2902,7 @@ function ActivityTab({ project, job, disabled, onRetryStep }) {
           <div style={{ fontSize: 13, lineHeight: 1.8 }}>
             {typeof timings.queue_wait_ms === 'number' && <div>Queue wait: <b>{fmtMs(timings.queue_wait_ms)}</b></div>}
             {typeof timings.sandbox_start_ms === 'number' && <div>Sandbox start: <b>{fmtMs(timings.sandbox_start_ms)}</b></div>}
+            {typeof timings.dependency_setup_ms === 'number' && <div>Dependency setup: <b>{fmtMs(timings.dependency_setup_ms)}</b></div>}
             {typeof timings.download_ms === 'number' && <div>Download (source): <b>{fmtMs(timings.download_ms)}</b></div>}
             {typeof timings.fetch_download_ms === 'number' && <div>Fetch download (YouTube/URL): <b>{fmtMs(timings.fetch_download_ms)}</b></div>}
             {typeof timings.fetch_upload_ms === 'number' && <div>Fetch upload (to storage): <b>{fmtMs(timings.fetch_upload_ms)}</b></div>}
