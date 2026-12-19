@@ -107,6 +107,7 @@ export const AnimationVideo: React.FC<AnimationVideoProps> = ({
             format={format}
             captionPositionY={CAPTION_Y[captionPosition] ?? CAPTION_Y.lower}
             captionAnchor="canvas"
+            paging="words"
           />
         ) : null}
       </AbsoluteFill>

@@ -33,6 +33,30 @@ STORAGE_BLOCK_BYTES = 900 * 1024 * 1024
 BLOB_HOST = 'blob.vercel-storage.com'
 LEGACY_SOURCE_MSG = 'This old source was stored in the suspended Blob store, please upload it again.'
 
+# Status constants (mirror lib/statuses.mjs and pipeline/statuses.py). No
+# unknown status may ever be written to the database.
+PROJECT_STATUSES = (
+    'queued', 'fetching', 'fetched', 'downloading', 'transcribing', 'analyzing',
+    'rendering', 'scripting', 'imaging', 'voicing', 'storyboard_ready', 'voiced',
+    'done', 'failed',
+)
+JOB_STATUSES = ('queued', 'running', 'done', 'failed')
+CLIP_STATUSES = ('pending', 'queued', 'rendering', 'ready', 'failed', 'upload_failed')
+
+
+def validate_status_body(table, body):
+    if not isinstance(body, dict) or 'status' not in body:
+        return
+    value = body.get('status')
+    if value is None:
+        return
+    allowed = PROJECT_STATUSES if table == 'projects' else (
+        JOB_STATUSES if table == 'jobs' else (CLIP_STATUSES if table == 'clips' else None))
+    if allowed is None:
+        return
+    if str(value) not in allowed:
+        raise ValueError('Unknown %s status: %s' % (table, value))
+
 def _load_cfg():
     p = Path('job.json')
     if not p.exists():
@@ -135,7 +159,44 @@ def rest(path, method, body=None):
     return r.json()
 
 def patch(table, filt, body):
+    validate_status_body(table, body)
+    # Final status writes retry 3 times with backoff, then warn and continue:
+    # a finished run must never be turned into a failure by a transient error.
+    if isinstance(body, dict) and body.get('status') in ('done', 'failed'):
+        last = None
+        for i in range(3):
+            try:
+                return rest(table + '?' + filt, 'PATCH', body)
+            except Exception as e:
+                last = e
+                if i < 2:
+                    sleep(1.0 * (2 ** i))
+        log('final status update failed after 3 attempts (%s %s): %s' % (table, filt, safe_msg(last)))
+        return None
     return rest(table + '?' + filt, 'PATCH', body)
+
+def patch_retry(table, filt, body, attempts=3, base_delay=1.0):
+    """Retry a final status write with exponential backoff, then warn and go on.
+    Never raises: a finished run must not be turned into a failure by a
+    transient database error."""
+    last = None
+    for i in range(max(1, attempts)):
+        try:
+            return patch(table, filt, body)
+        except Exception as e:
+            last = e
+            if i < attempts - 1:
+                sleep(base_delay * (2 ** i))
+    log('final status update failed after %d attempts (%s %s): %s' % (attempts, table, filt, safe_msg(last)))
+    return None
+
+def project_has_successful_output():
+    try:
+        rows = rest('clips?project_id=eq.' + cfg['projectId'] + '&or=(status.eq.ready,output_path.not.is.null)&select=id&limit=1', 'GET')
+        return bool(rows)
+    except Exception as e:
+        log('could not check for successful output: ' + safe_msg(e))
+        return False
 
 def insert(table, body):
     return rest(table, 'POST', body)
@@ -143,16 +204,43 @@ def insert(table, body):
 def delete_rows(table, filt):
     return rest(table + '?' + filt, 'DELETE')
 
+_STEP_STATE = {'t': 0.0, 'progress': None, 'stage': None, 'project': None}
+
 def step(progress, stage, status):
     log(f'step {progress}% - {stage} ({status})')
     try:
-        patch('jobs', 'id=eq.' + cfg['jobId'], {'progress': progress, 'stage': stage, 'status': 'running'})
-        patch('projects', 'id=eq.' + cfg['projectId'], {'status': status})
+        now = time.time()
+        p = float(progress)
+        job_body = {}
+        # At most one progress update per 3 seconds, and only when it changed.
+        if p != _STEP_STATE['progress'] and (now - _STEP_STATE['t'] >= 3 or p >= 100):
+            job_body = {'progress': p, 'stage': stage, 'status': 'running'}
+        elif stage != _STEP_STATE['stage'] and now - _STEP_STATE['t'] >= 3:
+            job_body = {'stage': stage, 'status': 'running'}
+        if job_body:
+            _STEP_STATE['t'] = now
+            _STEP_STATE['progress'] = p
+            _STEP_STATE['stage'] = stage
+            patch('jobs', 'id=eq.' + cfg['jobId'], job_body)
+        if status != _STEP_STATE['project']:
+            _STEP_STATE['project'] = status
+            patch('projects', 'id=eq.' + cfg['projectId'], {'status': status})
     except Exception as e:
         log('step update failed: ' + safe_msg(e))
 
 TIMINGS = {}
 TIMINGS_LOCK = threading.Lock()
+
+def timing_add(key, ms):
+    with TIMINGS_LOCK:
+        TIMINGS[key] = round(float(TIMINGS.get(key) or 0) + float(ms), 1)
+
+def timing_record(key, ms, extra=None):
+    with TIMINGS_LOCK:
+        if extra:
+            TIMINGS.setdefault(key, []).append({'ms': round(float(ms), 1), **extra})
+        else:
+            TIMINGS[key] = round(float(ms), 1)
 
 def push_timings():
     try:
@@ -419,12 +507,72 @@ def storage_download(path, dest, bucket=BUCKET, public=None):
 
 
 def storage_put(local_path, path, content_type='application/octet-stream', retries=3, progress_cb=None, bucket=BUCKET):
-    """PUT one object to Supabase Storage, retrying transient failures."""
+    """PUT one object to Supabase Storage, retrying transient failures.
+
+    When the server pre-created a signed upload URL for this path it is used
+    without the user JWT (which expires after about an hour).
+    """
     size = os.path.getsize(local_path) if os.path.exists(local_path) else 0
     if size > FILE_LIMIT_BYTES:
         raise RuntimeError('Supabase Storage allows only 50 MB per file.')
+    signed = (cfg.get('signedUploads') or {}).get(str(path))
+    if isinstance(signed, dict) and signed.get('signedUrl'):
+        last = None
+        t_upload = time.time()
+        for attempt in range(1, 5):
+            try:
+                with open(local_path, 'rb') as f:
+                    r = requests.put(
+                        signed['signedUrl'],
+                        headers={'Content-Type': content_type, 'x-upsert': 'true'},
+                        data=f,
+                        timeout=300,
+                    )
+                if r.ok:
+                    verified = True
+                    dl = signed.get('downloadUrl')
+                    if dl:
+                        verified = False
+                        for _ in range(3):
+                            try:
+                                h = requests.head(dl, timeout=60)
+                                if h.ok:
+                                    got = h.headers.get('content-length')
+                                    verified = got is None or int(got) == int(size)
+                                    break
+                                if h.status_code in (400, 405):
+                                    g = requests.get(dl, headers={'Range': 'bytes=0-0'}, timeout=60)
+                                    if g.ok:
+                                        cr = g.headers.get('content-range') or ''
+                                        got = cr.split('/')[-1] if '/' in cr else g.headers.get('content-length')
+                                        verified = got is None or int(got) == int(size)
+                                    break
+                                if h.status_code == 404:
+                                    time.sleep(0.5)
+                                    continue
+                                break
+                            except Exception:
+                                time.sleep(0.5)
+                    if verified:
+                        timing_add('upload_ms', (time.time() - t_upload) * 1000)
+                        out = {'path': str(path), 'size': size, 'signed': True}
+                        if bucket == BUCKET:
+                            out['publicUrl'] = storage_public_url(path, bucket=bucket)
+                        return out
+                    last = RuntimeError('Uploaded object could not be verified')
+                else:
+                    last = RuntimeError('Upload ' + str(r.status_code) + ': ' + (r.text or '')[:200])
+                    if r.status_code in (400, 403, 413):
+                        break
+            except Exception as e:
+                last = e
+            if attempt < 4:
+                time.sleep(0.5 * (2 ** (attempt - 1)))
+        timing_add('upload_ms', (time.time() - t_upload) * 1000)
+        raise RuntimeError('Upload failed after 4 attempts: ' + safe_msg(last))
     url = cfg.get('supabaseUrl', '').rstrip('/') + '/storage/v1/object/' + bucket + '/' + quote(str(path).lstrip('/'), safe='/')
     last = None
+    t_upload = time.time()
     for attempt in range(1, max(1, retries) + 1):
         try:
             with open(local_path, 'rb') as f:
@@ -435,6 +583,7 @@ def storage_put(local_path, path, content_type='application/octet-stream', retri
                     timeout=300,
                 )
             if r.ok:
+                timing_add('upload_ms', (time.time() - t_upload) * 1000)
                 if progress_cb:
                     try:
                         progress_cb(attempt, size)
@@ -456,6 +605,7 @@ def storage_put(local_path, path, content_type='application/octet-stream', retri
         log(f'storage upload attempt {attempt} failed for {path}: ' + safe_msg(last))
         if attempt < retries:
             time.sleep(2 * attempt)
+    timing_add('upload_ms', (time.time() - t_upload) * 1000)
     raise last or RuntimeError('Supabase Storage upload failed')
 
 
@@ -574,16 +724,38 @@ def _storage_remaining_paths(bucket, paths):
     return remaining
 
 
-def storage_remove_verified(paths, bucket=BUCKET, retries=2, batch_size=100):
-    """Remove objects through the Storage API in batches, retry failures twice, then verify."""
-    arr = sorted({str(p).strip('/') for p in (paths or []) if str(p or '').strip()})
+def _normalize_remove_path(value, bucket=BUCKET):
+    s = str(value or '').strip()
+    if not s:
+        return ''
+    if s.startswith('http://') or s.startswith('https://'):
+        m = re.search(r'/storage/v1/object/(?:public/|authenticated/|sign/)?([^/]+)/(.+?)(?:\?|$)', s)
+        if not m:
+            return ''
+        b, s = m.group(1), unquote(m.group(2))
+        if b != bucket:
+            return ''
+    s = s.strip('/').replace('//', '/')
+    if bucket and s.startswith(bucket + '/'):
+        s = s[len(bucket) + 1:]
+    if not s or '..' in s or '?' in s or '#' in s:
+        return ''
+    return s
+
+
+def storage_remove_verified(paths, bucket=BUCKET, retries=2, batch_size=50):
+    """Remove objects through the Storage API in batches of at most 50, retry
+    failures twice, then verify. Never raises: a failed delete must never block
+    a run or a retry, and a missing object counts as deleted."""
+    arr = sorted({p for p in (_normalize_remove_path(x, bucket) for x in (paths or [])) if p})
     result = {'ok': True, 'requested': len(arr), 'removed': [], 'failed': [], 'bytes': 0}
     if not arr:
         return result
     sizes = _storage_existing_sizes(bucket, arr)
     url = cfg.get('supabaseUrl', '').rstrip('/') + '/storage/v1/object/' + bucket + '/delete'
-    for i in range(0, len(arr), max(1, int(batch_size))):
-        batch = arr[i:i + max(1, int(batch_size))]
+    batch_size = max(1, min(50, int(batch_size or 50)))
+    for i in range(0, len(arr), batch_size):
+        batch = arr[i:i + batch_size]
         ok = False
         last = ''
         for attempt in range(max(0, int(retries)) + 1):
@@ -598,6 +770,10 @@ def storage_remove_verified(paths, bucket=BUCKET, retries=2, batch_size=100):
                     ok = True
                     break
                 last = 'HTTP ' + str(r.status_code) + ' ' + (r.text or '')[:200]
+                # A missing object is already deleted: do not retry it.
+                if r.status_code == 404:
+                    ok = True
+                    break
             except Exception as e:
                 last = safe_msg(e)
             if attempt < max(0, int(retries)):
@@ -2677,8 +2853,15 @@ def groq_transcribe(file, offset, language=None):
                     timeout=300,
                 )
             if r.status_code == 429:
-                log('Groq rate limited, waiting 25s...')
-                sleep(25)
+                retry_after = 0
+                try:
+                    retry_after = float(r.headers.get('retry-after') or 0)
+                except Exception:
+                    retry_after = 0
+                wait = retry_after or min(60, 5 * (2 ** attempt))
+                wait += _random.uniform(0, 2)
+                log('Groq rate limited, waiting %.1fs...' % wait)
+                sleep(wait)
                 continue
             if not r.ok:
                 raise RuntimeError('Groq ' + str(r.status_code) + ': ' + r.text[:300])
@@ -2728,18 +2911,34 @@ def groq_translate(file, offset):
     raise RuntimeError('Groq translation failed')
 
 def translate_segments_to_english(segs):
-    # Fallback: translate segment texts via LLM, preserve timings.
+    return translate_segment_texts(segs, 'en')
+
+
+def language_label(code):
+    c = normalize_lang_code(code) or str(code or '').strip().lower()
+    try:
+        return dub_lang_name(c)
+    except Exception:
+        return c or 'the target language'
+
+
+def translate_segment_texts(segs, target_lang):
+    """Translate segment texts, preserving timing. One batched LLM call per 20
+    segments. On any failure the original text is kept (never raises)."""
+    target = normalize_lang_code(target_lang) or str(target_lang or '')
+    label = language_label(target)
     out = []
     batch = []
+
     def flush_batch():
         if not batch:
             return
         src = NL.join([f"[{i}] {t}" for i, t in batch])
         try:
             res = llm(
-                'Translate each numbered line to natural English. Return JSON {"lines":[{"i":<number>,"t":"<english translation>"}]}. Keep meaning and tone.' + NL + src,
+                'Translate each numbered line to natural ' + label + '. Return JSON {"lines":[{"i":<number>,"t":"<translation>"}]}. Keep meaning and tone. Do not merge or split lines.' + NL + src,
                 system='You translate subtitles. Reply with ONLY valid JSON.',
-                tag='translate-segments',
+                tag='translate-segments-' + target,
                 temperature=0.1,
                 json_mode=True,
             )
@@ -2748,8 +2947,10 @@ def translate_segments_to_english(segs):
             if isinstance(items, list):
                 for it in items:
                     if isinstance(it, dict):
-                        try: mp[int(it.get('i'))] = str(it.get('t') or '').strip()
-                        except Exception: pass
+                        try:
+                            mp[int(it.get('i'))] = str(it.get('t') or '').strip()
+                        except Exception:
+                            pass
             for i, t in batch:
                 out.append(mp.get(i, t))
         except Exception as e:
@@ -2764,6 +2965,63 @@ def translate_segments_to_english(segs):
             flush_batch()
     flush_batch()
     return out
+
+
+def translate_words_to_language(words, target_lang, source_lang=None):
+    """Translate caption words while keeping the exact count, order and timing.
+    Returns (translated_words, ok, warning). Right-to-left text is kept as-is;
+    the caption font resolver handles shaping. On failure the original words are
+    returned with a visible warning."""
+    target = normalize_lang_code(target_lang) or str(target_lang or '')
+    source = normalize_lang_code(source_lang) or ''
+    if not words:
+        return words, False, 'No caption words to translate.'
+    if target and source and target == source:
+        return words, True, ''
+    if target == 'original' or not target:
+        return words, True, ''
+    label = language_label(target)
+    texts = [str(w.get('w') or '') for w in words]
+    translated = []
+    chunk = 60
+    for start in range(0, len(texts), chunk):
+        piece = list(enumerate(texts[start:start + chunk], start=start))
+        src = NL.join([f"[{i}] {t}" for i, t in piece])
+        try:
+            res = llm(
+                'Translate each numbered caption word/line to ' + label + '. Return JSON {"lines":[{"i":<number>,"t":"<translation>"}]}. '
+                'Keep the same number of lines and the same order. Never add explanations.' + NL + src,
+                system='You translate subtitles. Reply with ONLY valid JSON.',
+                tag='caption-translate-' + target,
+                temperature=0.1,
+                json_mode=True,
+                max_tokens=1200,
+            )
+            items = res.get('lines') if isinstance(res, dict) else None
+            mp = {}
+            if isinstance(items, list):
+                for it in items:
+                    if isinstance(it, dict):
+                        try:
+                            mp[int(it.get('i'))] = str(it.get('t') or '').strip()
+                        except Exception:
+                            pass
+            for i, original in piece:
+                translated.append(mp.get(i) or original)
+        except Exception as e:
+            log('caption word translation failed: ' + safe_msg(e))
+            translated.extend(t for _, t in piece)
+    out = []
+    changed = 0
+    for w, t in zip(words, translated):
+        nw = dict(w)
+        nw['w'] = t
+        if t and t != str(w.get('w') or ''):
+            changed += 1
+        out.append(nw)
+    if changed == 0:
+        return words, False, 'Caption translation returned no changes; kept the original text.'
+    return out, True, ''
 
 def build_words_from_segments(segs):
     words = []
@@ -2788,39 +3046,43 @@ def build_words_from_segments(segs):
 
 def maybe_translate_for_captions(source_parts, segs, words, language, caption_lang):
     # Return (caption_words, caption_segs, caption_language) for on-video captions.
-    if caption_lang != 'en':
+    raw = str(caption_lang or 'original').strip().lower()
+    if raw in ('', 'original', 'same', 'auto'):
         return words, segs, (language or '')
-    lang = (language or '').lower()
-    if lang in ('en', 'english'):
+    target = normalize_lang_code(raw) or raw
+    src = normalize_lang_code(language) or ''
+    if target and src and target == src:
         return words, segs, language
-    log('translating captions to English')
-    # Try Groq audio translation endpoint on audio chunks
+    log('translating captions to ' + language_label(target))
+    # English can use Groq's audio translation endpoint on the source audio.
+    if target == 'en':
+        try:
+            translated_segs = []
+            for i, part in enumerate(source_parts):
+                tr = groq_translate(part, i * 1200)
+                for sg in (tr.get('segs') or []):
+                    if str(sg.get('t') or '').strip():
+                        translated_segs.append(sg)
+            if translated_segs:
+                tw = build_words_from_segments(translated_segs)
+                if tw:
+                    log('caption translation via Groq translation endpoint')
+                    return tw, translated_segs, 'en'
+        except Exception as e:
+            log('Groq translation endpoint unavailable: ' + safe_msg(e))
+    # LLM translation of the existing segments keeps the timing.
     try:
-        translated_segs = []
-        for i, part in enumerate(source_parts):
-            tr = groq_translate(part, i * 1200)
-            for sg in (tr.get('segs') or []):
-                if str(sg.get('t') or '').strip():
-                    translated_segs.append(sg)
-        if translated_segs:
-            tw = build_words_from_segments(translated_segs)
-            if tw:
-                log('caption translation via Groq translation endpoint')
-                return tw, translated_segs, 'en'
-    except Exception as e:
-        log('Groq translation endpoint unavailable: ' + safe_msg(e))
-    # Fallback: LLM translation of existing segments
-    try:
-        translated_texts = translate_segments_to_english(segs)
+        translated_texts = translate_segment_texts(segs, target)
         translated_segs = []
         for sg, t in zip(segs, translated_texts):
             translated_segs.append({'s': float(sg.get('s') or 0), 'e': float(sg.get('e') or 0), 't': str(t or '').strip()})
         tw = build_words_from_segments(translated_segs)
         if tw:
-            log('caption translation via LLM fallback')
-            return tw, translated_segs, 'en'
+            log('caption translation via LLM')
+            return tw, translated_segs, target
     except Exception as e:
-        log('caption translation fallback failed: ' + safe_msg(e))
+        log('caption translation failed, keeping the original text: ' + safe_msg(e))
+    log('caption translation produced nothing; keeping the original text')
     return words, segs, language
 
 def content_language_instruction(copy_lang, language, for_hook=False, caption_lang='original'):
@@ -2848,7 +3110,18 @@ def ai_guidance():
 
 SYSTEM = 'You are an expert short-form video editor. From the transcript, pick the moments most likely to go viral on TikTok, Reels and Shorts: strong hooks, emotional peaks, surprising claims, stories with a payoff, quotable lines. Each clip must start at the beginning of a thought and end at the end of one. Reply with ONLY valid JSON, no markdown, in this shape: {"clips":[{"start":<seconds>,"end":<seconds>,"score":<0-100>,"title":"<catchy title>","hook":"<the opening line>","reason":"<why it works>"}]}'
 
-def llm(user, system=SYSTEM, temperature=0.3, json_mode=True, tag='llm'):
+LLM_CACHE = {}
+
+def llm(user, system=SYSTEM, temperature=0.3, json_mode=True, tag='llm', max_tokens=None):
+    cache_key = hashlib.sha256((str(system) + '\x00' + str(user) + '\x00' + str(temperature) + '\x00' + str(bool(json_mode))).encode('utf-8', 'ignore')).hexdigest()
+    if cache_key in LLM_CACHE:
+        log('llm cache hit (' + str(tag) + ')')
+        return LLM_CACHE[cache_key]
+    try:
+        token_cap = int(max_tokens or cfg.get('llmMaxTokens') or 2000)
+    except Exception:
+        token_cap = 2000
+    token_cap = max(64, min(4096, token_cap))
     last = ''
     chain = []
     if cfg.get('deepseekKey'):
@@ -2872,6 +3145,7 @@ def llm(user, system=SYSTEM, temperature=0.3, json_mode=True, tag='llm'):
         body = {
             'model': item['model'],
             'temperature': temperature,
+            'max_tokens': token_cap,
             'messages': [
                 {'role': 'system', 'content': system},
                 {'role': 'user', 'content': user},
@@ -2884,6 +3158,7 @@ def llm(user, system=SYSTEM, temperature=0.3, json_mode=True, tag='llm'):
             j = r.json() if r.text else {}
             if not r.ok or j.get('error'):
                 raise RuntimeError(json.dumps(j.get('error') or j)[:300])
+            timing_record('ai_calls', (time.time() - t0) * 1000, {'tag': tag, 'model': item['model'], 'ok': True})
             text = (((j.get('choices') or [{}])[0].get('message') or {}).get('content') or '')
             text = re.sub(r'<think>[\s\S]*?</think>', '', text).strip()
             a = text.find('{')
@@ -2901,9 +3176,11 @@ def llm(user, system=SYSTEM, temperature=0.3, json_mode=True, tag='llm'):
                 })
             except Exception:
                 pass
+            LLM_CACHE[cache_key] = parsed
             return parsed
         except Exception as e:
             last = item['model'] + ': ' + str(e)
+            timing_record('ai_calls', (time.time() - t0) * 1000, {'tag': tag, 'model': item['model'], 'ok': False})
             log('llm failed (' + item['model'] + '): ' + safe_msg(e)[-300])
             try:
                 insert('ai_logs', {
@@ -7062,7 +7339,13 @@ def generate_main():
     else:
         t_transcribe = time.time()
         step(10, 'Extracting audio', 'transcribing')
-        ff(['-y', '-i', work_source, '-vn', '-ac', '1', '-ar', '16000', '-b:a', '32k', '-f', 'segment', '-segment_time', '1200', '-reset_timestamps', '1', 'aud_%03d.mp3'], check=True)
+        existing_parts = sorted([p.name for p in Path('.').iterdir() if p.name.startswith('aud_') and p.suffix == '.mp3'])
+        if existing_parts and all(os.path.getsize(p) > 1000 for p in existing_parts):
+            log('reusing %d extracted audio part(s)' % len(existing_parts))
+        else:
+            t_extract = time.time()
+            ff(['-y', '-i', work_source, '-vn', '-ac', '1', '-ar', '16000', '-b:a', '32k', '-f', 'segment', '-segment_time', '1200', '-reset_timestamps', '1', 'aud_%03d.mp3'], check=True)
+            timing_record('audio_extract_ms', (time.time() - t_extract) * 1000)
         parts = sorted([p.name for p in Path('.').iterdir() if p.name.startswith('aud_') and p.suffix == '.mp3'])
         if not parts:
             raise RuntimeError('This video has no audio track')
@@ -7113,10 +7396,12 @@ def generate_main():
         def transcribe_one(i_part):
             i, part = i_part
             step(12 + int(23 * i / max(1, len(parts))), f'Transcribing ({i+1}/{len(parts)})', 'transcribing')
+            t_chunk = time.time()
             t_res = groq_transcribe(part, i * 1200, language=transcribe_lang)
+            timing_record('groq_chunks', (time.time() - t_chunk) * 1000, {'part': i + 1, 'parts': len(parts)})
             return i, t_res
         results_by_i = {}
-        with ThreadPoolExecutor(max_workers=2) as ex:
+        with ThreadPoolExecutor(max_workers=3) as ex:
             futures = {ex.submit(transcribe_one, (i, part)): i for i, part in enumerate(parts)}
             for fut in as_completed(futures):
                 i, t_res = fut.result()
@@ -7161,17 +7446,22 @@ def generate_main():
                 windows.append({'start': t0, 'text': chunk[:6000]})
             t0 += win_sec
         partials = []
-        for i, w in enumerate(windows):
+        from concurrent.futures import ThreadPoolExecutor
+        def summarize_window(i_w):
+            i, w = i_w
             step(37 + int(6 * i / max(1, len(windows))), f'Summarizing section {i+1}/{len(windows)}', 'analyzing')
-            p = llm(
+            return llm(
                 'Summarize this video section. Return JSON: {"summary":"1-2 sentences","chapters":[{"start":<seconds number>,"title":"short title"}],"topics":["topic1","topic2"]}. Keep chapters within this section. Section starts at ' + str(int(w['start'])) + ' seconds.' + ai_guidance() + lang_instr + NL + w['text'],
                 system='You summarize videos. Reply with ONLY valid JSON.' + ai_guidance() + lang_instr,
                 tag='insights-window',
                 json_mode=True,
                 temperature=0.2,
             )
-            if p:
-                partials.append(p)
+        # Independent section summaries run in parallel.
+        with ThreadPoolExecutor(max_workers=3) as ex:
+            for p in ex.map(summarize_window, list(enumerate(windows))):
+                if p:
+                    partials.append(p)
         if partials:
             combined = None
             try:
@@ -8066,22 +8356,12 @@ def generate_main():
                 if code_t == 0 and os.path.exists(thumb_local) and os.path.getsize(thumb_local) > 0:
                     t_ut = time.time()
                     thumb_path = cfg['userId'] + '/' + cfg['projectId'] + '/thumb_' + str(c['id']) + '.jpg'
-                    with open(thumb_local, 'rb') as tf:
-                        up_t = requests.post(
-                            cfg['supabaseUrl'] + '/storage/v1/object/clips/' + thumb_path,
-                            headers={
-                                'apikey': cfg['supabaseKey'],
-                                'Authorization': 'Bearer ' + cfg['jwt'],
-                                'Content-Type': 'image/jpeg',
-                                'x-upsert': 'true',
-                            },
-                            data=tf,
-                            timeout=120,
-                        )
-                    upload_ms_total += int((time.time() - t_ut) * 1000)
-                    if not up_t.ok:
-                        log('thumbnail upload failed: ' + safe_msg(up_t.text[:200]))
+                    try:
+                        storage_put(thumb_local, thumb_path, content_type='image/jpeg')
+                    except Exception as up_e:
+                        log('thumbnail upload failed: ' + safe_msg(up_e))
                         thumb_path = None
+                    upload_ms_total += int((time.time() - t_ut) * 1000)
                 try: os.remove(thumb_local)
                 except Exception: pass
             except Exception as te:
@@ -8110,10 +8390,11 @@ def generate_main():
         except Exception as e:
             failed_count += 1
             err_msg = safe_msg(e)[:800]
+            is_upload_error = err_msg.lower().startswith('upload') or 'upload failed' in err_msg.lower()
             failed_errors.append('Clip ' + str(i + 1) + ' (' + ', '.join(output_formats) + '): ' + err_msg)
             log('render failed for clip: ' + err_msg)
             try:
-                patch('clips', 'id=eq.' + c['id'], {'status': 'failed', 'error': err_msg})
+                patch('clips', 'id=eq.' + c['id'], {'status': 'upload_failed' if is_upload_error else 'failed', 'error': err_msg})
             except Exception:
                 try:
                     # fallback for schemas without clips.error
@@ -8251,8 +8532,8 @@ def finalize_run(ready_count, failed_count, final_warning=None, failed_errors=No
             fail_msg = 'No clips were ready. Please retry.'
         if final_warning:
             fail_msg = (fail_msg + ' | detail: ' + final_warning)[:2000]
-        patch('jobs', 'id=eq.' + cfg['jobId'], {'status': 'failed', 'progress': 100, 'stage': 'Failed', 'error': fail_msg})
-        patch('projects', 'id=eq.' + cfg['projectId'], {'status': 'failed', 'error': fail_msg})
+        patch_retry('jobs', 'id=eq.' + cfg['jobId'], {'status': 'failed', 'progress': 100, 'stage': 'Failed', 'error': fail_msg})
+        patch_retry('projects', 'id=eq.' + cfg['projectId'], {'status': 'failed', 'error': fail_msg})
         return
     if failed_count > 0:
         note = f'{ready_count} clip(s) ready, {failed_count} failed.'
@@ -8260,8 +8541,8 @@ def finalize_run(ready_count, failed_count, final_warning=None, failed_errors=No
         if failed_errors:
             final_warning += ' | detail: ' + ' || '.join(failed_errors)
         final_warning = final_warning[:2000]
-    patch('jobs', 'id=eq.' + cfg['jobId'], {'status': 'done', 'progress': 100, 'stage': 'Done'})
-    patch('projects', 'id=eq.' + cfg['projectId'], {'status': 'done', 'error': final_warning})
+    patch_retry('jobs', 'id=eq.' + cfg['jobId'], {'status': 'done', 'progress': 100, 'stage': 'Done'})
+    patch_retry('projects', 'id=eq.' + cfg['projectId'], {'status': 'done', 'error': final_warning})
     if cfg.get('keepSource') is False:
         cleanup_source_parts()
 
@@ -10452,6 +10733,29 @@ def story_render_main():
     duration_sum = sum(float(sc.get('duration_actual') or sc.get('duration_est') or 0) for sc in scenes if isinstance(sc, dict))
     final_dur = get_duration(final_video)
     duration_total = final_dur if final_dur > 0.1 else duration_sum
+    # Verify the real audio level of the finished render before uploading.
+    voice_on = bool((options.get('voiceover') or {}).get('enabled'))
+    audio_warning = ''
+    try:
+        pre_info = ffprobe_audio_info(final_video)
+        lv = audio_levels(final_video)
+        mean_db = lv.get('mean_db')
+        too_quiet = mean_db is None or mean_db < -35
+        if voice_on and (not pre_info.get('has_audio') or pre_info.get('silent') or too_quiet):
+            audio_warning = 'Voice missing or too quiet (measured %s dB).' % ('?' if mean_db is None else round(mean_db, 1))
+            log(audio_warning)
+            boosted = 'story_boosted_audio.mp4'
+            run_cmd([ffmpeg_bin(), '-y', '-i', final_video, '-af', 'loudnorm=I=-16:TP=-1.5:LRA=11,alimiter=limit=0.95', '-c:v', 'copy', '-c:a', 'aac', '-b:a', '160k', boosted], capture=True, check=True)
+            new_db = (audio_levels(boosted).get('mean_db') if os.path.exists(boosted) else None)
+            if new_db is not None and new_db > (mean_db if mean_db is not None else -120):
+                os.replace(boosted, final_video)
+                audio_warning = 'Voice was too quiet and was remixed. Check the narration before publishing.'
+                log(audio_warning)
+            else:
+                try: os.remove(boosted)
+                except Exception: pass
+    except Exception as ae:
+        log('audio level verification failed: ' + safe_msg(ae))
     try:
         import uuid as _uuid
         clip_id = str(_uuid.uuid4())
@@ -10472,10 +10776,12 @@ def story_render_main():
         run_cmd([ffmpeg_bin(), '-y', '-i', scenes[0]['_img_local'], '-vf', 'scale=640:-2', thumb_local], capture=True)
         if os.path.exists(thumb_local):
             thumb_path = f"{cfg['userId']}/{cfg['projectId']}/story_thumb_{clip_id[:8]}.jpg"
-            with open(thumb_local, 'rb') as f:
-                td = f.read()
-            requests.post(cfg['supabaseUrl'] + '/storage/v1/object/clips/' + thumb_path, headers={'apikey': cfg['supabaseKey'], 'Authorization': 'Bearer ' + cfg['jwt'], 'Content-Type': 'image/jpeg', 'x-upsert': 'true'}, data=td, timeout=60)
-            thumb_url = cfg['supabaseUrl'] + '/storage/v1/object/public/clips/' + thumb_path
+            try:
+                storage_put(thumb_local, thumb_path, content_type='image/jpeg')
+                thumb_url = cfg['supabaseUrl'] + '/storage/v1/object/public/clips/' + thumb_path
+            except Exception as te:
+                log('story thumbnail upload failed: ' + safe_msg(te))
+                thumb_path = None
     except Exception:
         pass
 
@@ -10515,7 +10821,7 @@ def story_render_main():
         insert('clips', clip_row)
 
     story_step(100, 'Done', 'done')
-    story_save_project({'status': 'done', 'error': None})
+    story_save_project({'status': 'done', 'error': audio_warning or None})
     patch('jobs', 'id=eq.' + cfg['jobId'], {'status': 'done', 'progress': 100, 'stage': 'Done'})
     if cfg.get('keepSource') is False:
         cleanup_source_parts()
@@ -10719,6 +11025,23 @@ def _animation_generate_sfx(project):
     return storyboard
 
 
+def audio_levels(path):
+    """Real measured audio levels with ffmpeg volumedetect (mean/max dB)."""
+    try:
+        code, out, err = run_cmd([ffmpeg_bin(), '-hide_banner', '-nostats', '-i', path, '-af', 'volumedetect', '-f', 'null', '-'], capture=True, timeout=90)
+        text = (out or '') + '\n' + (err or '')
+        mean = re.search(r'mean_volume:\s*(-?[0-9.]+|-inf)\s*dB', text)
+        peak = re.search(r'max_volume:\s*(-?[0-9.]+|-inf)\s*dB', text)
+        def val(m):
+            if not m:
+                return None
+            return -120.0 if m.group(1) == '-inf' else float(m.group(1))
+        return {'mean_db': val(mean), 'max_db': val(peak), 'ok': code == 0}
+    except Exception as e:
+        log('audio level check failed: ' + safe_msg(e))
+        return {'mean_db': None, 'max_db': None, 'ok': False}
+
+
 def _animation_mix_scenes(project):
     """Mix narration + SFX + ambient music with soft ducking. Best effort: on
     failure the narration is kept and a warning is stored (never silently
@@ -10736,8 +11059,6 @@ def _animation_mix_scenes(project):
         music_mood in ANIMATION_MUSIC_MOODS or (music_upload and music_rights)
     )
     music_volume = max(0.0, min(1.0, float(music_cfg.get('volume', 0.22) or 0)))
-    if not sfx_on and not music_on:
-        return storyboard
     for i, sc in enumerate(scenes):
         if not isinstance(sc, dict) or not sc.get('audio_path'):
             continue
@@ -10747,13 +11068,18 @@ def _animation_mix_scenes(project):
             storage_download(sc['audio_path'], voice)
             inputs = ['-i', voice]
             filters = []
+            sfx_labels = []
             if sfx_on:
                 for k, (_name, _path) in enumerate(assets.items()):
                     local = f'sfx_{_name}.wav'
                     animation_sfx_wav(_name, local)
                     inputs += ['-i', local]
                     delay = int((0.15 + k * 0.7) * 1000)
-                    filters.append(f'[{k + 1}:a]volume=0.32,adelay={delay}|{delay}[s{k}]')
+                    # Sound effects stay about 10 dB below the narration.
+                    filters.append(f'[{k + 1}:a]volume=0.10,adelay={delay}|{delay}[s{k}]')
+                    sfx_labels.append(f'[s{k}]')
+            # Normalise narration to about -16 LUFS before mixing.
+            filters.append('[0:a]loudnorm=I=-16:TP=-1.5:LRA=11[vn]')
             duck_label = ''
             if music_on:
                 scene_dur = max(1.0, float(sc.get('duration_actual') or 0) or (len(str(sc.get('narration') or '').split()) / 2.5) or 6.0)
@@ -10766,15 +11092,32 @@ def _animation_mix_scenes(project):
                 m_idx = (len(inputs) // 2) - 1
                 filters.append(f'[{m_idx}:a]volume={music_volume:.3f},apad,atrim=0:{scene_dur:.3f},asetpts=N/SR/TB[mus{i}]')
                 # Duck the music under the narration (soft sidechain compression).
-                filters.append(f'[mus{i}][0:a]sidechaincompress=threshold=0.04:ratio=6:attack=15:release=320[duck{i}]')
+                filters.append(f'[vn]asplit=2[vmain][vsc]')
+                filters.append(f'[mus{i}][vsc]sidechaincompress=threshold=0.04:ratio=6:attack=15:release=320[duck{i}]')
                 duck_label = f'[duck{i}]'
-            if not filters:
-                continue
-            mix_inputs = '[0:a]' + duck_label + ''.join(f'[s{k}]' for k in range(len(assets) if sfx_on else 0))
-            n_inputs = 1 + (1 if duck_label else 0) + (len(assets) if sfx_on else 0)
-            filters.append(f'{mix_inputs}amix=inputs={n_inputs}:duration=first:dropout_transition=0[a]')
+                voice_label = '[vmain]'
+            else:
+                voice_label = '[vn]'
+            mix_inputs = voice_label + duck_label + ''.join(sfx_labels)
+            n_inputs = 1 + (1 if duck_label else 0) + len(sfx_labels)
+            # Soft limiter on the final mix prevents clipping.
+            filters.append(f'{mix_inputs}amix=inputs={n_inputs}:duration=first:dropout_transition=0,alimiter=limit=0.95[a]')
             out = f'mix_scene_{i}.mp3'
             run_cmd([ffmpeg_bin(), '-y', *inputs, '-filter_complex', ';'.join(filters), '-map', '[a]', '-b:a', '128k', out], capture=True, check=True)
+            levels = audio_levels(out)
+            mean_db = levels.get('mean_db')
+            if mean_db is None or mean_db < -45:
+                warn = 'Voice missing or too quiet (measured %s dB). Remixing with a boost.' % ('?' if mean_db is None else round(mean_db, 1))
+                log(warn)
+                boosted = f'mix_scene_{i}_boost.mp3'
+                try:
+                    run_cmd([ffmpeg_bin(), '-y', '-i', out, '-af', 'loudnorm=I=-16:TP=-1.5:LRA=11,alimiter=limit=0.95', '-b:a', '128k', boosted], capture=True, check=True)
+                    if (audio_levels(boosted).get('mean_db') or -120) > (mean_db if mean_db is not None else -120):
+                        os.replace(boosted, out)
+                        warn = 'Voice was too quiet and was remixed. Check the narration before publishing.'
+                except Exception as be:
+                    log('remix boost failed: ' + safe_msg(be))
+                sc['mix_warning'] = warn[:300]
             path = f"{cfg['userId']}/{cfg['projectId']}/animation/mix/scene_{i + 1}.mp3"
             storage_put(out, path, content_type='audio/mpeg')
             sc['mix_path'] = path
@@ -10788,6 +11131,34 @@ def _animation_mix_scenes(project):
         except Exception:
             pass
     return storyboard
+
+
+def _animation_translate_captions(storyboard, options):
+    """Translate caption text per scene when a caption language is chosen.
+    The narration (voice) is untouched; only the on-screen captions change.
+    Returns (storyboard, info)."""
+    options = options if isinstance(options, dict) else {}
+    raw = str(options.get('captionLanguage') or 'original').strip().lower()
+    if raw in ('', 'original', 'auto', 'same'):
+        return storyboard, None
+    target = normalize_lang_code(raw) or raw
+    source = normalize_lang_code(((storyboard.get('meta') or {}).get('language')) or options.get('language') or '') or ''
+    if target and source and target == source:
+        return storyboard, None
+    scenes = storyboard.get('scenes') if isinstance(storyboard.get('scenes'), list) else []
+    if not scenes:
+        return storyboard, None
+    segs = [{'s': 0, 'e': 0, 't': str(s.get('narration') or '')} for s in scenes]
+    translated = translate_segment_texts(segs, target)
+    changed = 0
+    for sc, original, text in zip(scenes, segs, translated):
+        t = str(text or '').strip()
+        if t and t != original['t']:
+            sc['caption_text'] = t
+            changed += 1
+    if changed == 0:
+        return storyboard, {'translated': False, 'warning': 'Caption translation failed; the original text is used.', 'language': language_label(source)}
+    return storyboard, {'translated': True, 'language': language_label(target), 'translatedFrom': language_label(source), 'scenes': changed}
 
 
 def animation_script_main():
@@ -10825,6 +11196,9 @@ def animation_script_main():
             'repaired': data.get('repaired') or [],
         },
     }
+    storyboard, caption_info = _animation_translate_captions(storyboard, options)
+    if caption_info:
+        storyboard.setdefault('meta', {})['captionTranslation'] = caption_info
     story_save_project({'storyboard': storyboard, 'status': 'storyboard_ready', 'title': storyboard['title'], 'error': None})
     patch('jobs', 'id=eq.' + cfg['jobId'], {'status': 'done', 'progress': 100, 'stage': 'Animation storyboard ready'})
     log('animation storyboard ready: scenes=' + str(len(plan['scenes'])))
@@ -10836,7 +11210,13 @@ def animation_voice_main():
     storyboard = _animation_generate_sfx(project)
     story_voice_main()
     project2 = story_get_project()
-    _animation_mix_scenes(project2)
+    mixed = _animation_mix_scenes(project2)
+    warns = [s.get('mix_warning') for s in (mixed.get('scenes') if isinstance(mixed, dict) else []) if isinstance(s, dict) and s.get('mix_warning')]
+    if warns:
+        try:
+            patch('projects', 'id=eq.' + cfg['projectId'], {'error': ' | '.join(warns)[:500]})
+        except Exception:
+            pass
     patch('jobs', 'id=eq.' + cfg['jobId'], {'status': 'done', 'progress': 100, 'stage': 'Animation voice and effects ready'})
     return storyboard
 
@@ -11419,6 +11799,39 @@ def clip_editor_render_main():
     saved_plan['rawTrim'] = {'start': cs, 'end': ce}
     patch('clips', 'id=eq.' + clip_id, {'plan': saved_plan})
 
+    # Caption translation happens per clip, on this clip's words only, keeping
+    # the exact word count/order/timing. On failure the original text is used
+    # and the warning is stored for the Activity tab.
+    caption_words = words
+    caption_info = None
+    target_caption = str(caption_language or 'original').strip().lower()
+    if target_caption not in ('', 'original', 'auto', 'same'):
+        translated, ok, warn = translate_words_to_language(words, caption_language, language)
+        if ok and translated is not words:
+            caption_words = translated
+            caption_info = {
+                'translated': True,
+                'code': normalize_lang_code(caption_language) or caption_language,
+                'language': language_label(caption_language),
+                'translatedFromCode': normalize_lang_code(language) or language,
+                'translatedFrom': language_label(language),
+                'words': len(translated),
+            }
+            log('captions translated to %s (%d words)' % (caption_info['language'], len(translated)))
+        else:
+            caption_info = {
+                'translated': False,
+                'code': normalize_lang_code(language) or language,
+                'language': language_label(language),
+                'warning': warn or 'Caption translation failed; kept the original text.',
+            }
+            log('CAPTION TRANSLATION WARNING: ' + (warn or 'failed'))
+        try:
+            existing_bd = clip.get('breakdown') if isinstance(clip.get('breakdown'), dict) else {}
+            patch('clips', 'id=eq.' + clip_id, {'breakdown': {**existing_bd, 'captions': caption_info}})
+        except Exception as e:
+            log('could not save caption info: ' + safe_msg(e))
+
     if engine == 'remotion':
         choice = {
             'template': options.get('template'),
@@ -11439,7 +11852,7 @@ def clip_editor_render_main():
             ai_query=str(cfg.get('aiQuery') or ''),
             fmt=fmt,
         )
-        props = build_remotion_clip_props(cs, ce, fmt, options, language, caption_language, words, words, source_file, choice, presenter=presenter_cfg)
+        props = build_remotion_clip_props(cs, ce, fmt, options, language, caption_language, caption_words, caption_words, source_file, choice, presenter=presenter_cfg)
         props['sourceUrl'] = 'source.mp4'
         props['hookText'] = title_text
         props['showHook'] = title.get('enabled') is not False and bool(title_text)
@@ -11466,7 +11879,7 @@ def clip_editor_render_main():
         subs_ok, _ = verify_subtitles()
     out = f'edited_clip_{clip_id}_{fmt.replace(":", "x")}.mp4'
     try:
-        render_clip(source_file, cs, ce, words, title_text, options, out, 0, subs_ok,
+        render_clip(source_file, cs, ce, caption_words, title_text, options, out, 0, subs_ok,
                     fmt=fmt, caption_words=words)
     except Exception as e:
         if not subs_ok:
@@ -11475,7 +11888,7 @@ def clip_editor_render_main():
         log(warn)
         try: os.remove(out)
         except Exception: pass
-        render_clip(source_file, cs, ce, words, title_text, options, out, 0, False,
+        render_clip(source_file, cs, ce, caption_words, title_text, options, out, 0, False,
                     fmt=fmt, caption_words=words)
     dur = get_duration(out) or (ce - cs)
     version = int(clip.get('render_version') or 1) + 1
@@ -11499,6 +11912,24 @@ def clip_editor_render_main():
 def main():
     job_type = cfg.get('jobType') or 'process_video'
     stage = str(cfg.get('stage') or '')
+    # Queue wait and sandbox start cost (for the timing report).
+    try:
+        rows = rest('jobs?id=eq.' + cfg['jobId'] + '&select=created_at&limit=1', 'GET')
+        created = rows[0].get('created_at') if isinstance(rows, list) and rows else None
+        if created:
+            ts = datetime.fromisoformat(str(created).replace('Z', '+00:00')).timestamp()
+            timing_record('queue_wait_ms', max(0, (PROCESS_START - ts) * 1000))
+    except Exception as e:
+        log('queue wait timing failed: ' + safe_msg(e))
+    try:
+        started = _num(cfg.get('sandboxStartedAt'), PROCESS_START)
+        timing_record('sandbox_start_ms', max(0, (PROCESS_START - started) * 1000))
+    except Exception:
+        pass
+    try:
+        timing_record('dependency_setup_ms', int(Path('setup_ms.txt').read_text().strip()))
+    except Exception:
+        pass
     # Any older running job for this project is stale (Retry/restart supersedes it).
     try:
         if cfg.get('jobId'):
@@ -11542,16 +11973,36 @@ def main():
     else:
         generate_main()
 
+def step_name_for_error():
+    stage = str(cfg.get('stage') or '').lower()
+    jt = str(cfg.get('jobType') or '').lower()
+    if 'fetch' in stage or jt == 'fetch':
+        return 'download'
+    if 'voice' in stage or 'voice' in jt:
+        return 'voice'
+    if 'image' in stage:
+        return 'AI'
+    if 'render' in stage or 'render' in jt:
+        return 'render'
+    if 'script' in stage:
+        return 'AI'
+    return 'process'
+
+
 def _fail_run(full):
     """Mark the job/project/clips failed so a crashed run never appears stuck."""
+    full = '[' + step_name_for_error() + '] ' + str(full or 'Unknown error')
     try:
-        patch('jobs', 'id=eq.' + cfg['jobId'], {'status': 'failed', 'error': full})
+        patch_retry('jobs', 'id=eq.' + cfg['jobId'], {'status': 'failed', 'error': full})
     except Exception:
         pass
-    try:
-        patch('projects', 'id=eq.' + cfg['projectId'], {'status': 'failed', 'error': full})
-    except Exception:
-        pass
+    # A project that already produced a successful output must never be left
+    # failed because of a later, non-critical error.
+    if project_has_successful_output():
+        warn = ('Finished with a warning (output saved): ' + full)[:2000]
+        patch_retry('projects', 'id=eq.' + cfg['projectId'], {'status': 'done', 'error': warn})
+    else:
+        patch_retry('projects', 'id=eq.' + cfg['projectId'], {'status': 'failed', 'error': full})
     # Never leave clips stuck in "rendering" after a failed run.
     try:
         patch(

@@ -5,6 +5,8 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { userClient, bearer } from '../../../lib/server';
 import { buildAnimationRenderSpec } from '../../../lib/animationRender.mjs';
+import { snapshotConfig } from '../../../lib/sandboxSnapshot.mjs';
+import { createSignedUploads } from '../../../lib/signedUploads.mjs';
 
 export const runtime = 'nodejs';
 export const maxDuration = 300;
@@ -210,6 +212,21 @@ async function startRemotionRender({ sb, token, user, projectId, jobId, project,
     }
 
     const cwd = process.cwd();
+    // Signed upload URLs are created now, while the user is authenticated, and
+    // stay valid for about 2 hours. The sandbox never relies on the user JWT.
+    const uploadStamp = Date.now();
+    const fmtKeyOf = (s) => String(s?.format || s?.props?.format || s?.props?.plan?.format || '9:16').replace(/:/g, 'x');
+    const expectedUploads = [];
+    if (kind === 'clips') {
+      for (const s of specs) if (s && s.clipId) expectedUploads.push(`${user.id}/${projectId}/clip_${s.clipId}_${fmtKeyOf(s)}.mp4`);
+    } else if (kind === 'story') {
+      expectedUploads.push(`${user.id}/${projectId}/${uploadStamp}_${String(jobId || 'job').slice(0, 8)}_${fmtKeyOf(specs[0])}.mp4`);
+    } else {
+      const dir = `${user.id}/${projectId}/animation`;
+      expectedUploads.push(`${dir}/${uploadStamp}_${String(jobId || 'job').slice(0, 8)}_${fmtKeyOf(specs[0])}.mp4`);
+      expectedUploads.push(`${dir}/thumb_${uploadStamp}.jpg`);
+    }
+    const signedUploads = await createSignedUploads(sb, 'clips', expectedUploads);
     const renderJob = {
       supabaseUrl: process.env.NEXT_PUBLIC_SUPABASE_URL,
       supabaseKey: process.env.NEXT_PUBLIC_SUPABASE_PUBLISHABLE_KEY || '',
@@ -229,6 +246,9 @@ async function startRemotionRender({ sb, token, user, projectId, jobId, project,
       outputLimitBytes: 48 * 1024 * 1024,
       outputTargetBytes: 46 * 1024 * 1024,
       estimateSeconds: Number(rr.estimateSeconds) || 0,
+      vcpus: 4,
+      uploadStamp,
+      signedUploads,
       existingError,
       noFallback: kind === 'animation',
       animationOutputDir: kind === 'animation' ? `${user.id}/${projectId}/animation` : '',
@@ -390,7 +410,14 @@ export async function POST(req) {
 
   async function fail(message, status = 400) {
     if (jobId) await sb.from('jobs').update({ status: 'failed', error: message }).eq('id', jobId);
-    await sb.from('projects').update({ status: 'failed', error: message }).eq('id', projectId);
+    // Never turn a project that already has a successful output into a failure.
+    let hasOutput = false;
+    try {
+      const { data: ready } = await sb.from('clips').select('id').eq('project_id', projectId).eq('status', 'ready').limit(1);
+      hasOutput = !!(ready && ready.length);
+    } catch { /* best effort */ }
+    if (hasOutput) await sb.from('projects').update({ status: 'done', error: message }).eq('id', projectId);
+    else await sb.from('projects').update({ status: 'failed', error: message }).eq('id', projectId);
     return Response.json({ error: message }, { status });
   }
 
@@ -537,7 +564,11 @@ export async function POST(req) {
     if (!fontFiles.length) {
       console.warn('[start] No caption font files found in pipeline/fonts - captions will be disabled');
     }
-    const snapshotId = (process.env.SANDBOX_SNAPSHOT_ID || '').trim();
+    const snap = snapshotConfig();
+    const snapshotId = snap.valid ? snap.id : '';
+    if (snap.id && !snap.valid) {
+      console.log('[start] ignoring stale worker snapshot', JSON.stringify({ configured: snap.version, current: snap.current }));
+    }
     const resumeSnapshotId = (requestedStage === 'fetch' && options?.fetchState?.snapshotId) ? String(options.fetchState.snapshotId) : '';
     const makeSandboxConfig = (resumeId) => {
       const c = {
@@ -576,6 +607,25 @@ export async function POST(req) {
     }
     const createdAt = sandbox.createdAt ? new Date(sandbox.createdAt).getTime() : Date.now();
     const sandboxStartedAt = Date.now();
+    // Pre-sign upload URLs for deterministic outputs so the Python worker can
+    // upload without the user JWT. Unknown paths still fall back to the JWT.
+    const signedPaths = [];
+    try {
+      const fmtKeys = (Array.isArray(project.output_formats) && project.output_formats.length ? project.output_formats : ['9:16']).map((f) => String(f).replace(/:/g, 'x'));
+      const { data: projectClips } = await sb.from('clips').select('id').eq('project_id', projectId).limit(50);
+      for (const c of (projectClips || [])) {
+        if (!c?.id) continue;
+        for (const fk of fmtKeys) signedPaths.push(`${user.id}/${projectId}/clip_${c.id}_${fk}.mp4`);
+        signedPaths.push(`${user.id}/${projectId}/thumb_${c.id}.jpg`);
+        signedPaths.push(`${user.id}/${projectId}/raw/clip_${c.id}.mp4`);
+      }
+      const scenes = Array.isArray(project.storyboard?.scenes) ? project.storyboard.scenes : [];
+      for (let i = 1; i <= Math.min(20, scenes.length); i++) signedPaths.push(`${user.id}/${projectId}/animation/mix/scene_${i}.mp3`);
+    } catch (signErr) {
+      console.log('[start] signed upload preparation skipped', JSON.stringify({ error: signErr?.message || String(signErr) }));
+    }
+    const signedUploads = signedPaths.length ? await createSignedUploads(sb, 'clips', signedPaths) : {};
+    console.log('[start] signed uploads ready', JSON.stringify({ count: Object.keys(signedUploads).length }));
     console.log('[start] sandbox created', JSON.stringify({
       sandboxId: sandbox.sandboxId,
       requestedTimeoutMs: sandboxConfig.timeout,
@@ -630,6 +680,7 @@ export async function POST(req) {
       force: force === true,
       aiQuery: project.ai_query || '',
       outputFormats: Array.isArray(project.output_formats) && project.output_formats.length ? project.output_formats : ['9:16'],
+      signedUploads,
     };
 
     await sandbox.writeFiles([
@@ -658,7 +709,10 @@ export async function POST(req) {
       'set -e',
       'export PYTHONUNBUFFERED=1',
       'python3 -c "import sys; assert sys.version_info >= (3, 10), \\"Sandbox Python 3.10+ required\\""',
+      'SETUP_START=$(date +%s)',
       (usedResumeSnapshotId || snapshotId) ? 'echo "using snapshot"; python3 -m pip install -q fonttools Pillow >>/tmp/pip.log 2>&1' : 'python3 -m pip install --upgrade pip >/tmp/pip.log 2>&1 && python3 -m pip install -r requirements.txt >>/tmp/pip.log 2>&1',
+      'SETUP_END=$(date +%s)',
+      'echo $(( (SETUP_END-SETUP_START)*1000 )) > setup_ms.txt',
       "python3 - <<'PY'",
       "import imageio_ffmpeg, json, os",
       "p=imageio_ffmpeg.get_ffmpeg_exe()",

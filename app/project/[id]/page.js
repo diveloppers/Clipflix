@@ -226,6 +226,10 @@ export default function ProjectPage() {
   const voicesFetchedRef = useRef(false);
   const hydratedProjectIdRef = useRef(null);
   const autoStartedRef = useRef('');
+  // Slow-changing data is cached so a 15s poll or a Realtime event does not
+  // refetch the transcript, AI logs and settings every time.
+  const auxCacheRef = useRef({transcript: null, transcriptAt: 0, logs: null, logsAt: 0, settings: null, settingsAt: 0});
+  const runningRef = useRef(false);
   const [dubTestMode, setDubTestMode] = useState(true);
   const [dubLangs, setDubLangs] = useState(['es']);
   const [dubVoices, setDubVoices] = useState({});
@@ -255,25 +259,34 @@ export default function ProjectPage() {
       setLoading(false);
       return;
     }
-    // Load transcript separately (avoid huge words payload; handle object/array shape)
-    let transcript = null;
-    try {
-      const { data: t } = await supabase
-        .from('transcripts')
-        .select('id,project_id,language,segments,full_text,created_at')
-        .eq('project_id', id)
-        .maybeSingle();
-      transcript = t || null;
-    } catch {
-      transcript = null;
+    // Load transcript separately (avoid huge words payload; handle object/array shape).
+    // Cached for 60 seconds so refreshes do not refetch it every time.
+    const aux = auxCacheRef.current;
+    const nowMs = Date.now();
+    const AUX_TTL = 60 * 1000;
+    if (!aux.transcript || nowMs - aux.transcriptAt > AUX_TTL) {
+      try {
+        const { data: t } = await supabase
+          .from('transcripts')
+          .select('id,project_id,language,segments,full_text,created_at')
+          .eq('project_id', id)
+          .maybeSingle();
+        aux.transcript = t || null;
+        aux.transcriptAt = nowMs;
+      } catch { /* keep the cached transcript */ }
     }
+    const transcript = aux.transcript;
     try {
-      const now = new Date();
-      const monthStart = new Date(Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), 1)).toISOString();
+      if (!aux.logs || nowMs - aux.logsAt > AUX_TTL) {
+        const now = new Date();
+        const monthStart = new Date(Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), 1)).toISOString();
+        const { data: logs } = await supabase.from('ai_logs').select('model,prompt_tokens,input_tokens,created_at').gte('created_at', monthStart);
+        aux.logs = logs || [];
+        aux.logsAt = nowMs;
+      }
       const dayStart = new Date(); dayStart.setUTCHours(0, 0, 0, 0);
-      const { data: logs } = await supabase.from('ai_logs').select('model,prompt_tokens,input_tokens,created_at').gte('created_at', monthStart);
       let cfToday = 0; let voiceMonth = 0;
-      for (const row of (logs || [])) {
+      for (const row of (aux.logs || [])) {
         const model = String(row.model || '');
         const val = Number(row.input_tokens != null ? row.input_tokens : row.prompt_tokens) || 0;
         if (STORY_CF_MODELS.includes(model) && new Date(row.created_at) >= dayStart) cfToday += val;
@@ -287,8 +300,12 @@ export default function ProjectPage() {
       const { data: { user } } = await supabase.auth.getUser();
       let account = {};
       if (user) {
-        const { data: st } = await supabase.from('settings').select('overlay_defaults').eq('user_id', user.id).maybeSingle();
-        if (st && st.overlay_defaults && typeof st.overlay_defaults === 'object') account = st.overlay_defaults;
+        if (!aux.settings || nowMs - aux.settingsAt > 5 * 60 * 1000) {
+          const { data: st } = await supabase.from('settings').select('overlay_defaults').eq('user_id', user.id).maybeSingle();
+          aux.settings = st || {};
+          aux.settingsAt = nowMs;
+        }
+        if (aux.settings && aux.settings.overlay_defaults && typeof aux.settings.overlay_defaults === 'object') account = aux.settings.overlay_defaults;
       }
       setAccountOverlay(account);
       const rawOverrides = data?.options?.overlayDefaults;
@@ -449,15 +466,25 @@ export default function ProjectPage() {
   }, [genVoiceover.enabled, genOutputType, storyVoiceEnabled, loadVoices]);
 
   useEffect(() => {
+    const onEvent = () => { if (!document.hidden) load(); };
+    const onTranscript = () => { auxCacheRef.current.transcriptAt = 0; if (!document.hidden) load(); };
     const ch = supabase
       .channel('project-' + id)
-      .on('postgres_changes', { event: '*', schema: 'public', table: 'jobs', filter: `project_id=eq.${id}` }, load)
-      .on('postgres_changes', { event: '*', schema: 'public', table: 'projects', filter: `id=eq.${id}` }, load)
-      .on('postgres_changes', { event: '*', schema: 'public', table: 'clips', filter: `project_id=eq.${id}` }, load)
-      .on('postgres_changes', { event: '*', schema: 'public', table: 'transcripts', filter: `project_id=eq.${id}` }, load)
+      .on('postgres_changes', { event: '*', schema: 'public', table: 'jobs', filter: `project_id=eq.${id}` }, onEvent)
+      .on('postgres_changes', { event: '*', schema: 'public', table: 'projects', filter: `id=eq.${id}` }, onEvent)
+      .on('postgres_changes', { event: '*', schema: 'public', table: 'clips', filter: `project_id=eq.${id}` }, onEvent)
+      .on('postgres_changes', { event: '*', schema: 'public', table: 'transcripts', filter: `project_id=eq.${id}` }, onTranscript)
       .subscribe();
-    const t = setInterval(load, 10000);
-    return () => { supabase.removeChannel(ch); clearInterval(t); };
+    // Realtime is the main path. Keep only one 15 second fallback poll while a
+    // job is running, and never poll while the tab is hidden.
+    const tick = () => {
+      if (document.hidden || !runningRef.current) return;
+      load();
+    };
+    const t = setInterval(tick, 15000);
+    const onVisible = () => { if (!document.hidden) load(); };
+    document.addEventListener('visibilitychange', onVisible);
+    return () => { supabase.removeChannel(ch); clearInterval(t); document.removeEventListener('visibilitychange', onVisible); };
   }, [id, load]);
 
   async function startStage(stage, extra = {}) {
@@ -844,6 +871,8 @@ export default function ProjectPage() {
   }
 
   const job = project ? [...(project.jobs || [])].sort((a,b)=> (a.created_at < b.created_at ? 1 : -1))[0] : null;
+  runningRef.current = !!(job && (job.status === 'queued' || job.status === 'running'))
+    || ['queued','fetching','downloading','transcribing','analyzing','rendering','scripting','imaging','voicing'].includes(String(project?.status || ''));
   const clips = project ? [...(project.clips || [])].sort((a,b)=> (b.score || 0) - (a.score || 0)) : [];
   const transcript = project ? (project.transcript || (Array.isArray(project.transcripts) ? project.transcripts[0] : (project.transcripts && project.transcripts.id ? project.transcripts : null))) : null;
   const readyClips = clips.filter((c) => c.status === 'ready').length;
@@ -865,8 +894,11 @@ export default function ProjectPage() {
   const voiceEstimateChars = voiceScenes.length
     ? estimateVoiceChars({scenes: voiceScenes})
     : Math.round((clips || []).reduce((n, c) => n + Math.max(0, (Number(c.end_seconds) || 0) - (Number(c.start_seconds) || 0)) * 12, 0));
-  const voiceHasAudio = voiceScenes.some((s) => s && (s.audio_path || s.mix_path));
-  const voiceStatus = voiceLastError ? 'failed' : (voiceCfg.enabled && (voiceHasAudio || voiceName || voiceCharsUsed) ? 'voiced' : 'none');
+  const voiceHasAudio = voiceScenes.some((s) => s && (s.audio_path || s.mix_path || (Array.isArray(s.word_timings) && s.word_timings.length > 0)));
+  // The card reflects what actually exists (audio files and the render result),
+  // never a stored "enabled" flag.
+  const voiceRenderedClip = (clips || []).find((c) => c && c.breakdown && c.breakdown.hasAudio === true);
+  const voiceStatus = voiceLastError ? 'failed' : ((voiceHasAudio || voiceRenderedClip) ? 'voiced' : 'none');
   const clipLenSecMap = { '15-30': 22.5, '30-60': 45, '60-90': 75, '90-180': 135 };
   const storyLenSec = Number(storyLength) || 60;
   const clipsAnimatedAvailable = genOutputType !== 'long_cut' && genOutputType !== 'dub' && !genVoiceover.enabled;
@@ -1564,7 +1596,7 @@ export default function ProjectPage() {
             {tab === 'dubs' && <DubsTab dubEntries={dubEntries} project={project} onToast={showToast} onDeleteLang={(lang) => setConfirmAction({ type: 'delete_dub', lang })} />}
             {tab === 'transcript' && <TranscriptTab transcript={transcript} project={project} />}
             {tab === 'insights' && <InsightsTab project={project} />}
-            {tab === 'activity' && <ActivityTab project={project} job={job} />}
+            {tab === 'activity' && <ActivityTab project={project} job={job} disabled={busy} onRetryStep={startStage} />}
 
             <AddVoiceSheet
               open={!!voiceSheetFor}
@@ -2094,6 +2126,13 @@ function ClipItem({ c, onToast, onRerender, onEdit, busy, onAddVoice }) {
               if (hasAudio === false) return <span className='pill' style={{ padding: '3px 9px', fontSize: 11, fontWeight: 800, color: '#fca5a5' }}>No sound</span>;
               return null;
             })()}
+            {(() => {
+              const cap = c.breakdown && typeof c.breakdown === 'object' ? c.breakdown.captions : null;
+              if (!cap) return null;
+              if (cap.translated) return <span className='pill' style={{ padding: '3px 9px', fontSize: 11, fontWeight: 800, color: '#93c5fd' }}>Captions: {cap.language || cap.code}{cap.translatedFrom ? ` (translated from ${cap.translatedFrom})` : ''}</span>;
+              if (cap.warning) return <span className='pill' style={{ padding: '3px 9px', fontSize: 11, fontWeight: 800, color: '#f6c36a' }}>Captions kept original: translation failed</span>;
+              return null;
+            })()}
           </div>
           <div className='muted'>{fmtClock(c.start_seconds)} - {fmtClock(c.end_seconds)} ({dur}s) · {c.status}{resolution ? ` · ${resolution}` : ''}{size ? ` · ${size}` : ''}</div>
         </div>
@@ -2150,6 +2189,11 @@ function ClipItem({ c, onToast, onRerender, onEdit, busy, onAddVoice }) {
         )}
         {onEdit && c.kind !== 'story' && (
           <button className='btn ghost small' onClick={() => onEdit(c)}>Edit</button>
+        )}
+        {c.status === 'upload_failed' && canRerender && (
+          <button className='btn small' onClick={doRerender} disabled={rerendering || busy}>
+            {rerendering ? 'Retrying upload...' : 'Retry upload'}
+          </button>
         )}
         {canRerender && (
           <button
@@ -2779,13 +2823,26 @@ function fmtMs(ms) {
   return `${(n/60000).toFixed(1)} min`;
 }
 
-function ActivityTab({ project, job }) {
+function retryStageForError(error, project) {
+  const e = String(error || '').toLowerCase();
+  const type = project?.options?.outputType;
+  if (/download|fetch|source/.test(e)) return 'fetch';
+  if (/voice|elevenlabs|tts/.test(e)) return type === 'animation' ? 'animation_voice' : (type === 'story' ? 'story_voice' : 'generate');
+  if (/render/.test(e)) return type === 'animation' ? 'render_animation' : (type === 'story' ? 'story_render' : 'generate');
+  if (/upload|storage/.test(e)) return type === 'animation' ? 'render_animation' : (type === 'story' ? 'story_render' : 'generate');
+  if (/transcri|ai|llm|model|json/.test(e)) return 'generate';
+  return null;
+}
+
+function ActivityTab({ project, job, disabled, onRetryStep }) {
   const logs = Array.isArray(project?.ai_logs) ? [...project.ai_logs].sort((a,b) => String(a.created_at || '').localeCompare(String(b.created_at || ''))) : [];
   const clips = Array.isArray(project?.clips) ? project.clips : [];
   const failedClips = clips.filter((c) => c.status === 'failed' && c.error);
   const activityError = project?.error || job?.error || (failedClips[0] && failedClips[0].error) || '';
   const hasError = !!activityError;
+  const retryStage = retryStageForError(activityError, project);
   const timings = job?.timings || {};
+  const animCaption = project?.storyboard?.meta?.captionTranslation;
 
   return (
     <div className='card'>
@@ -2839,15 +2896,32 @@ function ActivityTab({ project, job }) {
         </div>
       </div>
 
-      {(timings && (timings.download_ms || timings.transcription_ms || timings.ai_ms || timings.fetch_download_ms || (timings.renders && timings.renders.length))) && (
+      {(timings && (timings.download_ms || timings.transcription_ms || timings.ai_ms || timings.fetch_download_ms || timings.queue_wait_ms || timings.sandbox_start_ms || timings.audio_extract_ms || timings.upload_ms || (timings.renders && timings.renders.length) || (timings.ai_calls && timings.ai_calls.length) || (timings.groq_chunks && timings.groq_chunks.length))) && (
         <div style={{ marginTop: 16, padding: 12, background: '#111114', border: '1px solid #2a2a2f', borderRadius: 10 }}>
           <h4 style={{ margin: '0 0 10px', fontSize: 14 }}>Timings</h4>
           <div style={{ fontSize: 13, lineHeight: 1.8 }}>
+            {typeof timings.queue_wait_ms === 'number' && <div>Queue wait: <b>{fmtMs(timings.queue_wait_ms)}</b></div>}
+            {typeof timings.sandbox_start_ms === 'number' && <div>Sandbox start: <b>{fmtMs(timings.sandbox_start_ms)}</b></div>}
+            {typeof timings.dependency_setup_ms === 'number' && <div>Dependency setup: <b>{fmtMs(timings.dependency_setup_ms)}</b></div>}
             {typeof timings.download_ms === 'number' && <div>Download (source): <b>{fmtMs(timings.download_ms)}</b></div>}
             {typeof timings.fetch_download_ms === 'number' && <div>Fetch download (YouTube/URL): <b>{fmtMs(timings.fetch_download_ms)}</b></div>}
             {typeof timings.fetch_upload_ms === 'number' && <div>Fetch upload (to storage): <b>{fmtMs(timings.fetch_upload_ms)}</b></div>}
+            {typeof timings.audio_extract_ms === 'number' && <div>Audio extract: <b>{fmtMs(timings.audio_extract_ms)}</b></div>}
             {typeof timings.transcription_ms === 'number' && <div>Transcription: <b>{fmtMs(timings.transcription_ms)}{timings.transcription_reused ? ' (reused)' : ''}</b></div>}
             {typeof timings.ai_ms === 'number' && <div>AI (insights + selection + post copy): <b>{fmtMs(timings.ai_ms)}</b></div>}
+            {typeof timings.upload_ms === 'number' && <div>Uploads (total): <b>{fmtMs(timings.upload_ms)}</b></div>}
+            {Array.isArray(timings.groq_chunks) && timings.groq_chunks.length > 0 && (
+              <div style={{ marginTop: 8 }}>
+                <div style={{ fontWeight: 700, marginBottom: 4 }}>Groq chunks</div>
+                {timings.groq_chunks.map((r, idx) => <div key={idx} className='tiny' style={{ paddingLeft: 8 }}>Chunk {r.part}/{r.parts}: {fmtMs(r.ms)}</div>)}
+              </div>
+            )}
+            {Array.isArray(timings.ai_calls) && timings.ai_calls.length > 0 && (
+              <div style={{ marginTop: 8 }}>
+                <div style={{ fontWeight: 700, marginBottom: 4 }}>AI calls</div>
+                {timings.ai_calls.map((r, idx) => <div key={idx} className='tiny' style={{ paddingLeft: 8 }}>{r.tag || 'llm'} {r.model ? `(${r.model})` : ''}: {fmtMs(r.ms)}{r.ok === false ? ' · failed' : ''}</div>)}
+              </div>
+            )}
             {Array.isArray(timings.renders) && timings.renders.length > 0 && (
               <div style={{ marginTop: 8 }}>
                 <div style={{ fontWeight: 700, marginBottom: 4 }}>Renders per clip</div>
@@ -2867,6 +2941,11 @@ function ActivityTab({ project, job }) {
           <h4 style={{ margin: '0 0 8px', fontSize: 14 }}>Error details</h4>
           <div className='err' style={{ padding: 12, background: '#1a1010', borderRadius: 10, border: '1px solid #3a1a1a' }}>
             <div>{String(activityError).split(' | detail:')[0]}</div>
+            {retryStage && onRetryStep && (
+              <button className='btn small' style={{ marginTop: 8 }} disabled={disabled} onClick={() => onRetryStep(retryStage)}>
+                Retry this step ({retryStage.replace(/_/g, ' ')})
+              </button>
+            )}
             {String(activityError).includes(' | detail:') && (
               <details style={{ marginTop: 6 }}>
                 <summary style={{ cursor: 'pointer' }}>Details</summary>
@@ -2889,6 +2968,37 @@ function ActivityTab({ project, job }) {
                 <div className='tiny' style={{ marginTop: 4, whiteSpace: 'pre-wrap', wordBreak: 'break-word' }}>{String(c.error)}</div>
               </div>
             ))}
+          </div>
+        </div>
+      )}
+
+      {(clips.filter((c) => c && c.breakdown && c.breakdown.captions).length > 0 || animCaption) && (
+        <div style={{ marginTop: 16 }}>
+          <h4 style={{ margin: '0 0 8px', fontSize: 14 }}>Caption translation</h4>
+          <div style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
+            {animCaption && (
+              <div style={{ padding: 10, background: animCaption.translated ? '#101a14' : '#1a1010', borderRadius: 8, border: '1px solid ' + (animCaption.translated ? '#1d3a2a' : '#3a1a1a') }}>
+                <div style={{ fontSize: 12, fontWeight: 700 }}>Animation captions</div>
+                <div className='tiny' style={{ marginTop: 4 }}>
+                  {animCaption.translated
+                    ? `Captions: ${animCaption.language}${animCaption.translatedFrom ? ` (translated from ${animCaption.translatedFrom})` : ''} · ${animCaption.scenes || 0} scenes`
+                    : String(animCaption.warning || 'Caption translation failed; the original text was kept.')}
+                </div>
+              </div>
+            )}
+            {clips.filter((c) => c && c.breakdown && c.breakdown.captions).slice(-10).map((c) => {
+              const cap = c.breakdown.captions;
+              return (
+                <div key={c.id} style={{ padding: 10, background: cap.translated ? '#101a14' : '#1a1010', borderRadius: 8, border: '1px solid ' + (cap.translated ? '#1d3a2a' : '#3a1a1a') }}>
+                  <div style={{ fontSize: 12, fontWeight: 700 }}>{c.title || 'Untitled clip'}</div>
+                  <div className='tiny' style={{ marginTop: 4 }}>
+                    {cap.translated
+                      ? `Captions: ${cap.language || cap.code}${cap.translatedFrom ? ` (translated from ${cap.translatedFrom})` : ''}`
+                      : String(cap.warning || 'Caption translation failed; the original text was kept.')}
+                  </div>
+                </div>
+              );
+            })}
           </div>
         </div>
       )}

@@ -365,10 +365,19 @@ export default function ClipEditor({ projectId, clip, onClose, onChanged }) {
     if (!plan) return;
     setBusy('translate'); setError(''); setMsg('');
     try {
-      const j = await api('/api/clip/editor/translate', {projectId, clipId, language: translateLang, words: plan.words});
-      setPlan((prev) => prev ? {...prev, words: j.words, captions: {...prev.captions, language: translateLang}} : prev);
+      // Re-translate always starts from the original words, never from an
+      // already translated text (which would translate twice).
+      const originalWords = plan.translationOriginalWords || plan.words;
+      const j = await api('/api/clip/editor/translate', {projectId, clipId, language: translateLang, words: originalWords});
+      setPlan((prev) => prev ? {
+        ...prev,
+        words: j.words,
+        translationOriginalWords: originalWords,
+        captions: {...prev.captions, language: translateLang, translatedFrom: prev.translationOriginalWords ? prev.captions.translatedFrom : prev.captions.language},
+      } : prev);
       setMsg('Captions translated. Word timing and line breaks were preserved.');
     } catch (e) {
+      // Keep the original text when translation fails.
       setError(e.message || String(e));
     } finally {
       setBusy('');
@@ -536,6 +545,11 @@ export default function ClipEditor({ projectId, clip, onClose, onChanged }) {
                 {TRANSLATE_LANGUAGES.map(([id, label]) => <option key={id} value={id}>{label}</option>)}
               </select>
               <button className='btn ghost small' onClick={translate} disabled={!!busy || !plan.words.length}>Translate captions</button>
+              {plan.translationOriginalWords ? <button className='btn ghost small' onClick={translate} disabled={!!busy}>Re-translate</button> : null}
+            </div>
+            <div className='tiny' style={{ marginTop: 6 }}>
+              Captions: {TRANSLATE_LANGUAGES.find(([id]) => id === String(plan.captions.language))?.[1] || plan.captions.language || 'original'}
+              {plan.translationOriginalWords ? ` (translated from ${TRANSLATE_LANGUAGES.find(([id]) => id === String(plan.captions.translatedFrom))?.[1] || plan.captions.translatedFrom || 'original'})` : ''}
             </div>
           </div>
 

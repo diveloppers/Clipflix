@@ -107,8 +107,22 @@ Next.js 15 (App Router), Supabase (Postgres, Auth, Realtime, Storage), Vercel Sa
    - `YT_COOKIES` (optional, Netscape cookies.txt content for YouTube downloads)
    - `YTDLP_PROXY` (optional, proxy URL for YouTube downloads)
    - `SANDBOX_SNAPSHOT_ID` (optional, reuse a prebuilt Vercel Sandbox snapshot for faster starts)
+   - `SANDBOX_SNAPSHOT_VERSION` (optional, the dependency version hash printed by Account → Prepare fast worker; a mismatched snapshot is ignored)
 6. Deploy: push to GitHub and import the repo in Vercel, or run `vercel --prod`.
 7. Open the app and sign up.
+
+## Reliability, speed and quality
+
+- **Statuses:** `lib/statuses.mjs` (mirrored by `pipeline/statuses.py` and the inline constants in `pipeline.py`) is the only source of project/job/clip statuses. `tools/test_status_constants.mjs` fails if code writes a status outside it. Migration `0013_relax_status_checks.sql` relaxes the database checks to a slug pattern.
+- **Final statuses never flip a finished project to failed:** final job/project writes retry 3 times with backoff, then warn. A project that already has a ready output ends as `done`.
+- **Storage deletes:** every path is normalised (no empty strings, leading slash, URL or wrong bucket), deletes run in batches of 50, a missing object counts as deleted, and a failed delete never blocks a run or a retry.
+- **Sandbox uploads:** `/api/start` creates Supabase signed upload URLs (about 2 hours) for the expected outputs while the user is signed in. The sandbox uploads with those URLs (4 attempts, exponential backoff) and verifies the object, so a render no longer dies when the user JWT expires after an hour.
+- **Per-step errors:** failure messages name the step (download, transcribe, AI, render, upload, voice) and the Activity tab offers a button to retry just that step.
+- **Timings:** every job writes stage timings to `jobs.timings` and Activity shows them. See `docs/speed-report.md`.
+- **Polling:** Realtime is the main path; only one 15 second fallback poll runs while a job is active, and nothing polls in a hidden tab. Storage usage is cached for 60 seconds and refreshed after uploads/deletes.
+- **Uploads from the phone:** source parts upload 3 at a time with resume, speed, time left and a slow-connection warning.
+- **Captions:** translation is per clip (only that clip's words, one batched call, timing kept, RTL safe). Clips show `Captions: English (translated from Arabic)` and Activity records each translation. A failed translation keeps the original text with a warning. In animations, captions are paged 2–4 words at a time and can be translated without changing the narration voice.
+- **Animation audio:** narration is normalised to about −16 LUFS, sound effects sit about 10 dB lower with ducking and a soft limiter, and the real level is checked with `ffmpeg volumedetect`. A missing or too-quiet voice shows “Voice missing or too quiet” in Activity and is remixed.
 
 ## Phone download helper (Termux, recommended for YouTube)
 

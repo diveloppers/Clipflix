@@ -39,6 +39,7 @@ export default function AnimationStudioCard({
   const [sfx, setSfx] = useState(true);
   const [captionStyle, setCaptionStyle] = useState('pop');
   const [captionSize, setCaptionSize] = useState('large');
+  const [captionLanguage, setCaptionLanguage] = useState('original');
   const [captionPosition, setCaptionPosition] = useState('lower');
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState('');
@@ -81,7 +82,7 @@ export default function AnimationStudioCard({
       const animation = {
         style, format, lengthSec: effLength, theme, accents: accents.slice(0, MAX_ACCENT_COLORS),
         language, sfx: !!sfx,
-        captions: {enabled: true, style: captionStyle, size: captionSize, position: captionPosition, font: normalizeCaptionFont('poppins')},
+        captions: {enabled: true, style: captionStyle, size: captionSize, position: captionPosition, language: captionLanguage, font: normalizeCaptionFont('poppins')},
         voice: {enabled: !!voiceEnabled, mode: 'auto', voiceId: '', voiceGender: 'all'},
         fromProjectId: inputMode === 'existing' ? fromProjectId : '',
         sourceText: inputMode === 'topic' ? topic.trim() : '',
@@ -90,6 +91,7 @@ export default function AnimationStudioCard({
         outputType: 'animation',
         animation,
         language: language || 'auto',
+        captionLanguage,
         captionSize, captionFont: normalizeCaptionFont('poppins'), captionStyle: 'bold',
         voiceover: {
           enabled: !!voiceEnabled, mode: 'auto',
@@ -231,6 +233,12 @@ export default function AnimationStudioCard({
           <div>
             <label style={{marginTop: 0}}>Caption position</label>
             <select value={captionPosition} onChange={(e) => setCaptionPosition(e.target.value)}>{CAPTION_POSITION_IDS.map((v) => <option key={v} value={v}>{v}</option>)}</select>
+          </div>
+          <div>
+            <label style={{marginTop: 0}}>Caption language</label>
+            <select value={captionLanguage} onChange={(e) => setCaptionLanguage(e.target.value)}>
+              {[['original', 'Same as narration'], ['en', 'English'], ['ar', 'Arabic'], ['es', 'Spanish'], ['fr', 'French'], ['de', 'German'], ['pt', 'Portuguese'], ['hi', 'Hindi'], ['ur', 'Urdu'], ['ja', 'Japanese'], ['ko', 'Korean'], ['zh', 'Chinese']].map(([id, label]) => <option key={id} value={id}>{label}</option>)}
+            </select>
           </div>
         </div>
 

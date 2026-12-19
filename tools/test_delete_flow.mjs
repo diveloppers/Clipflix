@@ -221,9 +221,9 @@ async function main() {
     for (const p of paths) client.buckets.clips.set(p, 1);
     const res = await removeWithRetry(client, 'clips', paths, { retryDelayMs: 0 });
     assert.deepEqual(res.failed, []);
-    assert.deepEqual(calls.remove.map((c) => c.paths.length), [100, 100, 5]);
+    assert.deepEqual(calls.remove.map((c) => c.paths.length), [50, 50, 50, 50, 5]);
     assert.equal(client.buckets.clips.size, 0);
-    console.log('PASS removeWithRetry splits batches of 100');
+    console.log('PASS removeWithRetry splits batches of 50');
   }
 
   console.log('ALL DELETE FLOW TESTS PASSED');
