@@ -164,6 +164,12 @@ def rest(path, method, body=None):
     return r.json()
 
 def patch(table, filt, body):
+    # jobs.progress is an integer column; callers sometimes pass 99.0.
+    if isinstance(body, dict) and 'progress' in body:
+        try:
+            body = {**body, 'progress': int(round(float(body['progress'])))}
+        except (TypeError, ValueError):
+            pass
     validate_status_body(table, body)
     # Final status writes retry 3 times with backoff, then warn and continue:
     # a finished run must never be turned into a failure by a transient error.

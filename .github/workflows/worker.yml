@@ -61,6 +61,11 @@ jobs:
           curl -fsSL "$CONFIG_URL" -o work/job.json
           python3 -c "import json;json.load(open('work/job.json'));print('job.json ok')"
 
+      - name: Install ffmpeg (ffprobe)
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y ffmpeg
+
       - name: Install pipeline dependencies
         run: |
           python3 -m pip install --upgrade pip
@@ -78,7 +83,7 @@ jobs:
         run: |
           cd work
           python3 - <<'PY'
-          import json, os
+          import json, os, shutil
           from pathlib import Path
           import imageio_ffmpeg
 
@@ -88,7 +93,7 @@ jobs:
               cfg['serviceKey'] = service_key
           ffmpeg = imageio_ffmpeg.get_ffmpeg_exe()
           cfg['ffmpegPath'] = ffmpeg
-          ffprobe = ffmpeg.replace('ffmpeg', 'ffprobe')
+          ffprobe = shutil.which('ffprobe') or ffmpeg.replace('ffmpeg', 'ffprobe')
           cfg['ffprobePath'] = ffprobe if os.path.exists(ffprobe) else 'ffprobe'
           Path('job.json').write_text(json.dumps(cfg))
           print('job.json prepared; service key:', bool(service_key))
@@ -122,6 +127,11 @@ jobs:
         with:
           node-version: '22'
           cache: 'npm'
+
+      # The npm bundled with Node 22 rejects this lockfile's optional peer
+      # dependencies (missing @swc/helpers). npm 12 installs it cleanly.
+      - name: Use npm 12
+        run: npm install -g npm@12
 
       - name: Install node dependencies
         run: npm ci
