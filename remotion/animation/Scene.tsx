@@ -10,6 +10,7 @@ import {Stickers} from './Stickers';
 import {Bubbles} from './Bubbles';
 import {Evidence} from './Evidence';
 import {ChapterCard, LowerThird} from './Chapters';
+import {Crowd} from './Crowd';
 import {wordIndexAt, resolveActionTime, activeAction} from '../../lib/animationPlan.mjs';
 import {mouthForChar} from '../../lib/rig.mjs';
 import {ANIMATION_THEMES, pickId, POSE_IDS, EMOTION_IDS} from './vocab.mjs';
@@ -150,6 +151,7 @@ export const AnimationScene: React.FC<AnimationSceneProps> = ({scene, index, dur
       <Camera move={scene.camera} progress={progress} frame={frame} focusX={characters[0]?.x || 0.5}>
         <div style={{position: 'absolute', inset: 0}}>
           <Background id={scene.background} p={progress} theme={theme} />
+          <Crowd crowd={scene.crowd} frame={frame} fps={fps} seed={scene.id || `s${index}`} theme={{ink: theme.ink, accent: theme.accent, muted: theme.muted}} />
           <HandDrawn items={scene.handDrawn} frame={frame} fps={fps} theme={{ink: theme.ink, accent: theme.accent}} showHand={scene.background === 'whiteboard'} />
           <OverviewShot overview={scene.overview} frame={frame} fps={fps} durationInFrames={durationInFrames} theme={{ink: theme.ink, accent: theme.accent, muted: theme.muted}} />
           <Callouts callouts={scene.callouts} theme={{ink: theme.ink, accent: theme.accent}} appear={Math.min(1, frame / Math.max(1, fps * 0.6))} />

@@ -9,6 +9,7 @@ import {Stickers} from './Stickers';
 import {Bubbles} from './Bubbles';
 import {Evidence} from './Evidence';
 import {ChapterCard, LowerThird} from './Chapters';
+import {Crowd} from './Crowd';
 import {POSES, EMOTIONS, PROPS, BACKGROUNDS, CHARACTERS, ANIMATION_THEMES, HAND_DRAWN_TYPES, OVERVIEW_TYPES, STICKERS, BUBBLE_TYPES, EVIDENCE_TYPES, CHAPTER_DESIGNS, CROWD_MOODS, MUSIC_MOODS} from './vocab.mjs';
 
 // Dev-only contact sheet. Every pose, emotion, prop, background and character
@@ -157,6 +158,12 @@ export const AnimationGallery: React.FC<{only?: string}> = ({only = 'all'}) => {
               <LowerThird lowerThird={{name: 'Ada Lovelace', place: 'London, England'}} frame={30} fps={30} theme={{ink: theme.ink, accent: '#ff6b6b', bg: theme.bg}} format="16:9" />
               <div style={{position: 'absolute', bottom: 4, left: 0, right: 0, textAlign: 'center', fontSize: 12, fontWeight: 700, color: '#333'}}>Lower third</div>
             </div>
+            {CROWD_MOODS.map((m: {id: string; label: string}, i: number) => (
+              <div key={m.id} style={{width: 260, height: 180, background: '#fff', border: '2px solid #e5e0d6', borderRadius: 10, overflow: 'hidden', position: 'relative'}}>
+                <Crowd crowd={{count: 12, mood: m.id, style: i % 2 ? 'cartoon' : 'stickman'}} frame={20 + i * 4} fps={30} seed={'gallery-' + m.id} theme={{ink: theme.ink, accent: '#ff6b6b', muted: theme.mute}} opacity={1} />
+                <div style={{position: 'absolute', bottom: 4, left: 0, right: 0, textAlign: 'center', fontSize: 12, fontWeight: 700, color: '#333'}}>Crowd · {m.label}</div>
+              </div>
+            ))}
           </div>
         </section>
       )}
