@@ -4,6 +4,7 @@ import {Rig, type MouthShape} from './Rig';
 import {Background, type BackgroundTheme} from './Backgrounds';
 import {Prop} from './Props';
 import {Callouts, Camera, Chart, KineticText, cameraProgress, transitionStyle} from './Effects';
+import {HandDrawn} from './HandDrawn';
 import {wordIndexAt, resolveActionTime, activeAction} from '../../lib/animationPlan.mjs';
 import {mouthForChar} from '../../lib/rig.mjs';
 import {ANIMATION_THEMES, pickId, POSE_IDS, EMOTION_IDS} from './vocab.mjs';
@@ -20,6 +21,16 @@ export type AnimationSceneData = {
   text: Array<{text: string; style: string; atWord: number}>;
   chart: {type: string; title: string; values: Array<{label: string; value: number}>} | null;
   callouts: Array<{type: string; x: number; y: number; label: string}>;
+  handDrawn?: Array<{type: string; text: string; x: number; y: number}>;
+  overview?: {type: string; region: string; title: string; events: Array<{label: string; at: number}>} | null;
+  stickers?: Array<{id: string; x: number; y: number; attachTo: string; at: number; duration: number}>;
+  bubbles?: Array<{type: string; character: string; text: string; style: string}>;
+  evidence?: Array<{type: string; title: string; lines: string[]}>;
+  chapter?: {number: number; title: string; subtitle: string; design: string; progress: boolean} | null;
+  lowerThird?: {name: string; place: string} | null;
+  crowd?: {count: number; mood: string; style: string} | null;
+  beats?: Array<{at: number; kind: string; value: string}>;
+  holdSeconds?: number;
   transition: string;
   sfx: string[];
   mood: string;
@@ -134,6 +145,7 @@ export const AnimationScene: React.FC<AnimationSceneProps> = ({scene, index, dur
       <Camera move={scene.camera} progress={progress} frame={frame} focusX={characters[0]?.x || 0.5}>
         <div style={{position: 'absolute', inset: 0}}>
           <Background id={scene.background} p={progress} theme={theme} />
+          <HandDrawn items={scene.handDrawn} frame={frame} fps={fps} theme={{ink: theme.ink, accent: theme.accent}} showHand={scene.background === 'whiteboard'} />
           <Callouts callouts={scene.callouts} theme={{ink: theme.ink, accent: theme.accent}} appear={Math.min(1, frame / Math.max(1, fps * 0.6))} />
           {characters.map((c, i) => (
             <div

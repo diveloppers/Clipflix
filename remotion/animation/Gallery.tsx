@@ -3,6 +3,7 @@ import {AbsoluteFill, useCurrentFrame} from 'remotion';
 import {Rig} from './Rig';
 import {Prop} from './Props';
 import {Background} from './Backgrounds';
+import {HandDrawn} from './HandDrawn';
 import {POSES, EMOTIONS, PROPS, BACKGROUNDS, CHARACTERS, ANIMATION_THEMES, HAND_DRAWN_TYPES, OVERVIEW_TYPES, STICKERS, BUBBLE_TYPES, EVIDENCE_TYPES, CHAPTER_DESIGNS, CROWD_MOODS, MUSIC_MOODS} from './vocab.mjs';
 
 // Dev-only contact sheet. Every pose, emotion, prop, background and character
@@ -87,6 +88,14 @@ export const AnimationGallery: React.FC<{only?: string}> = ({only = 'all'}) => {
               <div key={label} style={{background: '#fff', border: '2px solid #e5e0d6', borderRadius: 10, padding: '6px 10px', maxWidth: 320}}>
                 <div style={{fontSize: 13, fontWeight: 800, color: '#333'}}>{label} ({list.length})</div>
                 <div style={{fontSize: 11, color: '#666'}}>{list.map((x) => x.id).join(', ')}</div>
+              </div>
+            ))}
+          </div>
+          <div style={{display: 'flex', flexWrap: 'wrap', gap: 10, marginTop: 10}}>
+            {HAND_DRAWN_TYPES.map((h: {id: string; label: string}, i: number) => (
+              <div key={h.id} style={{width: 260, height: 180, background: '#fff', border: '2px solid #e5e0d6', borderRadius: 10, overflow: 'hidden', position: 'relative'}}>
+                <HandDrawn items={[{type: h.id, text: h.id === 'text' ? 'Handwriting' : '', x: 0.5, y: 0.55}]} frame={26 + i} fps={30} theme={{ink: theme.ink, accent: '#ff6b6b'}} showHand={i === 0} />
+                <div style={{position: 'absolute', bottom: 4, left: 0, right: 0, textAlign: 'center', fontSize: 12, fontWeight: 700, color: '#333'}}>{h.label}</div>
               </div>
             ))}
           </div>
