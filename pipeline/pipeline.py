@@ -12,6 +12,8 @@ import hashlib
 import base64
 import signal
 import threading
+import wave
+import random as _random
 from pathlib import Path
 from urllib.parse import quote, unquote
 
@@ -10479,6 +10481,234 @@ def story_render_main():
     return True
 
 
+# ---------------------------------------------------------------------------
+# Animation Studio
+#
+# The AI never writes or runs code: /api/animation/plan returns JSON that only
+# contains ids from the fixed vocabulary. SFX are synthesized here (original,
+# no downloaded audio) and the final video is rendered by Remotion.
+# ---------------------------------------------------------------------------
+
+ANIMATION_SFX_NAMES = ['pop', 'click', 'whoosh', 'ding', 'impact', 'success', 'error', 'typewriter', 'swoosh', 'rise', 'coin', 'boing']
+ANIMATION_SFX_SECONDS = {'pop': 0.14, 'click': 0.05, 'whoosh': 0.45, 'ding': 0.5, 'impact': 0.3, 'success': 0.65, 'error': 0.45, 'typewriter': 0.06, 'swoosh': 0.4, 'rise': 0.6, 'coin': 0.4, 'boing': 0.55}
+
+
+def _animation_safety_check(text):
+    """Mirror of lib/animationSafety.mjs. Refuses sexual content, graphic
+    violence, hate and harassment of real people."""
+    s = str(text or '')
+    checks = [
+        (r'\b(porn|porno|pornography|nsfw|nude|nudes|naked|sex|sexual|sexy|erotic|hentai|fetish|orgasm|masturbat\w*|blowjob|onlyfans|stripper)\b', 'This looks like sexual content. Animation Studio can only make explainer and story videos for a general audience.'),
+        (r'\b(gore|gory|dismember\w*|decapitat\w*|behead\w*|torture|tortur\w*|snuff|mutilat\w*|massacre|genocide|bloodbath|how to (kill|murder)|kill (him|her|them|people|someone))\b', 'This looks like graphic violence. Describe conflict or danger without gore, torture or extreme injury.'),
+        (r'\b(hate speech|racial slur|nazi|neo-?nazi|white power|ethnic cleansing|subhuman|inferior race|kill all (jews|muslims|blacks|whites|gays|women|men|immigrants))\b', 'This looks like hateful content. Animation Studio does not make content that attacks or demeans a group of people.'),
+        (r'\b(harass\w*|doxx\w*|doxing|stalk\w*|bully\w*|humiliate (him|her|them|this person)|expose (him|her|them)|revenge porn|leak (his|her|their) (nudes|photos|address|number))\b', 'This looks like harassment of a real person. Animation Studio only uses original characters.'),
+    ]
+    for pattern, msg in checks:
+        if re.search(pattern, s, re.IGNORECASE):
+            raise RuntimeError(msg)
+    return True
+
+
+def _animation_sfx_raw(name, t, dur, rnd):
+    env = max(0.0, 1.0 - t / max(0.001, dur)) ** 2
+    if name == 'pop':
+        f = 420 + 900 * (t / dur)
+        return math.sin(2 * math.pi * f * t) * env
+    if name == 'click':
+        return (1.0 if int(t * 9000) % 2 else -1.0) * env * 0.5
+    if name == 'whoosh':
+        return (rnd.random() * 2 - 1) * env * 0.6 * math.sin(math.pi * t / dur)
+    if name == 'ding':
+        return (math.sin(2 * math.pi * 880 * t) + 0.5 * math.sin(2 * math.pi * 1320 * t)) * env
+    if name == 'impact':
+        return (math.sin(2 * math.pi * (70 - 30 * t / dur) * t) + 0.4 * (rnd.random() * 2 - 1)) * env
+    if name == 'success':
+        notes = [523.25, 659.25, 783.99]
+        seg = t / max(0.001, dur / 3.0)
+        k = min(2, int(seg))
+        return math.sin(2 * math.pi * notes[k] * t) * max(0.0, 1.0 - (seg % 1)) * 0.8
+    if name == 'error':
+        f = 220 if t < dur / 2 else 160
+        return math.sin(2 * math.pi * f * t) * env
+    if name == 'typewriter':
+        return (1.0 if int(t * 12000) % 2 else -1.0) * env * 0.4
+    if name == 'swoosh':
+        return (rnd.random() * 2 - 1) * env * 0.5
+    if name == 'rise':
+        f = 180 + 900 * (t / dur)
+        return math.sin(2 * math.pi * f * t) * env
+    if name == 'coin':
+        f = 988 if t < 0.12 else 1319
+        return math.sin(2 * math.pi * f * t) * env
+    if name == 'boing':
+        f = 220 * math.exp(-3 * t) + 80 + 40 * math.sin(2 * math.pi * 18 * t)
+        return math.sin(2 * math.pi * f * t) * env
+    return 0.0
+
+
+def _animation_sfx_sample(name, t, dur, rnd):
+    """Bounded -1..1 sample so the WAV writer never clips unexpectedly."""
+    return max(-1.0, min(1.0, _animation_sfx_raw(name, t, dur, rnd)))
+
+
+def animation_sfx_wav(name, path):
+    """Write an original synthesized WAV. Deterministic, no downloaded audio."""
+    sr = 22050
+    dur = ANIMATION_SFX_SECONDS.get(name, 0.3)
+    n = max(1, int(sr * dur))
+    rnd = _random.Random('sfx:' + name)
+    frames = bytearray()
+    for i in range(n):
+        t = i / sr
+        v = max(-1.0, min(1.0, _animation_sfx_sample(name, t, dur, rnd)))
+        frames += struct.pack('<h', int(v * 22000))
+    with wave.open(path, 'wb') as w:
+        w.setnchannels(1)
+        w.setsampwidth(2)
+        w.setframerate(sr)
+        w.writeframes(bytes(frames))
+    return path
+
+
+def _animation_upload_sfx(name):
+    local = animation_sfx_wav(name, f'sfx_{name}.wav')
+    path = f"{cfg['userId']}/{cfg['projectId']}/animation/sfx/{name}.wav"
+    storage_put(local, path, content_type='audio/wav')
+    return path
+
+
+def _animation_generate_sfx(project):
+    options = project.get('options') if isinstance(project.get('options'), dict) else {}
+    animation = options.get('animation') if isinstance(options.get('animation'), dict) else {}
+    storyboard = project.get('storyboard') if isinstance(project.get('storyboard'), dict) else {}
+    scenes = storyboard.get('scenes') if isinstance(storyboard.get('scenes'), list) else []
+    if not animation.get('sfx', True) or not scenes:
+        return storyboard
+    for i, sc in enumerate(scenes):
+        if not isinstance(sc, dict):
+            continue
+        wanted = [s for s in (sc.get('sfx') or []) if s in ANIMATION_SFX_NAMES]
+        assets = {}
+        for name in wanted:
+            try:
+                assets[name] = _animation_upload_sfx(name)
+            except Exception as e:
+                log(f'animation sfx upload failed for {name}: ' + safe_msg(e))
+        sc['sfx_assets'] = assets
+        storyboard['scenes'] = scenes
+        try:
+            story_save_project({'storyboard': storyboard})
+        except Exception:
+            pass
+    return storyboard
+
+
+def _animation_mix_scenes(project):
+    """Mix narration + SFX with soft ducking. Best effort: on failure the
+    narration is kept and a warning is stored (never silently dropped)."""
+    options = project.get('options') if isinstance(project.get('options'), dict) else {}
+    animation = options.get('animation') if isinstance(options.get('animation'), dict) else {}
+    storyboard = project.get('storyboard') if isinstance(project.get('storyboard'), dict) else {}
+    scenes = storyboard.get('scenes') if isinstance(storyboard.get('scenes'), list) else []
+    if not animation.get('sfx', True):
+        return storyboard
+    for i, sc in enumerate(scenes):
+        if not isinstance(sc, dict) or not sc.get('audio_path'):
+            continue
+        assets = sc.get('sfx_assets') if isinstance(sc.get('sfx_assets'), dict) else {}
+        try:
+            voice = f'mix_voice_{i}.mp3'
+            storage_download(sc['audio_path'], voice)
+            inputs = ['-i', voice]
+            filters = []
+            for k, (_name, _path) in enumerate(assets.items()):
+                local = f'sfx_{_name}.wav'
+                animation_sfx_wav(_name, local)
+                inputs += ['-i', local]
+                delay = int((0.15 + k * 0.7) * 1000)
+                filters.append(f'[{k + 1}:a]volume=0.32,adelay={delay}|{delay}[s{k}]')
+            if not filters:
+                continue
+            mix_inputs = '[0:a]' + ''.join(f'[s{k}]' for k in range(len(filters)))
+            filters.append(f'{mix_inputs}amix=inputs={len(filters) + 1}:duration=first:dropout_transition=0[a]')
+            out = f'mix_scene_{i}.mp3'
+            run_cmd([ffmpeg_bin(), '-y', *inputs, '-filter_complex', ';'.join(filters), '-map', '[a]', '-b:a', '128k', out], capture=True, check=True)
+            path = f"{cfg['userId']}/{cfg['projectId']}/animation/mix/scene_{i + 1}.mp3"
+            storage_put(out, path, content_type='audio/mpeg')
+            sc['mix_path'] = path
+        except Exception as e:
+            msg = 'SFX mix skipped for scene ' + str(i + 1) + ': ' + safe_msg(e)
+            log(msg)
+            sc['mix_warning'] = msg[:300]
+        storyboard['scenes'] = scenes
+        try:
+            story_save_project({'storyboard': storyboard})
+        except Exception:
+            pass
+    return storyboard
+
+
+def animation_script_main():
+    project = story_get_project()
+    options = project.get('options') if isinstance(project.get('options'), dict) else {}
+    animation = options.get('animation') if isinstance(options.get('animation'), dict) else {}
+    text = str(animation.get('sourceText') or project.get('ai_query') or '')
+    if text:
+        _animation_safety_check(text)
+    story_step(10, 'Writing animation storyboard', 'scripting')
+    story_save_project({'status': 'scripting', 'error': None})
+    url = str(cfg.get('appUrl') or '').rstrip('/') + '/api/animation/plan'
+    r = requests.post(url, json={'projectId': cfg['projectId'], 'mode': 'full'}, headers={'Content-Type': 'application/json', 'Authorization': 'Bearer ' + cfg['jwt']}, timeout=280)
+    if not r.ok:
+        raise RuntimeError('Animation storyboard failed: ' + (r.text or '')[:400])
+    data = r.json() or {}
+    plan = data.get('plan') if isinstance(data.get('plan'), dict) else None
+    if not plan or not isinstance(plan.get('scenes'), list) or not plan['scenes']:
+        raise RuntimeError('Animation storyboard returned no scenes')
+    _animation_safety_check(' '.join(str(s.get('narration') or '') for s in plan['scenes']))
+    old = project.get('storyboard') if isinstance(project.get('storyboard'), dict) else {}
+    storyboard = {
+        **old,
+        'version': 1,
+        'mode': 'animation',
+        'title': str(plan.get('title') or project.get('title') or 'Animation')[:160],
+        'style_guide': plan.get('style_guide') if isinstance(plan.get('style_guide'), dict) else {},
+        'scenes': plan['scenes'],
+        'meta': {
+            'mode': 'animation',
+            'style': plan.get('style'),
+            'format': plan.get('format'),
+            'targetSeconds': plan.get('targetSeconds'),
+            'language': plan.get('language'),
+            'repaired': data.get('repaired') or [],
+        },
+    }
+    story_save_project({'storyboard': storyboard, 'status': 'storyboard_ready', 'title': storyboard['title'], 'error': None})
+    patch('jobs', 'id=eq.' + cfg['jobId'], {'status': 'done', 'progress': 100, 'stage': 'Animation storyboard ready'})
+    log('animation storyboard ready: scenes=' + str(len(plan['scenes'])))
+    return storyboard
+
+
+def animation_voice_main():
+    project = story_get_project()
+    storyboard = _animation_generate_sfx(project)
+    story_voice_main()
+    project2 = story_get_project()
+    _animation_mix_scenes(project2)
+    patch('jobs', 'id=eq.' + cfg['jobId'], {'status': 'done', 'progress': 100, 'stage': 'Animation voice and effects ready'})
+    return storyboard
+
+
+def animation_main():
+    stage = cfg.get('stage') or 'animation_script'
+    log('animation_main stage=' + str(stage))
+    if stage == 'animation_script':
+        return animation_script_main()
+    if stage in ('animation_voice', 'animation_voice_mix'):
+        return animation_voice_main()
+    raise RuntimeError('Unknown animation stage: ' + str(stage))
+
+
 def story_main():
     stage = cfg.get('stage') or 'story_script'
     log('story_main stage=' + str(stage))
@@ -11152,6 +11382,8 @@ def main():
         render_fallback_main()
     elif job_type == 'rerender_clip_remotion':
         rerender_remotion_main()
+    elif job_type == 'animation' or stage.startswith('animation_'):
+        animation_main()
     elif job_type == 'story' or stage.startswith('story_'):
         story_main()
     else:

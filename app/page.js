@@ -16,6 +16,7 @@ import { AppShell } from './components/AppShell';
 import { PageHeader, StatCard, SectionHead, DemoTag, ProgressBar } from './components/ui';
 import { ConfirmSheet } from './components/ConfirmSheet';
 import { StorageMeter } from './components/StorageMeter';
+import AnimationStudioCard from './components/AnimationStudio';
 
 function fmtDur(s) {
   const n = Math.max(0, Math.round(Number(s) || 0));
@@ -394,10 +395,21 @@ function Dashboard() {
   async function retryProject(p) {
     try {
       const lastJob = [...(p.jobs || [])].sort((a,b)=> (a.created_at < b.created_at ? 1 : -1))[0];
-      const isStory = p.source_type === 'idea' || p?.options?.outputType === 'story' || lastJob?.type === 'story';
+      const isAnimation = p?.options?.outputType === 'animation' || lastJob?.type === 'animation';
+      const isStory = !isAnimation && (p.source_type === 'idea' || p?.options?.outputType === 'story' || lastJob?.type === 'story');
       const hasSource = Array.isArray(p.source_parts) && p.source_parts.length > 0;
       let stage = (lastJob && lastJob.type === 'fetch') ? 'fetch' : (!hasSource ? 'fetch' : 'generate');
-      if (isStory) {
+      if (isAnimation) {
+        const jstage = String(lastJob?.stage || '').toLowerCase();
+        if (jstage.includes('render')) stage = 'render_animation';
+        else if (jstage.includes('voice') || jstage.includes('mix')) stage = 'animation_voice';
+        else if (p?.storyboard?.scenes?.length) stage = 'animation_voice';
+        else stage = 'animation_script';
+        if (stage === 'render_animation') {
+          const opts = { ...(p.options || {}), animationRender: { kind: 'animation' } };
+          await supabase.from('projects').update({ options: opts }).eq('id', p.id);
+        }
+      } else if (isStory) {
         const st = p.status;
         const jstage = String(lastJob?.stage || '').toLowerCase();
         const chs = p?.storyboard && Array.isArray(p.storyboard.chapters) ? p.storyboard.chapters : [];
@@ -407,11 +419,12 @@ function Dashboard() {
         else if (p?.storyboard && Array.isArray(p.storyboard.scenes) && p.storyboard.scenes.length) stage = 'story_images';
         else stage = 'story_script';
       }
-      const jobType = stage === 'fetch' ? 'fetch' : (String(stage).startsWith('story_') ? 'story' : 'process_video');
+      const isAnimStage = String(stage).startsWith('animation_') || stage === 'render_animation';
+      const jobType = stage === 'fetch' ? 'fetch' : (String(stage).startsWith('story_') ? 'story' : (isAnimStage ? 'animation' : 'process_video'));
       const { data: j, error: je } = await supabase.from('jobs').insert({ project_id: p.id, type: jobType }).select().single();
       if (je) throw je;
       await supabase.from('projects').update({ status: 'queued', error: null }).eq('id', p.id);
-      toast(stage === 'fetch' ? 'Retrying fetch...' : (String(stage).startsWith('story_') ? 'Retrying story job...' : 'Retrying generation...'), 'success');
+      toast(stage === 'fetch' ? 'Retrying fetch...' : (isAnimStage ? 'Retrying animation...' : (String(stage).startsWith('story_') ? 'Retrying story job...' : 'Retrying generation...')), 'success');
       await startJob(p.id, j.id, stage);
       await load();
     } catch (e) {
@@ -1166,6 +1179,13 @@ function AccountTab({ projects, storageUsage, storageBytes, storageLimitBytes, o
   const [theme, setTheme] = useState(DEFAULT_THEME);
   const [health, setHealth] = useState(null);
   const [remotionTest, setRemotionTest] = useState({ status: 'idle', message: '' });
+  const [threeDTest, setThreeDTest] = useState({ status: 'idle' });
+  useEffect(() => {
+    try {
+      const raw = window.localStorage.getItem('clipflix:animation3d');
+      if (raw) setThreeDTest(JSON.parse(raw));
+    } catch {}
+  }, []);
   const [overlayDefaults, setOverlayDefaults] = useState({ '9:16': { captionY: 58, anchor: 'video' }, '1:1': { captionY: 70, anchor: 'video' }, '4:5': { captionY: 68, anchor: 'video' }, '16:9': { captionY: 72, anchor: 'video' }, title: { duration: 'full', position: 'top', style: 'pill' } });
   const [overlaySaving, setOverlaySaving] = useState(false);
   const [overlayMsg, setOverlayMsg] = useState('');
@@ -1227,6 +1247,22 @@ function AccountTab({ projects, storageUsage, storageBytes, storageLimitBytes, o
       }
     } catch (e) {
       setRemotionTest({ status: 'error', message: 'Animated engine: ' + String(e?.message || e) });
+    }
+  }
+
+  async function run3DTest() {
+    setThreeDTest({ status: 'running', message: 'Running the 3D benchmark…' });
+    try {
+      const { data: sess } = await supabase.auth.getSession();
+      const token = sess?.session?.access_token;
+      if (!token) { setThreeDTest({ status: 'error', message: 'Not signed in.' }); return; }
+      const res = await fetch('/api/animation/3d-test', { method: 'POST', headers: { Authorization: 'Bearer ' + token } });
+      const j = await res.json().catch(() => ({}));
+      const result = { ...j, status: j.ok ? 'ok' : 'unavailable', at: Date.now() };
+      setThreeDTest(result);
+      try { window.localStorage.setItem('clipflix:animation3d', JSON.stringify(result)); } catch {}
+    } catch (e) {
+      setThreeDTest({ status: 'error', message: String(e?.message || e) });
     }
   }
 
@@ -1328,6 +1364,20 @@ function AccountTab({ projects, storageUsage, storageBytes, storageLimitBytes, o
               </div>
               <button type='button' className='btn ghost sm' onClick={runRemotionTest} disabled={remotionTest.status === 'running'}>
                 {remotionTest.status === 'running' ? 'Testing…' : 'Test now'}
+              </button>
+            </div>
+          </div>
+          <div style={{ marginTop: 14, padding: 14, background: '#101017', border: '1px solid #2a2a38', borderRadius: 10 }}>
+            <div style={{ display: 'flex', justifyContent: 'space-between', gap: 10, alignItems: 'center', flexWrap: 'wrap' }}>
+              <div>
+                <div style={{ fontSize: 13, fontWeight: 800 }}>3D animation beta</div>
+                <div className='tiny' style={{ marginTop: 4, color: threeDTest.status === 'ok' ? '#7ee2a0' : (threeDTest.status === 'unavailable' || threeDTest.status === 'error' ? '#f6c36a' : '#cfcfd8') }}>
+                  {threeDTest.status === 'idle' ? 'Not tested yet. 3D is hidden in Create until this passes.' : (threeDTest.reason || threeDTest.message || (threeDTest.ok ? `Benchmark OK · ${Number(threeDTest.fps || 0).toFixed(1)} fps · 60s estimate ${Math.round(Number(threeDTest.estimate60Seconds || 0))}s` : 'Unavailable.'))}
+                </div>
+                {threeDTest.status === 'ok' && <div className='tiny' style={{ marginTop: 4 }}>fps {Number(threeDTest.fps || 0).toFixed(1)} · frames {threeDTest.frames || 0} · render {Number(threeDTest.renderSeconds || 0).toFixed(1)}s · 60s estimate {Math.round(Number(threeDTest.estimate60Seconds || 0))}s (limit 900s)</div>}
+              </div>
+              <button type='button' className='btn ghost sm' onClick={run3DTest} disabled={threeDTest.status === 'running'}>
+                {threeDTest.status === 'running' ? 'Testing…' : 'Test 3D'}
               </button>
             </div>
           </div>
@@ -2253,6 +2303,7 @@ function NewProjectTab({ toast, projects = [], storageUsage, storageBytes, stora
       <VideoModeCard mode='long' toast={toast} voices={voices} voicesLoading={voicesLoading} voicesError={voicesError} onRetryVoices={() => loadVoices(true)} onDone={onCreated} selectedMode={selectedMode} onOpen={() => setSelectedMode('long')} onBack={closeScreen} />
       <VideoModeCard mode='story' toast={toast} voices={voices} voicesLoading={voicesLoading} voicesError={voicesError} onRetryVoices={() => loadVoices(true)} onDone={onCreated} selectedMode={selectedMode} onOpen={() => setSelectedMode('story')} onBack={closeScreen} />
       <IdeaVideoCard toast={toast} usage={usage} voices={voices} voicesLoading={voicesLoading} voicesError={voicesError} onRetryVoices={() => loadVoices(true)} onDone={onCreated} selectedMode={selectedMode} onOpen={() => setSelectedMode('idea')} onBack={closeScreen} />
+      <AnimationStudioCard toast={toast} projects={projects} voices={voices} voicesLoading={voicesLoading} voicesError={voicesError} onRetryVoices={() => loadVoices(true)} onDone={onCreated} onStartJob={startJob} selectedMode={selectedMode} onOpen={() => setSelectedMode('animation')} onBack={closeScreen} />
       </div>
     </>
   );

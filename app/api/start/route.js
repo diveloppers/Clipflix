@@ -4,6 +4,7 @@ import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import { userClient, bearer } from '../../../lib/server';
+import { buildAnimationRenderSpec } from '../../../lib/animationRender.mjs';
 
 export const runtime = 'nodejs';
 export const maxDuration = 300;
@@ -60,9 +61,19 @@ function collectZodFiles(cwd) {
 async function startRemotionRender({ sb, token, user, projectId, jobId, project, req }) {
   const appUrl = new URL(req.url).origin;
   const options = (project && project.options && typeof project.options === 'object') ? project.options : {};
-  const rr = (options.remotionRender && typeof options.remotionRender === 'object') ? options.remotionRender : {};
-  const kind = rr.kind === 'story' ? 'story' : 'clips';
-  const specs = Array.isArray(rr.specs) ? rr.specs : [];
+  const rr = (options.animationRender && typeof options.animationRender === 'object')
+    ? options.animationRender
+    : ((options.remotionRender && typeof options.remotionRender === 'object') ? options.remotionRender : {});
+  const kind = rr.kind === 'story' ? 'story' : (rr.kind === 'animation' ? 'animation' : 'clips');
+  let specs = Array.isArray(rr.specs) ? rr.specs : [];
+  if (kind === 'animation' && !specs.length) {
+    try {
+      const spec = buildAnimationRenderSpec(project);
+      specs = [spec];
+    } catch (e) {
+      specs = [];
+    }
+  }
   const existingError = project && project.error ? String(project.error) : '';
   if (!jobId) return Response.json({ error: 'Missing render job id' }, { status: 400 });
   if (!specs.length) {
@@ -74,6 +85,13 @@ async function startRemotionRender({ sb, token, user, projectId, jobId, project,
   const failWithFallback = async (reason) => {
     const msg = String(reason || 'unknown error').slice(0, 500);
     console.log('[start] remotion render could not start', JSON.stringify({ projectId, jobId, kind, reason: msg }));
+    if (kind === 'animation') {
+      // No FFmpeg fallback for Animation Studio. Keep the storyboard and the
+      // preview; only the job/project status fails with the exact error.
+      try { await sb.from('jobs').update({ status: 'failed', error: msg, updated_at: new Date().toISOString() }).eq('id', jobId); } catch {}
+      try { await sb.from('projects').update({ status: 'failed', error: msg }).eq('id', projectId); } catch {}
+      return { handedOff: false };
+    }
     try {
       if (kind === 'clips') {
         const { data: p } = await sb.from('projects').select('options,error').eq('id', projectId).maybeSingle();
@@ -212,12 +230,17 @@ async function startRemotionRender({ sb, token, user, projectId, jobId, project,
       outputTargetBytes: 46 * 1024 * 1024,
       estimateSeconds: Number(rr.estimateSeconds) || 0,
       existingError,
+      noFallback: kind === 'animation',
+      animationOutputDir: kind === 'animation' ? `${user.id}/${projectId}/animation` : '',
     };
     const files = [
       { path: 'remotionRenderScript.mjs', content: fs.readFileSync(path.join(cwd, 'lib', 'remotionRenderScript.mjs')) },
       { path: 'remotionSchema.mjs', content: fs.readFileSync(path.join(cwd, 'lib', 'remotionSchema.mjs')) },
       { path: 'remotionOptions.mjs', content: fs.readFileSync(path.join(cwd, 'lib', 'remotionOptions.mjs')) },
       { path: 'presenter.mjs', content: fs.readFileSync(path.join(cwd, 'lib', 'presenter.mjs')) },
+      { path: 'lib/animationPlan.mjs', content: fs.readFileSync(path.join(cwd, 'lib', 'animationPlan.mjs')) },
+      { path: 'animationRenderPolicy.mjs', content: fs.readFileSync(path.join(cwd, 'lib', 'animationRenderPolicy.mjs')) },
+      { path: 'remotion/animation/vocab.mjs', content: fs.readFileSync(path.join(cwd, 'remotion', 'animation', 'vocab.mjs')) },
       { path: 'render-job.json', content: Buffer.from(JSON.stringify(renderJob)) },
       ...collectZodFiles(cwd),
     ];
@@ -264,7 +287,7 @@ export async function POST(req) {
   let { data: project } = await sb.from('projects').select('*').eq('id', projectId).maybeSingle();
   if (!project) return Response.json({ error: 'Project not found' }, { status: 404 });
 
-  if (stage === 'render_remotion') {
+  if (stage === 'render_remotion' || stage === 'render_animation') {
     if (jobId) {
       const { data: jr } = await sb.from('jobs').select('id,project_id').eq('id', jobId).maybeSingle();
       if (!jr || jr.project_id !== projectId) return Response.json({ error: 'Render job not found' }, { status: 404 });
@@ -275,6 +298,7 @@ export async function POST(req) {
   const hasSource = Array.isArray(project.source_parts) && project.source_parts.length > 0;
   const legacyBlobSource = !hasSource && !!project.source_blob_url && /blob\.vercel-storage\.com/i.test(String(project.source_blob_url));
   const storyStages = new Set(['story_script','story_images','story_voice','story_render','story_full','story_voice_render']);
+  const animationStages = new Set(['animation_script','animation_voice','animation_voice_mix']);
   const clipFallbackStage = stage === 'render_clip_fallback';
   const clipRerenderStage = stage === 'rerender_clip_remotion';
   const clipRawStage = stage === 'prepare_clip_raw';
@@ -287,13 +311,17 @@ export async function POST(req) {
         ? 'prepare_clip_raw'
         : clipEditorStage
           ? 'clip_editor_render'
-          : (storyStages.has(stage) ? stage : (stage === 'generate' ? 'generate' : (stage === 'fetch' ? 'fetch' : (hasSource ? 'generate' : 'fetch'))));
-  const jobType = requestedStage === 'fetch' ? 'fetch'
-    : (storyStages.has(requestedStage) ? 'story'
-      : (requestedStage === 'render_clip_fallback' ? 'render_clip_fallback'
-        : (requestedStage === 'rerender_clip_remotion' ? 'rerender_clip_remotion'
-          : (requestedStage === 'prepare_clip_raw' ? 'prepare_clip_raw'
-            : (requestedStage === 'clip_editor_render' ? 'clip_editor_render' : 'process_video')))));
+          : (storyStages.has(stage) ? stage
+            : (animationStages.has(stage) ? stage
+              : (stage === 'generate' ? 'generate' : (stage === 'fetch' ? 'fetch' : (hasSource ? 'generate' : 'fetch')))));
+  let jobType = 'process_video';
+  if (requestedStage === 'fetch') jobType = 'fetch';
+  else if (animationStages.has(requestedStage)) jobType = 'animation';
+  else if (storyStages.has(requestedStage)) jobType = 'story';
+  else if (requestedStage === 'render_clip_fallback') jobType = 'render_clip_fallback';
+  else if (requestedStage === 'rerender_clip_remotion') jobType = 'rerender_clip_remotion';
+  else if (requestedStage === 'prepare_clip_raw') jobType = 'prepare_clip_raw';
+  else if (requestedStage === 'clip_editor_render') jobType = 'clip_editor_render';
 
   // Only one healthy running job per user at a time. Never stop/kill a healthy
   // job just because a request is repeated, a page refreshed, or a double start
@@ -442,11 +470,20 @@ export async function POST(req) {
       }
     }
   }
+  if (String(requestedStage).startsWith('animation_')) {
+    if (!openrouterKey && !deepseekKey) return fail('Missing OPENROUTER_API_KEY or DEEPSEEK_API_KEY in Vercel environment variables.');
+    if (requestedStage === 'animation_voice' || requestedStage === 'animation_voice_mix') {
+      const vo = (options && options.voiceover && typeof options.voiceover === 'object') ? options.voiceover : {};
+      if (vo.enabled !== false && !elevenlabsKey) return fail('Missing ELEVENLABS_API_KEY. Add it or choose No voice.');
+    }
+  }
   // For YouTube fetch we don't need AI keys either.
 
   // Ensure job exists / is marked running
   const jobRowId = jobId || null;
   const initialStatus = requestedStage === 'fetch' ? 'fetching'
+    : requestedStage === 'animation_script' ? 'scripting'
+    : (requestedStage === 'animation_voice' || requestedStage === 'animation_voice_mix') ? 'voicing'
     : requestedStage === 'story_script' ? 'scripting'
     : requestedStage === 'story_images' ? 'imaging'
     : (requestedStage === 'story_voice' || requestedStage === 'story_voice_render') ? 'voicing'
@@ -455,6 +492,9 @@ export async function POST(req) {
         || requestedStage === 'prepare_clip_raw' || requestedStage === 'clip_editor_render') ? 'rendering'
     : 'downloading';
   const initialStage = requestedStage === 'fetch' ? 'Fetching source'
+    : requestedStage === 'animation_script' ? 'Writing animation storyboard'
+    : requestedStage === 'animation_voice' ? 'Creating animation voice and effects'
+    : requestedStage === 'animation_voice_mix' ? 'Mixing animation voice and effects'
     : requestedStage === 'story_script' ? 'Writing script'
     : requestedStage === 'story_images' ? 'Generating images'
     : requestedStage === 'story_voice' ? 'Creating voiceover'

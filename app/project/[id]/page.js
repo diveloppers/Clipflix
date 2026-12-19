@@ -16,6 +16,7 @@ import { mergeVoices, getCachedVoiceList, fetchVoicesWithRetry, normalizeGender 
 import { useBackLayer } from '../../../lib/back';
 import { normalizeOutputRef, resolveOutputRefs, isUnavailableOutput } from '../../../lib/storage';
 import { ConfirmSheet } from '../../components/ConfirmSheet';
+import AnimationStoryboard from '../../components/AnimationStoryboard';
 
 // The editor ships the Remotion Player, so load it only when a clip is edited.
 const ClipEditor = dynamic(() => import('../../components/ClipEditor'), {
@@ -408,6 +409,7 @@ export default function ProjectPage() {
         delete nextOpts.autoStartStage;
         await supabase.from('projects').update({ options: nextOpts }).eq('id', project.id);
         if (auto === 'story_script') await startStage('story_script');
+        else if (auto === 'animation_script') await startStage('animation_script');
         else await startStage('generate');
       } catch (e) { setErr((e && e.message) || String(e)); }
     })();
@@ -454,7 +456,12 @@ export default function ProjectPage() {
     try {
       const { data: { session } } = await supabase.auth.getSession();
       // create a fresh job
-      const jobType = stage === 'fetch' ? 'fetch' : (String(stage).startsWith('story_') ? 'story' : 'process_video');
+      const isAnimationStage = String(stage).startsWith('animation_') || stage === 'render_animation';
+      const jobType = stage === 'fetch' ? 'fetch' : (String(stage).startsWith('story_') ? 'story' : (isAnimationStage ? 'animation' : 'process_video'));
+      if (stage === 'render_animation') {
+        const opts = { ...(project.options || {}), animationRender: { kind: 'animation' } };
+        await supabase.from('projects').update({ options: opts, error: null }).eq('id', project.id);
+      }
       const { data: j, error: je } = await supabase.from('jobs').insert({ project_id: project.id, type: jobType }).select().single();
       if (je) throw je;
       const voiceoverOnly = !!extra.voiceoverOnly;
@@ -557,6 +564,9 @@ export default function ProjectPage() {
       if (!r.ok) throw new Error(jj.error || 'Start failed');
       const isDub = genOutputType === 'dub' && stage === 'generate';
       const msg = stage === 'fetch' ? 'Fetch started'
+        : stage === 'animation_script' ? 'Animation storyboard started'
+        : stage === 'animation_voice' ? 'Animation voice and effects started'
+        : stage === 'render_animation' ? 'Animation render started'
         : stage === 'story_script' ? 'Storyboard writing started'
         : stage === 'story_images' ? 'Image generation started'
         : stage === 'story_render' || stage === 'story_full' ? 'Story render started'
@@ -592,6 +602,20 @@ export default function ProjectPage() {
   async function retry() {
     if (!project) return;
     const lastJob = [...(project.jobs || [])].sort((a,b)=> (a.created_at < b.created_at ? 1 : -1))[0];
+    const isAnimation = project?.options?.outputType === 'animation' || (lastJob && lastJob.type === 'animation');
+    if (isAnimation) {
+      const jstage = String(lastJob?.stage || '').toLowerCase();
+      if (project.status === 'failed') {
+        if (jstage.includes('render')) return startStage('render_animation');
+        if (jstage.includes('voice') || jstage.includes('mix')) return startStage('animation_voice');
+        if (project?.storyboard?.scenes?.length) return startStage('animation_voice');
+        return startStage('animation_script');
+      }
+      if (project.status === 'storyboard_ready') return startStage('animation_voice');
+      if (project.status === 'voiced') return startStage('render_animation');
+      if (project?.storyboard?.scenes?.length) return startStage('animation_voice');
+      return startStage('animation_script');
+    }
     const isStory = (lastJob && lastJob.type === 'story') || ['scripting','storyboard_ready','imaging','voicing'].includes(project.status) || (project?.options?.outputType === 'story');
     if (isStory) {
       const st = project.status;
@@ -874,11 +898,15 @@ export default function ProjectPage() {
               </div>
             </div>
 
-                        {project?.storyboard?.scenes?.length > 0 && (project?.options?.outputType === 'story' || project?.source_type === 'idea') && (
+            {project?.options?.outputType === 'animation' && project?.storyboard?.scenes?.length > 0 && (
+              <AnimationStoryboard project={project} busy={busy} onStart={startStage} onReload={load} showToast={showToast} />
+            )}
+
+            {project?.options?.outputType !== 'animation' && project?.storyboard?.scenes?.length > 0 && (project?.options?.outputType === 'story' || project?.source_type === 'idea') && (
               <StoryboardPanel project={project} storyboard={project.storyboard} busy={busy} onStart={startStage} onReload={load} showToast={showToast} storyVoiceMode={storyVoiceMode} storyVoiceId={storyVoiceId} storyVoiceGender={storyVoiceGender} />
             )}
 
-            {!isLegacySource && ((isFetched && hasSourceParts) || (project.status === 'done' && hasSourceParts) || (project.source_type === 'idea' && project.status !== 'failed')) && (
+            {project?.options?.outputType !== 'animation' && !isLegacySource && ((isFetched && hasSourceParts) || (project.status === 'done' && hasSourceParts) || (project.source_type === 'idea' && project.status !== 'failed')) && (
               <div className='card'>
                 <div className='stepper' style={{ marginBottom: 12 }}>
                   <span className={'step-pill ' + (hasSourceParts ? 'done' : 'active')}>1. Fetch</span>
