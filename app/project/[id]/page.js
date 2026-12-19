@@ -17,6 +17,9 @@ import { useBackLayer } from '../../../lib/back';
 import { normalizeOutputRef, resolveOutputRefs, isUnavailableOutput } from '../../../lib/storage';
 import { ConfirmSheet } from '../../components/ConfirmSheet';
 import AnimationStoryboard from '../../components/AnimationStoryboard';
+import AddVoiceSheet from '../../components/AddVoiceSheet';
+import { estimateVoiceChars } from '../../../lib/animationPlan.mjs';
+import { friendlyVoiceError } from '../../../lib/voiceCredits.mjs';
 
 // The editor ships the Remotion Player, so load it only when a clip is edited.
 const ClipEditor = dynamic(() => import('../../components/ClipEditor'), {
@@ -158,6 +161,12 @@ export default function ProjectPage() {
   const [project, setProject] = useState(null);
   const [loading, setLoading] = useState(true);
   const [tab, setTab] = useState('clips');
+  useEffect(() => {
+    try {
+      const t = new URLSearchParams(window.location.search).get('tab');
+      if (t && ['clips', 'dubs', 'transcript', 'insights', 'activity'].includes(t)) setTab(t);
+    } catch { /* ignore */ }
+  }, []);
   const [err, setErr] = useState('');
   const [toast, setToast] = useState('');
   const [busy, setBusy] = useState(false);
@@ -204,13 +213,14 @@ export default function ProjectPage() {
   const [storyVoiceId, setStoryVoiceId] = useState('');
   const [storyVoiceMode, setStoryVoiceMode] = useState('auto');
   const [storyVoiceGender, setStoryVoiceGender] = useState('all');
-  const [storyVoiceEnabled, setStoryVoiceEnabled] = useState(true);
+  const [storyVoiceEnabled, setStoryVoiceEnabled] = useState(false);
   const [storyRightsOk, setStoryRightsOk] = useState(false);
   const [storyIdeaText, setStoryIdeaText] = useState('');
   const [voices, setVoices] = useState(() => getCachedVoiceList() || mergeVoices([]));
   const [voicesLoading, setVoicesLoading] = useState(false);
   const [voicesError, setVoicesError] = useState('');
-  const voiceQuery = '';
+  const [voiceSheetFor, setVoiceSheetFor] = useState(null);
+  const [voiceDraft, setVoiceDraft] = useState({mode: 'auto', voiceId: '', gender: 'all', mix: 'replace', volume: 1, language: 'same'});  const voiceQuery = '';
   const voicePreviewing = '';
   const voiceAudioRef = useRef(null);
   const voicesFetchedRef = useRef(false);
@@ -459,12 +469,14 @@ export default function ProjectPage() {
       const isAnimationStage = String(stage).startsWith('animation_') || stage === 'render_animation';
       const jobType = stage === 'fetch' ? 'fetch' : (String(stage).startsWith('story_') ? 'story' : (isAnimationStage ? 'animation' : 'process_video'));
       if (stage === 'render_animation') {
-        const opts = { ...(project.options || {}), animationRender: { kind: 'animation' } };
+        const {data: fresh} = await supabase.from('projects').select('options').eq('id', project.id).maybeSingle();
+        const opts = {...((fresh && fresh.options) || project.options || {}), animationRender: {kind: 'animation'}};
         await supabase.from('projects').update({ options: opts, error: null }).eq('id', project.id);
       }
       const { data: j, error: je } = await supabase.from('jobs').insert({ project_id: project.id, type: jobType }).select().single();
       if (je) throw je;
       const voiceoverOnly = !!extra.voiceoverOnly;
+      const voiceOverride = extra.voiceoverOverride && typeof extra.voiceoverOverride === 'object' ? extra.voiceoverOverride : null;
       const storySecNow = Number(storyLength) || 60;
       const storyEngineNow = (storySecNow <= 180 && genRenderEngine === 'remotion') ? 'remotion' : 'ffmpeg';
       if (stage === 'generate') {
@@ -484,7 +496,7 @@ export default function ProjectPage() {
           quality: String(genQuality),
           ai_query: genQuery.trim() || null,
           output_formats: formatsToSave,
-          options: { jumpCuts: genJumpCuts, hookOverlay: genHookOverlay, smartReframe: genSmartReframe, captionStyle: genCaptionStyle, captionFont: normalizeCaptionFont(genCaptionFont), language: genLanguage, captionLanguage: genCaptionLang, copyLanguage: genCopyLang, outputType: genOutputType, longLength: genLongLength, longMode: genLongMode, outputMode, maxClips: Number(genMax) || 5, captionSize: genCaptionSize, captions: genCaptions, renderEngine: effectiveEngine, renderTemplate: genRenderTemplate, renderCaptionPreset: genRenderCaptionPreset, renderTheme: genRenderTheme, renderEmojis: 'on', presenter: normalizePresenter(genPresenter, { durationSeconds: Number(String(genLen).split('-')[1]) || 45, format: (genFormats && genFormats[0]) || '9:16' }), ...(Object.keys(projectOverlay || {}).length ? { overlayDefaults: projectOverlay } : {}), voiceover: { ...genVoiceover, selectedVoiceId: undefined, selectedVoiceName: undefined, reason: undefined }, voiceoverOnly, dub: { ...(project?.options?.dub || {}), ...dubCfg } },
+          options: { jumpCuts: genJumpCuts, hookOverlay: genHookOverlay, smartReframe: genSmartReframe, captionStyle: genCaptionStyle, captionFont: normalizeCaptionFont(genCaptionFont), language: genLanguage, captionLanguage: genCaptionLang, copyLanguage: genCopyLang, outputType: genOutputType, longLength: genLongLength, longMode: genLongMode, outputMode, maxClips: Number(genMax) || 5, captionSize: genCaptionSize, captions: genCaptions, renderEngine: effectiveEngine, renderTemplate: genRenderTemplate, renderCaptionPreset: genRenderCaptionPreset, renderTheme: genRenderTheme, renderEmojis: 'on', presenter: normalizePresenter(genPresenter, { durationSeconds: Number(String(genLen).split('-')[1]) || 45, format: (genFormats && genFormats[0]) || '9:16' }), ...(Object.keys(projectOverlay || {}).length ? { overlayDefaults: projectOverlay } : {}), voiceover: { ...(voiceOverride || genVoiceover), selectedVoiceId: undefined, selectedVoiceName: undefined, reason: undefined }, voiceoverOnly, dub: { ...(project?.options?.dub || {}), ...dubCfg } },
           error: null,
         }).eq('id', project.id);
       } else if (stage === 'story_script') {
@@ -518,7 +530,7 @@ export default function ProjectPage() {
           quality: String(genQuality),
           ai_query: genQuery.trim() || null,
           output_formats: [storyFormat || '9:16'],
-          options: { ...(project?.options || {}), outputType: 'story', outputMode, language: genLanguage, captionSize: genCaptionSize, captionStyle: genCaptionStyle, captionFont: normalizeCaptionFont(genCaptionFont), hookOverlay: genHookOverlay, renderEngine: storyEngineNow, renderTemplate: 'story_animated', renderCaptionPreset: genRenderCaptionPreset, renderTheme: genRenderTheme, renderEmojis: 'on', presenter: normalizePresenter(genPresenter, { durationSeconds: Number(storyLength) || 60, format: storyFormat }), voiceover: { enabled: !!storyVoiceEnabled, mode: storyVoiceMode || 'auto', voiceId: storyVoiceMode === 'manual' ? (storyVoiceId || '') : '', voiceName: '', mix: 'replace', volume: 1.0, language: 'same', gender: storyVoiceGender || 'all' }, story: storyOpts },
+          options: { ...(project?.options || {}), outputType: 'story', outputMode, language: genLanguage, captionSize: genCaptionSize, captionStyle: genCaptionStyle, captionFont: normalizeCaptionFont(genCaptionFont), hookOverlay: genHookOverlay, renderEngine: storyEngineNow, renderTemplate: 'story_animated', renderCaptionPreset: genRenderCaptionPreset, renderTheme: genRenderTheme, renderEmojis: 'on', presenter: normalizePresenter(genPresenter, { durationSeconds: Number(storyLength) || 60, format: storyFormat }), voiceover: voiceOverride || { enabled: !!storyVoiceEnabled, mode: storyVoiceMode || 'auto', voiceId: storyVoiceMode === 'manual' ? (storyVoiceId || '') : '', voiceName: '', mix: 'replace', volume: 1.0, language: 'same', gender: storyVoiceGender || 'all' }, story: storyOpts },
           error: null,
         }).eq('id', project.id);
       } else if (String(stage).startsWith('story_')) {
@@ -549,7 +561,7 @@ export default function ProjectPage() {
         };
         await supabase.from('projects').update({
           output_formats: [storyFormat || '9:16'],
-          options: { ...(project?.options || {}), outputType: 'story', outputMode, language: genLanguage, captionSize: genCaptionSize, captionStyle: genCaptionStyle, captionFont: normalizeCaptionFont(genCaptionFont), hookOverlay: genHookOverlay, renderEngine: storyEngineNow, renderTemplate: 'story_animated', renderCaptionPreset: genRenderCaptionPreset, renderTheme: genRenderTheme, renderEmojis: 'on', presenter: normalizePresenter(genPresenter, { durationSeconds: Number(storyLength) || 60, format: storyFormat }), voiceover: { enabled: !!storyVoiceEnabled, mode: storyVoiceMode || 'auto', voiceId: storyVoiceMode === 'manual' ? (storyVoiceId || '') : '', voiceName: (project?.options?.voiceover?.voiceName || ''), mix: 'replace', volume: 1.0, language: 'same', gender: storyVoiceGender || 'all' }, story: storyOpts },
+          options: { ...(project?.options || {}), outputType: 'story', outputMode, language: genLanguage, captionSize: genCaptionSize, captionStyle: genCaptionStyle, captionFont: normalizeCaptionFont(genCaptionFont), hookOverlay: genHookOverlay, renderEngine: storyEngineNow, renderTemplate: 'story_animated', renderCaptionPreset: genRenderCaptionPreset, renderTheme: genRenderTheme, renderEmojis: 'on', presenter: normalizePresenter(genPresenter, { durationSeconds: Number(storyLength) || 60, format: storyFormat }), voiceover: voiceOverride || { enabled: !!storyVoiceEnabled, mode: storyVoiceMode || 'auto', voiceId: storyVoiceMode === 'manual' ? (storyVoiceId || '') : '', voiceName: (project?.options?.voiceover?.voiceName || ''), mix: 'replace', volume: 1.0, language: 'same', gender: storyVoiceGender || 'all' }, story: storyOpts },
           error: null,
         }).eq('id', project.id);
       } else {
@@ -565,7 +577,8 @@ export default function ProjectPage() {
       const isDub = genOutputType === 'dub' && stage === 'generate';
       const msg = stage === 'fetch' ? 'Fetch started'
         : stage === 'animation_script' ? 'Animation storyboard started'
-        : stage === 'animation_voice' ? 'Animation voice and effects started'
+        : stage === 'animation_voice' ? 'Animation voice started'
+        : stage === 'animation_sfx' ? 'Animation sound effects started'
         : stage === 'render_animation' ? 'Animation render started'
         : stage === 'story_script' ? 'Storyboard writing started'
         : stage === 'story_images' ? 'Image generation started'
@@ -577,6 +590,84 @@ export default function ProjectPage() {
       setErr((e && e.message) || String(e));
     }
     setBusy(false);
+  }
+
+  function openVoiceSheet(target) {
+    const vo = (project?.options && project.options.voiceover) || {};
+    setVoiceDraft({
+      mode: vo.mode === 'manual' ? 'manual' : 'auto',
+      voiceId: vo.voiceId || '',
+      gender: vo.gender || 'all',
+      mix: vo.mix || (project?.options?.outputType === 'story' || project?.options?.outputType === 'animation' ? 'replace' : 'duck'),
+      volume: Number(vo.volume ?? (project?.options?.outputType === 'story' || project?.options?.outputType === 'animation' ? 1 : 0.9)),
+      language: vo.language || 'same',
+    });
+    setVoiceSheetFor(target || 'project');
+    loadVoices();
+  }
+
+  async function submitVoice(settings) {
+    if (!project) return;
+    const vo = {
+      ...((project.options && project.options.voiceover) || {}),
+      ...voiceDraft,
+      ...(settings || {}),
+      enabled: true,
+      lastError: null,
+      lastErrorAt: null,
+    };
+    const { error } = await supabase.from('projects').update({options: {...(project.options || {}), voiceover: vo}}).eq('id', project.id);
+    if (error) { setErr(error.message || String(error)); return; }
+    setVoiceSheetFor(null);
+    const type = project?.options?.outputType;
+    if (type === 'animation') return startStage('animation_voice', {voiceoverOverride: vo});
+    if (type === 'story') return startStage('story_voice_render', {voiceoverOverride: vo});
+    setGenVoiceover(vo);
+    return startStage('generate', {voiceoverOnly: true, voiceoverOverride: vo});
+  }
+
+  async function removeVoice() {
+    if (!project) return;
+    const vo = {...((project.options && project.options.voiceover) || {}), enabled: false, lastError: null, lastErrorAt: null};
+    const patch = {options: {...(project.options || {}), voiceover: vo}, error: null};
+    const isAnimation = project?.options?.outputType === 'animation';
+    if (isAnimation && project?.storyboard && Array.isArray(project.storyboard.scenes)) {
+      const scenes = project.storyboard.scenes.map((s) => ({...s, audio_path: null, mix_path: null, duration_actual: null, word_timings: []}));
+      patch.storyboard = {...project.storyboard, scenes};
+    }
+    const { error } = await supabase.from('projects').update(patch).eq('id', project.id);
+    if (error) { setErr(error.message || String(error)); return; }
+    showToast('Voice removed. Re-rendering without voice...');
+    await load();
+    if (isAnimation) return startStage('render_animation');
+    if (project?.options?.outputType === 'story') return startStage('story_render', {voiceoverOverride: vo});
+    setGenVoiceover(vo);
+    return startStage('generate', {voiceoverOverride: vo});
+  }
+
+  async function continueWithoutVoice() {
+    if (!project) return;
+    const hasFinished = (project.clips || []).some((c) => c.status === 'ready') || project.status === 'done';
+    const nextStatus = project?.options?.outputType === 'animation' ? 'storyboard_ready' : (hasFinished ? 'done' : 'storyboard_ready');
+    const vo = {...((project.options && project.options.voiceover) || {}), lastError: null, lastErrorAt: null};
+    const { error } = await supabase.from('projects').update({status: nextStatus, error: null, options: {...(project.options || {}), voiceover: vo}}).eq('id', project.id);
+    if (error) { setErr(error.message || String(error)); return; }
+    showToast('Continued without voice. Your scenes are safe.');
+    await load();
+  }
+
+  async function applyShortenedNarration(narrations) {
+    if (!project || !Array.isArray(narrations)) return;
+    const sbDoc = project.storyboard && typeof project.storyboard === 'object' ? {...project.storyboard} : {};
+    const byId = new Map(narrations.map((n) => [String(n.id), String(n.narration || '')]));
+    const scenes = (Array.isArray(sbDoc.scenes) ? sbDoc.scenes : []).map((s, i) => {
+      const next = byId.get(String(s.id || 's' + (i + 1)));
+      return next ? {...s, narration: next} : s;
+    });
+    const { error } = await supabase.from('projects').update({storyboard: {...sbDoc, scenes}}).eq('id', project.id);
+    if (error) { setErr(error.message || String(error)); return; }
+    showToast('Shortened narration saved. Review it before adding voice.');
+    await load();
   }
 
   async function rerenderClip(clip, targetEngine) {
@@ -766,6 +857,16 @@ export default function ProjectPage() {
   const formatOptions = [['9:16','9:16 Vertical'],['1:1','1:1 Square'],['4:5','4:5 Portrait'],['16:9','16:9 Landscape']];
   const dubResults = (project?.options?.dub?.results && typeof project.options.dub.results === 'object') ? project.options.dub.results : {};
   const dubEntries = Object.entries(dubResults).filter(([,v]) => v && typeof v === 'object');
+  const voiceCfg = (project?.options?.voiceover && typeof project.options.voiceover === 'object') ? project.options.voiceover : {};
+  const voiceLastError = String(voiceCfg.lastError || '');
+  const voiceCharsUsed = Number(voiceCfg.lastCharsUsed || 0);
+  const voiceName = String(voiceCfg.selectedVoiceName || voiceCfg.voiceName || '');
+  const voiceScenes = project?.storyboard && Array.isArray(project.storyboard.scenes) ? project.storyboard.scenes : [];
+  const voiceEstimateChars = voiceScenes.length
+    ? estimateVoiceChars({scenes: voiceScenes})
+    : Math.round((clips || []).reduce((n, c) => n + Math.max(0, (Number(c.end_seconds) || 0) - (Number(c.start_seconds) || 0)) * 12, 0));
+  const voiceHasAudio = voiceScenes.some((s) => s && (s.audio_path || s.mix_path));
+  const voiceStatus = voiceLastError ? 'failed' : (voiceCfg.enabled && (voiceHasAudio || voiceName || voiceCharsUsed) ? 'voiced' : 'none');
   const clipLenSecMap = { '15-30': 22.5, '30-60': 45, '60-90': 75, '90-180': 135 };
   const storyLenSec = Number(storyLength) || 60;
   const clipsAnimatedAvailable = genOutputType !== 'long_cut' && genOutputType !== 'dub' && !genVoiceover.enabled;
@@ -898,8 +999,44 @@ export default function ProjectPage() {
               </div>
             </div>
 
+            <div className='card voice-card'>
+              <div className='voice-card-head'>
+                <h2 className='section-title' style={{margin: 0}}>Voice</h2>
+                <span className={'badge ' + (voiceStatus === 'failed' ? 'failed' : (voiceStatus === 'voiced' ? 'done' : ''))}>
+                  {voiceStatus === 'none' ? 'No voice' : (voiceStatus === 'voiced' ? `Voiced${voiceName ? ' with ' + voiceName : ''}` : 'Failed')}
+                </span>
+              </div>
+              <div className='tiny' style={{marginTop: 6}}>
+                {voiceStatus === 'failed' ? `Failed: ${friendlyVoiceError(voiceLastError)}` : (voiceStatus === 'voiced' ? 'Voice is stored on this project.' : 'This project has no voice. You can add one at any time.')}
+                {voiceCharsUsed ? ` · ${voiceCharsUsed.toLocaleString()} characters used` : ''}
+              </div>
+              <div className='voice-card-actions'>
+                <button type='button' className='btn small' onClick={() => openVoiceSheet('project')} disabled={busy}>{voiceStatus === 'none' ? 'Add voice' : 'Change voice'}</button>
+                {voiceStatus !== 'none' && <button type='button' className='btn ghost small' onClick={removeVoice} disabled={busy}>Remove voice</button>}
+              </div>
+            </div>
+
+            {voiceLastError && (
+              <div className='voice-banner'>
+                <div style={{fontWeight: 700, overflowWrap: 'anywhere'}}>Voice not added: {friendlyVoiceError(voiceLastError)}. Your scenes are safe.</div>
+                <div className='voice-banner-actions'>
+                  <button type='button' className='btn small' disabled={busy} onClick={() => {
+                    const type = project?.options?.outputType;
+                    if (type === 'animation') return startStage('render_animation');
+                    if (type === 'story') return startStage('story_render', {voiceoverOverride: {...voiceCfg, enabled: false}});
+                    return startStage('generate', {voiceoverOverride: {...voiceCfg, enabled: false}});
+                  }}>Render without voice</button>
+                  <button type='button' className='btn ghost small' disabled={busy} onClick={() => openVoiceSheet('project')}>Retry voice</button>
+                  <button type='button' className='btn ghost small' disabled={busy} onClick={() => openVoiceSheet('project')}>Choose another voice</button>
+                  {project.status === 'failed' && project?.storyboard?.scenes?.length > 0 && (
+                    <button type='button' className='btn ghost small' disabled={busy} onClick={continueWithoutVoice}>Continue without voice</button>
+                  )}
+                </div>
+              </div>
+            )}
+
             {project?.options?.outputType === 'animation' && project?.storyboard?.scenes?.length > 0 && (
-              <AnimationStoryboard project={project} busy={busy} onStart={startStage} onReload={load} showToast={showToast} />
+              <AnimationStoryboard project={project} busy={busy} onStart={startStage} onReload={load} showToast={showToast} onOpenVoice={() => openVoiceSheet('storyboard')} onAddSfx={() => startStage('animation_sfx')} voiceStatus={voiceStatus} voiceName={voiceName} />
             )}
 
             {project?.options?.outputType !== 'animation' && project?.storyboard?.scenes?.length > 0 && (project?.options?.outputType === 'story' || project?.source_type === 'idea') && (
@@ -1149,71 +1286,15 @@ export default function ProjectPage() {
                       </div>
                     )}
 
-                    <div className='card soft' style={{ marginTop: 14, padding: 14, marginBottom: 0 }}>
-                      <div className='toggle-row' style={{ paddingTop: 0, borderTop: 0, marginBottom: 8 }}>
-                        <div>
-                          <div className='tlabel'>AI voiceover</div>
-                          <div className='tdesc'>Off = captions only, using estimated scene timing.</div>
-                        </div>
-                        <label className='switch'>
-                          <input type='checkbox' checked={storyVoiceEnabled} onChange={(e) => setStoryVoiceEnabled(e.target.checked)} />
-                          <span className='slider' />
-                        </label>
+                    <div className='toggle-row' style={{marginTop: 12}}>
+                      <div>
+                        <div className='tlabel'>Add voice now</div>
+                        <div className='tdesc'>Off by default. Add voice later from the Voice card or the storyboard.</div>
                       </div>
-                      {!storyVoiceEnabled && <p className='tiny' style={{ margin: 0 }}>Captions only: no ElevenLabs characters are used.</p>}
-                      {storyVoiceEnabled && <>
-                      <div className='tlabel' style={{ marginBottom: 6 }}>Voice</div>
-                      <div style={{ marginBottom: 10 }}>
-                        <div className='tlabel' style={{ marginBottom: 6 }}>Voice gender</div>
-                        <GenderFilter value={storyVoiceGender} onChange={(g) => {
-                          setStoryVoiceGender(g);
-                          if (storyVoiceMode === 'manual') {
-                            const cur = voices.find((v) => v.id === storyVoiceId);
-                            const ng = normalizeGender(g);
-                            if (ng && cur && normalizeGender(cur.gender) !== ng) { setStoryVoiceId(''); setStoryVoiceMode('auto'); }
-                          }
-                        }} />
-                      </div>
-                      <div className='choice-grid' style={{ marginBottom: 10 }}>
-                        <label className={'choice-card' + (storyVoiceMode !== 'manual' ? ' active' : '')}>
-                          <input type='radio' name='storyvoicemode' checked={storyVoiceMode !== 'manual'} onChange={() => setStoryVoiceMode('auto')} />
-                          <div className='choice-body'>
-                            <div className='choice-title'>Auto (recommended)</div>
-                            <div className='choice-desc'>Pick a good ElevenLabs voice automatically{storyVoiceGender !== 'all' ? ` (${storyVoiceGender} only)` : ''}.</div>
-                          </div>
-                        </label>
-                        <label className={'choice-card' + (storyVoiceMode === 'manual' ? ' active' : '')}>
-                          <input type='radio' name='storyvoicemode' checked={storyVoiceMode === 'manual'} onChange={() => { setStoryVoiceMode('manual'); if (!voices.length && !voicesLoading) loadVoices(); }} />
-                          <div className='choice-body'>
-                            <div className='choice-title'>Choose a voice</div>
-                            <div className='choice-desc'>Use a specific ElevenLabs voice with a playable sample.</div>
-                          </div>
-                        </label>
-                      </div>
-                      {storyVoiceMode === 'manual' && (
-                        <div style={{ marginBottom: 8 }}>
-                          <VoicePickerList
-                            voices={voices}
-                            value={storyVoiceId}
-                            onSelect={(id) => setStoryVoiceId(id)}
-                            gender={storyVoiceGender}
-                            onGenderChange={(g) => {
-                              setStoryVoiceGender(g);
-                              const cur = voices.find((v) => v.id === storyVoiceId);
-                              const ng = normalizeGender(g);
-                              if (ng && cur && normalizeGender(cur.gender) !== ng) setStoryVoiceId('');
-                            }}
-                            allowAuto={false}
-                            loading={voicesLoading}
-                            error={voicesError}
-                            onRetry={() => loadVoices(true)}
-                            onToast={showToast}
-                            maxHeight={240}
-                          />
-                        </div>
-                      )}
-                      <p className='tiny' style={{ marginTop: 6, marginBottom: 0 }}>Voice is generated with ElevenLabs. If voiceover is unavailable, captions-only timing is used.</p>
-                      </>}
+                      <label className='switch'>
+                        <input type='checkbox' checked={storyVoiceEnabled} onChange={(e) => setStoryVoiceEnabled(e.target.checked)} />
+                        <span className='slider' />
+                      </label>
                     </div>
 
                     <div style={{ marginTop: 12, padding: 10, background: '#101014', border: '1px solid #2a2a2f', borderRadius: 10 }}>
@@ -1419,142 +1500,18 @@ export default function ProjectPage() {
                   saving={overlaySaving}
                   msg={overlayMsg}
                 />
-                {genOutputType !== 'dub' && <div className='card soft' style={{ marginTop: 14, padding: 14, marginBottom: 0 }}>
-                  <div className='toggle-row' style={{ paddingTop: 0, borderTop: 0 }}>
+                {genOutputType !== 'dub' && (
+                  <div className='toggle-row' style={{marginTop: 12}}>
                     <div>
-                      <div className='tlabel'>Add voiceover</div>
-                      <div className='tdesc'>Generate an AI voiceover with ElevenLabs. Off by default.</div>
+                      <div className='tlabel'>Add voice now</div>
+                      <div className='tdesc'>Off by default. Voice settings and credits live in the Add voice sheet after the render.</div>
                     </div>
                     <label className='switch'>
-                      <input type='checkbox' checked={!!genVoiceover.enabled} onChange={(e) => setGenVoiceover((v) => ({ ...v, enabled: e.target.checked }))} />
+                      <input type='checkbox' checked={!!genVoiceover.enabled} onChange={(e) => setGenVoiceover((v) => ({...v, enabled: e.target.checked}))} />
                       <span className='slider' />
                     </label>
                   </div>
-
-                  {genVoiceover.enabled && (() => {
-                    const clipCount = genOutputType === 'long_cut' ? 1 : (Number(genMax) || 5);
-                    const lenMap = { '15-30':[15,30], '30-60':[30,60], '60-90':[60,90], '90-180':[90,180] };
-                    const pair = lenMap[genLen] || [30,60];
-                    const avgSec = genOutputType === 'long_cut' ? 12*60 : ((pair[0]+pair[1])/2);
-                    const estChars = Math.round(clipCount * avgSec * 12); // ~12 chars/sec speech estimate
-                    const overFree = estChars > 10000;
-                    const selectedVoice = voices.find((v) => v.id === genVoiceover.voiceId);
-                    const gender = genVoiceover.gender || 'all';
-                    const changeGender = (g) => {
-                      setGenVoiceover((v) => {
-                        const next = { ...v, gender: g };
-                        const cur = voices.find((x) => x.id === v.voiceId);
-                        if (v.mode === 'manual' && normalizeGender(g) && cur && normalizeGender(cur.gender) !== normalizeGender(g)) {
-                          next.mode = 'auto'; next.voiceId = ''; next.voiceName = '';
-                        }
-                        return next;
-                      });
-                    };
-                    return (
-                      <div style={{ marginTop: 10 }}>
-                        <label style={{ marginTop: 0 }}>Voice</label>
-                        <div className='tlabel' style={{ marginBottom: 6 }}>Voice gender</div>
-                        <div style={{ marginBottom: 10 }}>
-                          <GenderFilter value={gender} onChange={changeGender} />
-                        </div>
-                        <div className='choice-grid' style={{ marginBottom: 10 }}>
-                          <label className={'choice-card' + (genVoiceover.mode !== 'manual' ? ' active' : '')}>
-                            <input type='radio' name='voicemode' checked={genVoiceover.mode !== 'manual'} onChange={() => setGenVoiceover((v) => ({ ...v, mode: 'auto' }))} />
-                            <div className='choice-body'>
-                              <div className='choice-title'>Auto (AI picks{gender !== 'all' ? ` ${gender}` : ''})</div>
-                              <div className='choice-desc'>DeepSeek chooses the best voice for the clip tone and language{gender !== 'all' ? `, restricted to ${gender} voices` : ''}.</div>
-                            </div>
-                          </label>
-                          <label className={'choice-card' + (genVoiceover.mode === 'manual' ? ' active' : '')}>
-                            <input type='radio' name='voicemode' checked={genVoiceover.mode === 'manual'} onChange={() => setGenVoiceover((v) => ({ ...v, mode: 'manual' }))} />
-                            <div className='choice-body'>
-                              <div className='choice-title'>Choose a voice</div>
-                              <div className='choice-desc'>Pick a specific voice from your ElevenLabs account/premade voices.</div>
-                            </div>
-                          </label>
-                        </div>
-
-                        {genVoiceover.mode === 'manual' && (
-                          <div style={{ marginBottom: 10 }}>
-                            <VoicePickerList
-                              voices={voices}
-                              value={genVoiceover.voiceId || ''}
-                              onSelect={(id) => { const v = voices.find((x) => x.id === id); setGenVoiceover((vv) => ({ ...vv, voiceId: id, voiceName: v ? v.name : '' })); }}
-                              gender={gender}
-                              onGenderChange={changeGender}
-                              allowAuto={false}
-                              loading={voicesLoading}
-                              error={voicesError}
-                              onRetry={() => loadVoices(true)}
-                              onToast={showToast}
-                              maxHeight={260}
-                            />
-                            {selectedVoice && <p className='tiny' style={{ marginTop: 8 }}>Selected: <b>{selectedVoice.name}</b></p>}
-                          </div>
-                        )}
-
-                        <div className='field-grid'>
-                          <div>
-                            <label>Voice language</label>
-                            <select value='same' disabled>
-                              <option value='same'>Same as captions</option>
-                            </select>
-                            <p className='tiny' style={{ marginTop: 6 }}>Uses the caption language you selected above.</p>
-                          </div>
-                          <div>
-                            <label>Mix mode</label>
-                            <select value={genVoiceover.mix || 'duck'} onChange={(e) => setGenVoiceover((v) => ({ ...v, mix: e.target.value }))}>
-                              <option value='duck'>Add voice (duck original)</option>
-                              <option value='replace'>Replace original audio</option>
-                            </select>
-                          </div>
-                        </div>
-
-                        <div style={{ marginTop: 10 }}>
-                          <label>Voice volume ({Math.round((Number(genVoiceover.volume ?? 0.9)) * 100)}%)</label>
-                          <input type='range' min='0.2' max='1.5' step='0.05' value={genVoiceover.volume ?? 0.9} onChange={(e) => setGenVoiceover((v) => ({ ...v, volume: Number(e.target.value) }))} />
-                          {genVoiceover.mix === 'duck' && <p className='tiny' style={{ marginTop: 6 }}>Original audio will be lowered to about 15% under the voiceover.</p>}
-                        </div>
-
-                        <label style={{ display: 'flex', gap: 8, alignItems: 'center', marginTop: 10 }}>
-                          <input type='checkbox' checked={!!genVoiceover.allowNoVoiceFallback} onChange={(e) => setGenVoiceover((v) => ({ ...v, allowNoVoiceFallback: e.target.checked }))} />
-                          <span className='tiny'>Finish without voice if it fails (off by default). When off, a voice error stops the job and shows Retry voice.</span>
-                        </label>
-
-                        <div style={{ marginTop: 10, padding: 10, background: '#101014', border: '1px solid #2a2a2f', borderRadius: 10 }}>
-                          <div className='tiny'>Estimated voiceover characters: <b style={{ color: overFree ? '#f6c36a' : '#ddd' }}>{estChars.toLocaleString()}</b> ({clipCount} clip{clipCount===1?'':'s'} × ~{Math.round(avgSec)}s)</div>
-                          {overFree && <div className='warn' style={{ marginTop: 6, marginBottom: 0 }}>This may be larger than the ElevenLabs free plan monthly limit (often around 10,000 characters). Check your ElevenLabs plan before generating.</div>}
-                          <div className='tiny' style={{ marginTop: 6 }}>If the selected voice is not allowed on your ElevenLabs plan, ClipFlix will fall back to a premade voice and note it in Activity.</div>
-                        </div>
-
-                        {(() => {
-                          const savedVo = (project?.options && project.options.voiceover) || {};
-                          const savedName = savedVo.selectedVoiceName || savedVo.selectedVoiceId;
-                          const savedReason = savedVo.reason;
-                          const lastChars = savedVo.lastCharsUsed;
-                          if (!savedName && !savedReason) return null;
-                          return (
-                            <div style={{ marginTop: 10, padding: 10, background: '#0d1117', border: '1px solid #263041', borderRadius: 10 }}>
-                              <div className='tiny' style={{ color: '#9ecbff', marginBottom: 4 }}>Last voiceover</div>
-                              {savedName && <div className='tiny'>Voice: <b style={{ color: '#ddd' }}>{savedName}</b></div>}
-                              {savedReason && <div className='tiny' style={{ marginTop: 4 }}>Reason: {savedReason}</div>}
-                              {typeof lastChars === 'number' && <div className='tiny' style={{ marginTop: 4 }}>Characters used last run: {Number(lastChars).toLocaleString()}</div>}
-                            </div>
-                          );
-                        })()}
-
-                        {clips.some((c) => c.status === 'ready') && (
-                          <div style={{ marginTop: 10, display: 'flex', gap: 8, flexWrap: 'wrap', alignItems: 'center' }}>
-                            <button type='button' className='btn ghost small' disabled={busy || !genVoiceover.enabled} onClick={() => startStage('generate', { voiceoverOnly: true })}>
-                              {busy ? 'Starting...' : 'Re-run voice only'}
-                            </button>
-                            <span className='tiny'>Keeps existing clips and timings; only regenerates voice audio.</span>
-                          </div>
-                        )}
-                      </div>
-                    );
-                  })()}
-                </div>}
+                )}
 
                 <details className='advanced' style={{ marginTop: 10 }}>
                   <summary>Advanced options</summary>
@@ -1603,11 +1560,36 @@ export default function ProjectPage() {
               ))}
             </div>
 
-            {tab === 'clips' && <ClipsTab clips={clips} onToast={showToast} onRerender={rerenderClip} busy={busy} onEdit={(c) => setEditingClip(c)} />}
+            {tab === 'clips' && <ClipsTab clips={clips} onToast={showToast} onRerender={rerenderClip} busy={busy} onEdit={(c) => setEditingClip(c)} onAddVoice={() => openVoiceSheet('clip')} />}
             {tab === 'dubs' && <DubsTab dubEntries={dubEntries} project={project} onToast={showToast} onDeleteLang={(lang) => setConfirmAction({ type: 'delete_dub', lang })} />}
             {tab === 'transcript' && <TranscriptTab transcript={transcript} project={project} />}
             {tab === 'insights' && <InsightsTab project={project} />}
             {tab === 'activity' && <ActivityTab project={project} job={job} />}
+
+            <AddVoiceSheet
+              open={!!voiceSheetFor}
+              onClose={() => setVoiceSheetFor(null)}
+              voices={voices}
+              voicesLoading={voicesLoading}
+              voicesError={voicesError}
+              onRetryVoices={() => loadVoices(true)}
+              value={voiceDraft}
+              onChange={(patch) => setVoiceDraft((v) => ({...v, ...patch}))}
+              onSubmit={submitVoice}
+              submitLabel={voiceStatus === 'failed' ? 'Retry voice' : (voiceStatus === 'voiced' ? 'Update voice' : 'Add voice')}
+              estimatedChars={voiceEstimateChars}
+              projectId={project.id}
+              onToast={showToast}
+              busy={busy}
+              onRenderWithoutVoice={() => {
+                setVoiceSheetFor(null);
+                const type = project?.options?.outputType;
+                if (type === 'animation') return startStage('render_animation');
+                if (type === 'story') return startStage('story_render', {voiceoverOverride: {...voiceCfg, enabled: false}});
+                return startStage('generate', {voiceoverOverride: {...voiceCfg, enabled: false}});
+              }}
+              onApplyShortened={applyShortenedNarration}
+            />
           </>
         )}
         {confirmAction === 'delete' && (
@@ -1991,7 +1973,7 @@ async function resolveOutputParts(ref, downloadName) {
   return resolveOutputRefs(ref, supabase, downloadName);
 }
 
-function ClipItem({ c, onToast, onRerender, onEdit, busy }) {
+function ClipItem({ c, onToast, onRerender, onEdit, busy, onAddVoice }) {
   const [rerendering, setRerendering] = useState(false);
   const engineVal = c.engine === 'remotion' ? 'remotion' : 'ffmpeg';
   const rawOutputs = (c.outputs && typeof c.outputs === 'object' && Object.keys(c.outputs).length) ? c.outputs : (c.output_path ? { '9:16': c.output_path } : {});
@@ -2163,6 +2145,9 @@ function ClipItem({ c, onToast, onRerender, onEdit, busy }) {
         ))}
         <button className='btn ghost small' onClick={shareClip} disabled={sharing || !viewUrl}>{sharing ? 'Sharing...' : 'Share'}</button>
         <CopyPost clip={c} onToast={onToast} />
+        {onAddVoice && c.status === 'ready' && (
+          <button className='btn ghost small' onClick={() => onAddVoice(c)} disabled={busy}>Add voice</button>
+        )}
         {onEdit && c.kind !== 'story' && (
           <button className='btn ghost small' onClick={() => onEdit(c)}>Edit</button>
         )}
@@ -2542,9 +2527,9 @@ function StoryboardPanel({ project, storyboard, busy, onStart, onReload, showToa
   );
 }
 
-function ClipsTab({ clips, onToast, onRerender, busy, onEdit }) {
+function ClipsTab({ clips, onToast, onRerender, busy, onEdit, onAddVoice }) {
   if (!clips.length) return <div className='empty'><div className='big'>✂️</div><h3>No clips yet</h3><p>Clips will appear here when processing finishes.</p></div>;
-  return <div>{clips.map((c) => <ClipItem key={c.id} c={c} onToast={onToast} onRerender={onRerender} busy={busy} onEdit={onEdit} />)}</div>;
+  return <div>{clips.map((c) => <ClipItem key={c.id} c={c} onToast={onToast} onRerender={onRerender} busy={busy} onEdit={onEdit} onAddVoice={onAddVoice} />)}</div>;
 }
 function srtTime(t) {
   const n = Math.max(0, Number(t) || 0);

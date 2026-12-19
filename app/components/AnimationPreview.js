@@ -20,7 +20,7 @@ export default function AnimationPreview({
     : Math.max(2, sceneDurations(plan).reduce((n, d) => n + d, 0));
   const durationInFrames = Math.max(30, Math.round(duration * 30));
   return (
-    <div style={{maxWidth: format === '16:9' ? 520 : 260, margin: '0 auto'}}>
+    <div style={{width: '100%', maxWidth: format === '16:9' ? 520 : 320, margin: '0 auto'}}>
       <div style={{borderRadius: 14, overflow: 'hidden', border: '1px solid #2a2a36', background: '#050507', width: '100%', aspectRatio: `${width} / ${height}`}}>
         <Player
           component={AnimationVideo}

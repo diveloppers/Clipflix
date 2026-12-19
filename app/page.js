@@ -6,11 +6,10 @@ import { supabase } from '../lib/supabase';
 import { getStorageUsage, uploadSourceParts, SOURCE_PART_BYTES, STORAGE_LIMIT_BYTES, STORAGE_WARN_BYTES } from '../lib/storage';
 import { getOrphanObjects, removeOrphanObjects } from '../lib/storageDelete';
 import { THEMES, DEFAULT_THEME, getStoredTheme, applyTheme, THEME_KEY } from '../lib/theme';
-import { VoicePickerSheet } from './components/VoicePicker';
 import { CaptionFontPreviewBlock } from './components/CaptionPreview';
 import RemotionOptions, { remotionEstimateText } from './components/RemotionOptions';
 import { CAPTION_FONT_OPTIONS, normalizeCaptionFont } from '../lib/captionFonts';
-import { PREMADE_VOICES, mergeVoices, getCachedVoiceList, fetchVoicesWithRetry, normalizeGender } from '../lib/voices';
+import { PREMADE_VOICES, mergeVoices, getCachedVoiceList, fetchVoicesWithRetry } from '../lib/voices';
 import { useBackLayer, backOne, pushSameLayerState } from '../lib/back';
 import { AppShell } from './components/AppShell';
 import { PageHeader, StatCard, SectionHead, DemoTag, ProgressBar } from './components/ui';
@@ -259,6 +258,14 @@ function Dashboard() {
   const [confirmError, setConfirmError] = useState('');
   const [cleanup, setCleanup] = useState(null);
   const { items: toasts, push: toast } = useToasts();
+
+  // Deep links used by the layout checker (and shareable tabs): /?tab=create
+  useEffect(() => {
+    try {
+      const t = new URLSearchParams(window.location.search).get('tab');
+      if (t && ['home', 'create', 'projects', 'templates', 'account', 'processing', 'notifications'].includes(t)) setTab(t);
+    } catch { /* ignore */ }
+  }, []);
 
   useBackLayer(tab !== 'home', (state) => {
     setTab((state && state.cfTab) || 'home');
@@ -1092,7 +1099,25 @@ function VoiceTestCard() {
   const [voicesError, setVoicesError] = useState('');
   const [testing, setTesting] = useState(false);
   const [result, setResult] = useState({ status: 'idle', message: '', env: '' });
+  const [credit, setCredit] = useState(null);
+  const [creditLoading, setCreditLoading] = useState(false);
   const audioRef = useRef(null);
+
+  async function loadCredit() {
+    setCreditLoading(true);
+    try {
+      const { data: sess } = await supabase.auth.getSession();
+      const token = sess?.session?.access_token;
+      if (!token) { setCredit({available: false, error: 'Not signed in.'}); return; }
+      const r = await fetch('/api/voices/credits', {headers: {Authorization: 'Bearer ' + token}});
+      const j = await r.json().catch(() => ({}));
+      setCredit(j && typeof j === 'object' ? j : {available: false, error: 'Could not read credits.'});
+    } catch (e) {
+      setCredit({available: false, error: String(e?.message || e)});
+    } finally {
+      setCreditLoading(false);
+    }
+  }
 
   async function loadVoices() {
     setLoadingVoices(true); setVoicesError('');
@@ -1113,7 +1138,7 @@ function VoiceTestCard() {
     }
   }
 
-  useEffect(() => { loadVoices(); }, []);
+  useEffect(() => { loadVoices(); loadCredit(); }, []);
 
   async function testVoice() {
     setTesting(true);
@@ -1152,6 +1177,20 @@ function VoiceTestCard() {
     <div className='card' style={{ marginBottom: 0 }}>
       <h2 className='section-title'>Voice (ElevenLabs)</h2>
       <p className='muted' style={{ marginTop: 0 }}>Test your ElevenLabs key and hear the selected voice. This makes a real "Hello" request.</p>
+      <div className='voice-credit-card' style={{marginBottom: 10}}>
+        <div className='voice-credit-head'>
+          <b>ElevenLabs credits</b>
+          <button type='button' className='btn ghost small' onClick={loadCredit} disabled={creditLoading}>{creditLoading ? 'Checking…' : 'Refresh'}</button>
+        </div>
+        {credit ? (credit.available === false
+          ? <div className='tiny'>{credit.error || 'Could not check ElevenLabs credits.'}</div>
+          : <div className='tiny'>
+              {Math.max(0, Number(credit.remaining) || 0).toLocaleString()} of {Number(credit.limit || 0).toLocaleString()} characters left
+              {credit.resetAt ? ` · resets ${new Date(credit.resetAt).toLocaleDateString()}` : ''}
+              {credit.tier ? ` · ${credit.tier} plan` : ''}
+            </div>)
+          : <div className='tiny'>{creditLoading ? 'Checking your ElevenLabs plan…' : 'Credits not checked yet.'}</div>}
+      </div>
       <div style={{ display: 'flex', gap: 8, alignItems: 'center', flexWrap: 'wrap' }}>
         <select className='input' value={voiceId} onChange={(e) => setVoiceId(e.target.value)} style={{ minWidth: 220, flex: 1 }}>
           {(voices.length ? voices : [{ id: '21m00Tcm4TlvDq8ikWAM', name: 'Rachel' }]).map((v) => (
@@ -1750,11 +1789,7 @@ function VideoModeCard({ mode, toast, voices, voicesLoading, voicesError, onRetr
   const [artStyleText, setArtStyleText] = useState('');
   const [storyFormat, setStoryFormat] = useState('9:16');
   const [storyCaptions, setStoryCaptions] = useState(true);
-  const [voiceEnabled, setVoiceEnabled] = useState(true);
-  const [voiceMode, setVoiceMode] = useState('auto');
-  const [voiceId, setVoiceId] = useState('');
-  const [voiceGender, setVoiceGender] = useState('all');
-  const [voiceSheet, setVoiceSheet] = useState(false);
+  const [voiceEnabled, setVoiceEnabled] = useState(false);
   const [rights, setRights] = useState(false);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState('');
@@ -1800,7 +1835,7 @@ function VideoModeCard({ mode, toast, voices, voicesLoading, voicesError, onRetr
       } else if (mode === 'voiceover') {
         options = {
           ...base, captions: true, outputType: 'shorts', maxClips: Number(maxClips),
-          voiceover: { enabled: true, mode: voiceMode, voiceId: voiceMode === 'manual' ? voiceId : '', voiceName: '', mix: 'duck', volume: 0.9, language: 'same', gender: voiceGender || 'all' },
+          voiceover: { enabled: !!voiceEnabled, mode: 'auto', voiceId: '', voiceName: '', mix: 'duck', volume: 0.9, language: 'same', gender: 'all' },
           autoStartStage: 'generate',
         };
       } else if (mode === 'long') {
@@ -1811,14 +1846,14 @@ function VideoModeCard({ mode, toast, voices, voicesLoading, voicesError, onRetr
         const story = {
           angle: storyAngle, angleText: storyAngleText || '', tone: storyTone || 'cinematic', lengthSec: storySec,
           artStyle, artStyleText: artStyleText || '', format: storyFormat || '9:16',
-          captions: !!storyCaptions, voiceEnabled: !!voiceEnabled, voiceMode: voiceMode || 'auto',
-          voiceId: voiceMode === 'manual' ? (voiceId || '') : '', voiceGender: voiceGender || 'all', ideaText: '',
+          captions: !!storyCaptions, voiceEnabled: !!voiceEnabled, voiceMode: 'auto',
+          voiceId: '', voiceGender: 'all', ideaText: '',
           captionSize: 'large', captionFont: normalizeCaptionFont(captionFont), language: language || 'auto', rightsOk: true,
           ...renderOpts,
         };
         options = {
           outputType: 'story', language: language || 'auto', captionSize: 'large', captionFont: normalizeCaptionFont(captionFont), captionStyle: 'bold', hookOverlay: false,
-          voiceover: { enabled: !!voiceEnabled, mode: voiceMode || 'auto', voiceId: voiceMode === 'manual' ? (voiceId || '') : '', voiceName: '', mix: 'replace', volume: 1.0, language: 'same', gender: voiceGender || 'all' },
+          voiceover: { enabled: !!voiceEnabled, mode: 'auto', voiceId: '', voiceName: '', mix: 'replace', volume: 1.0, language: 'same', gender: 'all' },
           story, autoStartStage: 'story_script',
           ...renderOpts,
         };
@@ -1863,21 +1898,6 @@ function VideoModeCard({ mode, toast, voices, voicesLoading, voicesError, onRetr
   }
   if (selectedMode !== mode) return null;
 
-  const voiceValue = (voiceMode === 'manual' && voiceId) ? voiceId : '';
-  const selectedVoice = (voices || []).find((v) => v.id === voiceId);
-  const voiceLabel = (voiceMode === 'manual' && selectedVoice)
-    ? `${selectedVoice.name}${selectedVoice.gender ? ` (${selectedVoice.gender})` : ''}`
-    : ('Auto' + (voiceGender && voiceGender !== 'all' ? ` (${voiceGender})` : ' (AI picks)'));
-  const openVoiceSheet = () => setVoiceSheet(true);
-  const handleVoiceGender = (g) => {
-    setVoiceGender(g);
-    if (voiceMode === 'manual') {
-      const cur = (voices || []).find((v) => v.id === voiceId);
-      const ng = normalizeGender(g);
-      if (ng && cur && normalizeGender(cur.gender) !== ng) { setVoiceMode('auto'); setVoiceId(''); }
-    }
-  };
-
   const clipLenSecMap = { '15-30': 22.5, '30-60': 45, '60-90': 75, '90-180': 135 };
   const storySec = Number(storyLen) || 60;
   const animatedAvailable = mode !== 'long' && mode !== 'voiceover' && (mode !== 'story' || storySec <= 180);
@@ -1911,7 +1931,6 @@ function VideoModeCard({ mode, toast, voices, voicesLoading, voicesError, onRetr
               <OptionRow label='Caption size' value={labelFor(CAPTION_SIZE_OPTIONS, captionSize)} onClick={() => setSheet({ title: 'Caption size', options: CAPTION_SIZE_OPTIONS, value: captionSize, onSelect: setCaptionSize })} />
               <OptionRow label='Font style' value={labelFor(CAPTION_FONT_OPTIONS, captionFont)} onClick={() => setSheet({ title: 'Font style', options: CAPTION_FONT_OPTIONS, value: captionFont, onSelect: setCaptionFont })} />
             </>)}
-            {mode === 'voiceover' && <OptionRow label='Voice' value={voiceLabel} onClick={openVoiceSheet} />}
           </>}
           {mode === 'long' && <>
             <OptionRow label='Length' value='10–15 minutes (one 16:9 cut)' onClick={() => setSheet({ title: 'Length', options: [['10-15', '10–15 minutes (one 16:9 cut)']], value: '10-15', onSelect: () => {} })} />
@@ -1939,12 +1958,21 @@ function VideoModeCard({ mode, toast, voices, voicesLoading, voicesError, onRetr
             <OptionRow label='Format' value={labelFor(FORMAT_OPTIONS, storyFormat)} onClick={() => setSheet({ title: 'Format', options: FORMAT_OPTIONS, value: storyFormat, onSelect: setStoryFormat })} />
             <OptionRow label='Captions' value={storyCaptions ? 'On' : 'Off'} onClick={() => setSheet({ title: 'Captions', options: [[true, 'On'], [false, 'Off']], value: storyCaptions, onSelect: (v) => setStoryCaptions(!!v) })} />
             {storyCaptions && <OptionRow label='Font style' value={labelFor(CAPTION_FONT_OPTIONS, captionFont)} onClick={() => setSheet({ title: 'Font style', options: CAPTION_FONT_OPTIONS, value: captionFont, onSelect: setCaptionFont })} />}
-            <OptionRow label='AI voiceover' value={voiceEnabled ? 'On' : 'Off'} onClick={() => setSheet({ title: 'AI voiceover', options: [[true, 'On'], [false, 'Off']], value: voiceEnabled, onSelect: (v) => setVoiceEnabled(!!v) })} />
-            {voiceEnabled && <OptionRow label='Voice' value={voiceLabel} onClick={openVoiceSheet} />}
           </>}
           <OptionRow label='Keep source for re-runs' value={keepSource ? 'On' : 'Off'} onClick={() => setSheet({ title: 'Keep source for re-runs', options: [[true, 'On'], [false, 'Off']], value: keepSource, onSelect: (v) => setKeepSource(!!v) })} />
         </div>
         <p className='tiny' style={{ marginTop: 6, marginBottom: 0 }}>{keepSource ? 'Stored source parts stay after generation so you can re-run with new options. Free space can remove them later.' : 'Stored source parts are deleted automatically after a successful generation.'}</p>
+
+        <div className='toggle-row' style={{marginTop: 10}}>
+          <div>
+            <div className='tlabel'>Add voice now</div>
+            <div className='tdesc'>Off by default. You can add voice later from the project page.</div>
+          </div>
+          <label className='switch'>
+            <input type='checkbox' checked={!!voiceEnabled} onChange={(e) => setVoiceEnabled(e.target.checked)} />
+            <span className='slider' />
+          </label>
+        </div>
 
         <RemotionOptions
           inputName={'video-mode-engine-' + mode}
@@ -2003,25 +2031,6 @@ function VideoModeCard({ mode, toast, voices, voicesLoading, voicesError, onRetr
         <button className='btn block' style={{ marginTop: 12 }} onClick={start} disabled={busy || (needsRights && !rights)}>{busy ? (uploadProgress ? 'Uploading...' : 'Starting...') : 'Start'}</button>
       </div>
       <PickerSheet sheet={sheet} onClose={() => setSheet(null)} />
-      <VoicePickerSheet
-        open={voiceSheet}
-        title='Voice'
-        voices={voices}
-        loading={voicesLoading}
-        error={voicesError}
-        onRetry={onRetryVoices}
-        value={voiceValue}
-        gender={voiceGender}
-        onGenderChange={handleVoiceGender}
-        allowAuto
-        autoLabel={'Auto' + (voiceGender && voiceGender !== 'all' ? ` (${voiceGender})` : ' (AI picks)')}
-        onSelect={(id) => {
-          if (!id) { setVoiceMode('auto'); setVoiceId(''); }
-          else { setVoiceMode('manual'); setVoiceId(id); }
-        }}
-        onClose={() => setVoiceSheet(false)}
-        onToast={toast}
-      />
     </div>
   );
 }
@@ -2042,11 +2051,7 @@ function IdeaVideoCard({ toast, usage, voices, voicesLoading, voicesError, onRet
   const [renderEngine, setRenderEngine] = useState('ffmpeg');
   const [renderCaptionPreset, setRenderCaptionPreset] = useState('pop');
   const [renderTheme, setRenderTheme] = useState('viral');
-  const [voiceEnabled, setVoiceEnabled] = useState(true);
-  const [voiceMode, setVoiceMode] = useState('auto');
-  const [voiceId, setVoiceId] = useState('');
-  const [voiceGender, setVoiceGender] = useState('all');
-  const [voiceSheet, setVoiceSheet] = useState(false);
+  const [voiceEnabled, setVoiceEnabled] = useState(false);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState('');
   const [sheet, setSheet] = useState(null);
@@ -2076,15 +2081,15 @@ function IdeaVideoCard({ toast, usage, voices, voicesLoading, voicesError, onRet
       const story = {
         angle: '60s_story', angleText: '', tone: tone || 'cinematic', lengthSec, artStyle, artStyleText: artStyleText || '',
         format: format || '9:16', captions: !!captions, voiceEnabled: !!voiceEnabled,
-        voiceMode: voiceMode || 'auto', voiceId: voiceMode === 'manual' ? (voiceId || '') : '',
-        voiceGender: voiceGender || 'all',
+        voiceMode: 'auto', voiceId: '',
+        voiceGender: 'all',
         ideaText: ideaText.trim(), captionSize: 'large', captionFont: normalizeCaptionFont(captionFont), language: language || 'auto',
         ...renderOpts,
       };
       const options = {
         ideaText: ideaText.trim(), outputType: 'story', language: language || 'auto', captionSize: 'large', captionFont: normalizeCaptionFont(captionFont),
         captionStyle: 'bold', hookOverlay: false,
-        voiceover: { enabled: !!voiceEnabled, mode: voiceMode || 'auto', voiceId: voiceMode === 'manual' ? (voiceId || '') : '', voiceName: '', mix: 'replace', volume: 1.0, language: 'same', gender: voiceGender || 'all' },
+        voiceover: { enabled: !!voiceEnabled, mode: 'auto', voiceId: '', voiceName: '', mix: 'replace', volume: 1.0, language: 'same', gender: 'all' },
         story,
         ...renderOpts,
       };
@@ -2113,20 +2118,6 @@ function IdeaVideoCard({ toast, usage, voices, voicesLoading, voicesError, onRet
   }
   if (selectedMode !== 'idea') return null;
 
-  const voiceValue = (voiceMode === 'manual' && voiceId) ? voiceId : '';
-  const selectedVoice = (voices || []).find((v) => v.id === voiceId);
-  const voiceLabel = (voiceMode === 'manual' && selectedVoice)
-    ? `${selectedVoice.name}${selectedVoice.gender ? ` (${selectedVoice.gender})` : ''}`
-    : ('Auto' + (voiceGender && voiceGender !== 'all' ? ` (${voiceGender})` : ' (AI picks)'));
-  const openVoiceSheet = () => setVoiceSheet(true);
-  const handleVoiceGender = (g) => {
-    setVoiceGender(g);
-    if (voiceMode === 'manual') {
-      const cur = (voices || []).find((v) => v.id === voiceId);
-      const ng = normalizeGender(g);
-      if (ng && cur && normalizeGender(cur.gender) !== ng) { setVoiceMode('auto'); setVoiceId(''); }
-    }
-  };
   const durationOptions = lengthKind === 'short' ? IDEA_SHORT_OPTIONS : IDEA_LONG_OPTIONS;
   const durationValue = lengthKind === 'short' ? shortLen : longLen;
   const animatedAvailable = lengthSec <= 180;
@@ -2154,8 +2145,17 @@ function IdeaVideoCard({ toast, usage, voices, voicesLoading, voicesError, onRet
           {artStyle === 'custom' && <input value={artStyleText} onChange={(e) => setArtStyleText(e.target.value)} placeholder='e.g. cinematic 3D, pastel colors' />}
           <OptionRow label='Captions' value={captions ? 'On' : 'Off'} onClick={() => setSheet({ title: 'Captions', options: [[true, 'On'], [false, 'Off']], value: captions, onSelect: (v) => setCaptions(!!v) })} />
           {captions && <OptionRow label='Font style' value={labelFor(CAPTION_FONT_OPTIONS, captionFont)} onClick={() => setSheet({ title: 'Font style', options: CAPTION_FONT_OPTIONS, value: captionFont, onSelect: setCaptionFont })} />}
-          <OptionRow label='AI voiceover' value={voiceEnabled ? 'On (ElevenLabs)' : 'Off (captions only)'} onClick={() => setSheet({ title: 'AI voiceover', options: [[true, 'On (ElevenLabs)'], [false, 'Off (captions only)']], value: voiceEnabled, onSelect: (v) => setVoiceEnabled(!!v) })} />
-          {voiceEnabled && <OptionRow label='Voice' value={voiceLabel} onClick={openVoiceSheet} />}
+        </div>
+
+        <div className='toggle-row' style={{marginTop: 10}}>
+          <div>
+            <div className='tlabel'>Add voice now</div>
+            <div className='tdesc'>Off by default. You can add voice later from the project page.</div>
+          </div>
+          <label className='switch'>
+            <input type='checkbox' checked={!!voiceEnabled} onChange={(e) => setVoiceEnabled(e.target.checked)} />
+            <span className='slider' />
+          </label>
         </div>
 
         <RemotionOptions
@@ -2208,25 +2208,6 @@ function IdeaVideoCard({ toast, usage, voices, voicesLoading, voicesError, onRet
         <button className='btn block' style={{ marginTop: 12 }} onClick={start} disabled={busy || !ideaText.trim()}>{busy ? 'Starting...' : 'Start'}</button>
       </div>
       <PickerSheet sheet={sheet} onClose={() => setSheet(null)} />
-      <VoicePickerSheet
-        open={voiceSheet}
-        title='Voice'
-        voices={voices}
-        loading={voicesLoading}
-        error={voicesError}
-        onRetry={onRetryVoices}
-        value={voiceValue}
-        gender={voiceGender}
-        onGenderChange={handleVoiceGender}
-        allowAuto
-        autoLabel={'Auto' + (voiceGender && voiceGender !== 'all' ? ` (${voiceGender})` : ' (AI picks)')}
-        onSelect={(id) => {
-          if (!id) { setVoiceMode('auto'); setVoiceId(''); }
-          else { setVoiceMode('manual'); setVoiceId(id); }
-        }}
-        onClose={() => setVoiceSheet(false)}
-        onToast={toast}
-      />
     </div>
   );
 }
@@ -2237,6 +2218,14 @@ function NewProjectTab({ toast, projects = [], storageUsage, storageBytes, stora
   const [voicesError, setVoicesError] = useState('');
   const [usage, setUsage] = useState({ cfToday: 0, voiceMonth: 0, loaded: false });
   const [selectedMode, setSelectedMode] = useState(null);
+
+  // Deep link used by the layout checker: /?tab=create&mode=animation
+  useEffect(() => {
+    try {
+      const m = new URLSearchParams(window.location.search).get('mode');
+      if (m && ['captions', 'post', 'voiceover', 'long', 'story', 'idea', 'animation'].includes(m)) setSelectedMode(m);
+    } catch { /* ignore */ }
+  }, []);
 
   const loadVoices = useCallback(async (force = false) => {
     setVoicesLoading(true);

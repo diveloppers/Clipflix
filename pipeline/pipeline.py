@@ -5192,7 +5192,21 @@ def run_voiceover_only_main():
     picked = [{'start': float(c.get('start_seconds') or 0), 'end': float(c.get('end_seconds') or 0), 'title': c.get('title') or '', 'hook': c.get('hook') or ''} for c in ready]
     enabled, voice_id, voice_name, reason, vo_warnings = resolve_voiceover_config(options, language=language, caption_language=caption_language, segs=caption_segs, picked=picked)
     if not enabled or not voice_id:
-        raise RuntimeError((vo_warnings and vo_warnings[0]) or 'Voiceover could not be configured.')
+        err_msg = (vo_warnings and vo_warnings[0]) or 'Voiceover could not be configured.'
+        try:
+            proj_rows = rest('projects?id=eq.' + cfg['projectId'] + '&select=options,status&limit=1', 'GET')
+            cur_opts = {}
+            if isinstance(proj_rows, list) and proj_rows and isinstance(proj_rows[0].get('options'), dict):
+                cur_opts = dict(proj_rows[0].get('options') or {})
+            cur_vo = dict(cur_opts.get('voiceover') or {})
+            cur_vo.update({'lastError': err_msg, 'lastErrorAt': int(time.time())})
+            cur_opts['voiceover'] = cur_vo
+            patch('projects', 'id=eq.' + cfg['projectId'], {'options': cur_opts, 'status': 'done', 'error': None})
+        except Exception as e:
+            log('could not store voice error: ' + safe_msg(e))
+        patch('jobs', 'id=eq.' + cfg['jobId'], {'status': 'done', 'progress': 100, 'stage': 'Voice not added'})
+        log('voiceover skipped: ' + err_msg[:300])
+        return
 
     # Persist chosen voice on project options for UI
     try:
@@ -8300,6 +8314,43 @@ def story_save_project(body):
     patch('projects', 'id=eq.' + cfg['projectId'], body)
 
 
+def voice_error_patch(options, voiceover_cfg, err_msg, total_chars=0):
+    """Project update for a voice failure. It deliberately has no status key:
+    the project keeps whatever status it already had (never 'failed')."""
+    opts2 = dict(options or {})
+    vo2 = dict(voiceover_cfg or {})
+    vo2['lastError'] = str(err_msg or 'Voice failed')[:800]
+    vo2['lastErrorAt'] = int(time.time())
+    vo2['lastCharsUsed'] = int(total_chars or 0)
+    opts2['voiceover'] = vo2
+    return {'options': opts2, 'error': None}
+
+
+VOICE_TRANSIENT_STATUSES = {'queued', 'fetching', 'downloading', 'transcribing', 'analyzing', 'rendering', 'scripting', 'imaging', 'voicing'}
+
+
+def voice_prior_status(project):
+    """Best meaningful status to keep after a voice failure.
+
+    /api/start sets a transient status (voicing/rendering) before the worker
+    runs, so reading project.status alone would restore the transient value.
+    """
+    project = project or {}
+    st = str(project.get('status') or '')
+    if st and st not in VOICE_TRANSIENT_STATUSES:
+        return st
+    storyboard = project.get('storyboard') if isinstance(project.get('storyboard'), dict) else {}
+    scenes = storyboard.get('scenes') if isinstance(storyboard.get('scenes'), list) else []
+    has_render = bool(project.get('output_path') or project.get('final_path')) or any(
+        isinstance(s, dict) and s.get('render_path') for s in scenes
+    )
+    if has_render:
+        return 'done'
+    if scenes:
+        return 'storyboard_ready'
+    return 'fetched'
+
+
 def story_get_transcript():
     try:
         rows = rest('transcripts?project_id=eq.' + cfg['projectId'] + '&select=id,language,segments,full_text&limit=1', 'GET')
@@ -9725,18 +9776,19 @@ def story_voice_main():
         raise RuntimeError('No storyboard scenes found.')
     voiceover_cfg = options.get('voiceover') if isinstance(options.get('voiceover'), dict) else {}
     voice_requested = bool(voiceover_cfg.get('enabled', True))
-    allow_no_voice_fallback = bool(voiceover_cfg.get('allowNoVoiceFallback', False))
+    prior_status = voice_prior_status(project)
     if not voice_requested:
-        # Nothing to voice; mark as ready.
-        story_save_project({'status': 'voiced', 'error': None})
+        # Nothing to voice; keep the project where it was (storyboard_ready for
+        # animations, done for finished renders).
+        story_save_project({'status': prior_status or 'voiced', 'error': None})
         patch('jobs', 'id=eq.' + cfg['jobId'], {'status': 'done', 'progress': 100, 'stage': 'Voiceover skipped (disabled)'})
         return
     if not elevenlabs_key():
-        err_msg = 'Voiceover is enabled but ELEVENLABS_API_KEY is missing. Add it in Vercel environment variables (Production/Preview/Development as needed) or turn voiceover off.'
+        err_msg = 'Voiceover is enabled but ELEVENLABS_API_KEY is missing. Add it in Vercel environment variables or add voice later.'
         _story_log_elevenlabs(success=False, characters=0, latency_ms=0, model='', voice_id='', scene_index=None, error=err_msg)
-        story_save_project({'status': 'failed', 'error': err_msg})
-        patch('jobs', 'id=eq.' + cfg['jobId'], {'status': 'failed', 'stage': 'Voiceover failed', 'error': err_msg[:500]})
-        raise RuntimeError(err_msg)
+        story_save_project({**voice_error_patch(options, voiceover_cfg, err_msg), 'status': prior_status or 'storyboard_ready'})
+        patch('jobs', 'id=eq.' + cfg['jobId'], {'status': 'done', 'progress': 100, 'stage': 'Voice not added (missing API key)'})
+        return
 
     storyboard['scenes'] = scenes
     scenes, resolved_language = _story_proofread_scenes(project, options, story, storyboard, scenes)
@@ -9784,10 +9836,13 @@ def story_voice_main():
 
     total_chars = 0
     voice_warnings = []
+    voice_error = ''
     total_scenes = max(1, len(scenes))
     story_step(2, 'Preparing voiceover', 'voicing')
     story_save_project({'status': 'voicing', 'error': None})
     for i, sc in enumerate(scenes):
+        if voice_error:
+            break
         if not isinstance(sc, dict):
             continue
         story_step(2 + int(90 * i / total_scenes), f'Voicing scene {i+1}/{len(scenes)}', 'voicing')
@@ -9809,27 +9864,12 @@ def story_voice_main():
         except Exception as e:
             detail = safe_msg(getattr(e, 'detail', '') or str(e))
             status = getattr(e, 'status_code', None) or getattr(e, 'status', None)
-            err_msg = f"Voiceover failed for scene {i+1}: {detail[:400]}"
-            log(err_msg)
+            voice_error = f"Voiceover failed for scene {i+1}: {detail[:400]}"
+            log(voice_error)
             _story_log_elevenlabs(success=False, characters=len(str(sc.get('narration') or '')), latency_ms=0, model=tts_model, voice_id=voice_id, scene_index=i, error=f'status={status} {detail}')
-            try:
-                opts2 = dict(options)
-                vo2 = dict(voiceover_cfg)
-                vo2['lastError'] = err_msg
-                vo2['lastErrorAt'] = int(time.time())
-                vo2['lastCharsUsed'] = int(total_chars)
-                opts2['voiceover'] = vo2
-                story_save_project({'options': opts2, 'error': err_msg, 'status': 'failed'})
-            except Exception:
-                pass
-            patch('jobs', 'id=eq.' + cfg['jobId'], {'status': 'failed', 'stage': 'Voiceover failed', 'error': err_msg[:500]})
-            if allow_no_voice_fallback:
-                voice_warnings.append(err_msg + ' (continued without voice because fallback is enabled)')
-                sc['audio_path'] = None
-                sc['duration_actual'] = float(sc.get('duration_est') or 4.0)
-                sc['word_timings'] = []
-            else:
-                raise RuntimeError(err_msg)
+            sc['audio_path'] = None
+            sc['duration_actual'] = float(sc.get('duration_est') or 4.0)
+            sc['word_timings'] = []
         storyboard['scenes'] = scenes
         try:
             story_save_project({'storyboard': storyboard, 'status': 'voicing'})
@@ -9844,11 +9884,19 @@ def story_voice_main():
     if voice_gender:
         vo2['gender'] = voice_gender
     vo2['lastCharsUsed'] = int(total_chars)
+    storyboard['scenes'] = scenes
+    if voice_error:
+        # A voice problem must never fail or block the project. Store the error
+        # for the banner, keep the previous status and leave the storyboard safe.
+        story_save_project({**voice_error_patch(options, voiceover_cfg, voice_error, total_chars), 'storyboard': storyboard, 'status': prior_status or 'storyboard_ready'})
+        patch('jobs', 'id=eq.' + cfg['jobId'], {'status': 'done', 'progress': 100, 'stage': 'Voice not added'})
+        log('story voiceover skipped after error: ' + voice_error[:300])
+        return storyboard
     vo2['lastError'] = None
+    vo2['lastErrorAt'] = None
     if voice_warnings:
         vo2['lastWarning'] = ' | '.join(voice_warnings)[:500]
     opts2['voiceover'] = vo2
-    storyboard['scenes'] = scenes
     story_save_project({'storyboard': storyboard, 'options': opts2, 'status': 'voiced', 'error': (' | '.join(voice_warnings)[:500] if voice_warnings else None)})
     try:
         insert('ai_logs', {
@@ -9884,13 +9932,13 @@ def story_render_main():
     voice_requested = bool(voiceover_cfg.get('enabled', True))
     allow_no_voice_fallback = bool(voiceover_cfg.get('allowNoVoiceFallback', False))
     if voice_requested and not elevenlabs_key():
-        err_msg = 'Voiceover is enabled but ELEVENLABS_API_KEY is missing. Add it in Vercel environment variables (Production/Preview/Development as needed) or turn voiceover off.'
+        err_msg = 'Voiceover is enabled but ELEVENLABS_API_KEY is missing. Add it in Vercel environment variables or add voice later.'
         _story_log_elevenlabs(success=False, characters=0, latency_ms=0, model='', voice_id='', scene_index=None, error=err_msg)
-        if not allow_no_voice_fallback:
-            story_save_project({'status': 'failed', 'error': err_msg})
-            patch('jobs', 'id=eq.' + cfg['jobId'], {'status': 'failed', 'stage': 'Voiceover failed', 'error': err_msg[:500]})
-            raise RuntimeError(err_msg)
-        log(err_msg + ' (continuing without voice because allowNoVoiceFallback is on)')
+        try:
+            story_save_project(voice_error_patch(options, voiceover_cfg, err_msg))
+        except Exception:
+            pass
+        log(err_msg + ' (continuing without voice)')
     voice_enabled = voice_requested and bool(elevenlabs_key())
 
     missing = [i for i, sc in enumerate(scenes) if not (isinstance(sc, dict) and sc.get('image_path'))]
@@ -10025,6 +10073,7 @@ def story_render_main():
 
     allow_no_voice_fallback = bool(voiceover_cfg.get('allowNoVoiceFallback', False))
     voice_warnings = []
+    voice_error = ''
     scene_keys = {}
     # Voice stage: reusable rendered scenes are skipped to make Retry resume.
     for i, sc in enumerate(scenes):
@@ -10062,28 +10111,17 @@ def story_render_main():
                 err_msg = f"Voiceover failed for scene {i+1}: {detail[:400]}"
                 log(err_msg)
                 _story_log_elevenlabs(success=False, characters=len(str(sc.get('narration') or '')), latency_ms=0, model=tts_model, voice_id=voice_id, scene_index=i, error=f'status={status} {detail}')
-                # Save error visibly and stop (never produce silent video) unless user opted in.
+                # A voice problem never fails the project: remember it, keep the
+                # storyboard and render the rest without narration.
+                voice_error = err_msg
+                voice_enabled = False
+                sc['audio_path'] = None
+                sc['duration_actual'] = float(sc.get('duration_est') or 4.0)
+                sc['word_timings'] = []
                 try:
-                    opts2 = dict(options)
-                    vo2 = dict(voiceover_cfg)
-                    vo2['lastError'] = err_msg
-                    vo2['lastErrorAt'] = int(time.time())
-                    vo2['lastCharsUsed'] = int(total_chars)
-                    opts2['voiceover'] = vo2
-                    story_save_project({'options': opts2, 'error': err_msg, 'status': 'failed'})
+                    story_save_project(voice_error_patch(options, voiceover_cfg, voice_error, total_chars))
                 except Exception:
                     pass
-                patch('jobs', 'id=eq.' + cfg['jobId'], {'status': 'failed', 'stage': 'Voiceover failed', 'error': err_msg[:500]})
-                if allow_no_voice_fallback:
-                    log('allowNoVoiceFallback is on; continuing without voice after failure')
-                    voice_warnings.append(err_msg + ' (continued without voice because fallback is enabled)')
-                    sc['audio_path'] = None
-                    sc['duration_actual'] = float(sc.get('duration_est') or 4.0)
-                    sc['word_timings'] = []
-                    # disable further voicing for remaining scenes in this run
-                    # (we keep voice_enabled True in metadata but produce no-audio scenes)
-                else:
-                    raise RuntimeError(err_msg)
             story_step(3 + int(30 * (i + 1) / total_scenes), f'Voiced scene {i+1}/{len(scenes)}', 'voicing')
         else:
             sc['duration_actual'] = float(sc.get('duration_est') or 4.0)
@@ -10176,14 +10214,17 @@ def story_render_main():
                     'word_timings': sc.get('word_timings') if isinstance(sc.get('word_timings'), list) else [],
                     'duration_s': dur,
                 })
-            # Never hand off a "voiced" story with missing audio.
+            # Never hand off a "voiced" story with missing audio, but never fail
+            # the project because of voice either: render those scenes silent.
             if voice_enabled and not allow_no_voice_fallback:
                 missing_audio = [si + 1 for si, s in enumerate(story_scenes) if not str(s.get('narrationUrl') or '').strip()]
                 if missing_audio:
-                    err_msg = 'Voiceover is enabled but audio is missing for scene(s): ' + ', '.join(map(str, missing_audio[:8])) + '. Voiceover did not complete, so the render was stopped.'
-                    story_save_project({'status': 'failed', 'error': err_msg})
-                    patch('jobs', 'id=eq.' + cfg['jobId'], {'status': 'failed', 'stage': 'Voiceover failed', 'error': err_msg[:500]})
-                    raise RuntimeError(err_msg)
+                    err_msg = 'Voiceover audio is missing for scene(s): ' + ', '.join(map(str, missing_audio[:8])) + '. Rendering them without voice.'
+                    log(err_msg)
+                    try:
+                        story_save_project(voice_error_patch(options, voiceover_cfg, err_msg))
+                    except Exception:
+                        pass
             crossfade = 9
             total_frames = max(1, total_frames - crossfade * max(0, len(story_scenes) - 1))
             # Word-level caption timings: prefer real audio alignment, fall back to even spacing.
@@ -10699,6 +10740,15 @@ def animation_voice_main():
     return storyboard
 
 
+def animation_sfx_main():
+    project = story_get_project()
+    _animation_generate_sfx(project)
+    project2 = story_get_project()
+    _animation_mix_scenes(project2)
+    patch('jobs', 'id=eq.' + cfg['jobId'], {'status': 'done', 'progress': 100, 'stage': 'Animation sound effects ready'})
+    return project2.get('storyboard') if isinstance(project2, dict) else {}
+
+
 def animation_main():
     stage = cfg.get('stage') or 'animation_script'
     log('animation_main stage=' + str(stage))
@@ -10706,6 +10756,8 @@ def animation_main():
         return animation_script_main()
     if stage in ('animation_voice', 'animation_voice_mix'):
         return animation_voice_main()
+    if stage == 'animation_sfx':
+        return animation_sfx_main()
     raise RuntimeError('Unknown animation stage: ' + str(stage))
 
 

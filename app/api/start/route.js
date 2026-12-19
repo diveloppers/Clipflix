@@ -298,7 +298,7 @@ export async function POST(req) {
   const hasSource = Array.isArray(project.source_parts) && project.source_parts.length > 0;
   const legacyBlobSource = !hasSource && !!project.source_blob_url && /blob\.vercel-storage\.com/i.test(String(project.source_blob_url));
   const storyStages = new Set(['story_script','story_images','story_voice','story_render','story_full','story_voice_render']);
-  const animationStages = new Set(['animation_script','animation_voice','animation_voice_mix']);
+  const animationStages = new Set(['animation_script','animation_voice','animation_voice_mix','animation_sfx']);
   const clipFallbackStage = stage === 'render_clip_fallback';
   const clipRerenderStage = stage === 'rerender_clip_remotion';
   const clipRawStage = stage === 'prepare_clip_raw';
@@ -461,20 +461,19 @@ export async function POST(req) {
       const cfTok = (process.env.CLOUDFLARE_API_TOKEN || '').trim();
       if (!cfId || !cfTok) return fail('Missing CLOUDFLARE_ACCOUNT_ID or CLOUDFLARE_API_TOKEN in Vercel environment variables.');
     }
-    if (requestedStage === 'story_voice' || requestedStage === 'story_voice_render' || requestedStage === 'story_render' || requestedStage === 'story_full') {
-      const vo = (options && options.voiceover && typeof options.voiceover === 'object') ? options.voiceover : {};
-      const voiceEnabled = vo.enabled !== false;
-      const allowNoVoiceFallback = !!vo.allowNoVoiceFallback;
-      if (voiceEnabled && !elevenlabsKey && !allowNoVoiceFallback) {
-        return fail('Missing ELEVENLABS_API_KEY. Add it in Vercel environment variables (Production/Preview/Development as needed) so voiceover can be generated, or turn voiceover off.');
-      }
-    }
   }
   if (String(requestedStage).startsWith('animation_')) {
     if (!openrouterKey && !deepseekKey) return fail('Missing OPENROUTER_API_KEY or DEEPSEEK_API_KEY in Vercel environment variables.');
-    if (requestedStage === 'animation_voice' || requestedStage === 'animation_voice_mix') {
+    if ((requestedStage === 'animation_voice' || requestedStage === 'animation_voice_mix') && !elevenlabsKey) {
       const vo = (options && options.voiceover && typeof options.voiceover === 'object') ? options.voiceover : {};
-      if (vo.enabled !== false && !elevenlabsKey) return fail('Missing ELEVENLABS_API_KEY. Add it or choose No voice.');
+      if (vo.enabled !== false) {
+        // Never fail the project because voice is unavailable: record it and
+        // let the user render silently or add voice later.
+        const vo2 = {...vo, lastError: 'Missing ELEVENLABS_API_KEY. Add it in Vercel environment variables or add voice later.', lastErrorAt: new Date().toISOString()};
+        await sb.from('projects').update({options: {...options, voiceover: vo2}, error: null}).eq('id', projectId);
+        if (jobId) await sb.from('jobs').update({status: 'done', progress: 100, stage: 'Voice not added (missing API key)'}).eq('id', jobId);
+        return Response.json({ok: true, voiceSkipped: true, stage: requestedStage});
+      }
     }
   }
   // For YouTube fetch we don't need AI keys either.
@@ -484,6 +483,7 @@ export async function POST(req) {
   const initialStatus = requestedStage === 'fetch' ? 'fetching'
     : requestedStage === 'animation_script' ? 'scripting'
     : (requestedStage === 'animation_voice' || requestedStage === 'animation_voice_mix') ? 'voicing'
+    : requestedStage === 'animation_sfx' ? 'storyboard_ready'
     : requestedStage === 'story_script' ? 'scripting'
     : requestedStage === 'story_images' ? 'imaging'
     : (requestedStage === 'story_voice' || requestedStage === 'story_voice_render') ? 'voicing'
@@ -493,8 +493,9 @@ export async function POST(req) {
     : 'downloading';
   const initialStage = requestedStage === 'fetch' ? 'Fetching source'
     : requestedStage === 'animation_script' ? 'Writing animation storyboard'
-    : requestedStage === 'animation_voice' ? 'Creating animation voice and effects'
+    : requestedStage === 'animation_voice' ? 'Adding animation voice'
     : requestedStage === 'animation_voice_mix' ? 'Mixing animation voice and effects'
+    : requestedStage === 'animation_sfx' ? 'Adding animation sound effects'
     : requestedStage === 'story_script' ? 'Writing script'
     : requestedStage === 'story_images' ? 'Generating images'
     : requestedStage === 'story_voice' ? 'Creating voiceover'

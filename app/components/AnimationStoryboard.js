@@ -1,6 +1,6 @@
 'use client';
 
-import {useEffect, useMemo, useState} from 'react';
+import {useEffect, useMemo, useRef, useState} from 'react';
 import {supabase} from '../../lib/supabase';
 import AnimationPreview from './AnimationPreview';
 import {
@@ -15,8 +15,40 @@ function publicClipUrl(path) {
   try { return supabase.storage.from('clips').getPublicUrl(path).data?.publicUrl || ''; } catch { return ''; }
 }
 
+// Auto-growing narration textarea: grows with its content, never scrolls the
+// user's text away on a phone.
+function AutoTextarea({value, onChange, placeholder, minRows = 2, ...rest}) {
+  const ref = useRef(null);
+  const resize = () => {
+    const el = ref.current;
+    if (!el) return;
+    el.style.height = 'auto';
+    el.style.height = Math.max(44, el.scrollHeight) + 'px';
+  };
+  useEffect(resize, [value]);
+  return (
+    <textarea
+      ref={ref}
+      rows={minRows}
+      value={value}
+      placeholder={placeholder}
+      onChange={(e) => { onChange(e.target.value); resize(); }}
+      {...rest}
+    />
+  );
+}
+
+function Field({label, children}) {
+  return (
+    <div className='scene-field'>
+      <label className='scene-label'>{label}</label>
+      {children}
+    </div>
+  );
+}
+
 // Full storyboard review + editor for Animation Studio projects.
-export default function AnimationStoryboard({project, busy, onStart, onReload, showToast}) {
+export default function AnimationStoryboard({project, busy, onStart, onReload, showToast, onOpenVoice, onAddSfx, voiceStatus = 'none', voiceName = ''}) {
   const storyboard = project?.storyboard && typeof project.storyboard === 'object' ? project.storyboard : {};
   const options = project?.options && typeof project.options === 'object' ? project.options : {};
   const animation = options.animation && typeof options.animation === 'object' ? options.animation : {};
@@ -76,6 +108,14 @@ export default function AnimationStoryboard({project, busy, onStart, onReload, s
     }));
   }
 
+  function moveScene(i, dir) {
+    const j = i + dir;
+    if (j < 0 || j >= scenes.length) return;
+    const n = [...scenes];
+    [n[i], n[j]] = [n[j], n[i]];
+    saveScenes(n, dir < 0 ? 'Moved up' : 'Moved down');
+  }
+
   async function regenScene(i) {
     setRegenBusy(i);
     try {
@@ -108,8 +148,8 @@ export default function AnimationStoryboard({project, busy, onStart, onReload, s
   if (!expanded) {
     return (
       <div className='card'>
-        <div style={{display: 'flex', justifyContent: 'space-between', gap: 12, alignItems: 'center', flexWrap: 'wrap'}}>
-          <div>
+        <div className='row' style={{justifyContent: 'space-between'}}>
+          <div style={{minWidth: 0}}>
             <h2 className='section-title' style={{marginBottom: 4}}>Animation storyboard</h2>
             <p className='muted' style={{margin: 0}}>{scenes.length} scene{scenes.length === 1 ? '' : 's'} ready for review.</p>
           </div>
@@ -120,122 +160,127 @@ export default function AnimationStoryboard({project, busy, onStart, onReload, s
   }
 
   const previewScene = scenes[openPreview] || scenes[0] || null;
-  const previewId = previewScene?.id || 's1';
   const previewAudio = publicClipUrl(previewScene?.mix_path || previewScene?.audio_path);
 
   return (
-    <div className='card'>
+    <div className='card storyboard-editor'>
       <button type='button' className='back-btn' onClick={() => setExpanded(false)}>← Back</button>
-      <div style={{display: 'flex', justifyContent: 'space-between', gap: 12, alignItems: 'flex-start', flexWrap: 'wrap'}}>
-        <div>
+      <div className='storyboard-head'>
+        <div style={{minWidth: 0}}>
           <h2 className='section-title' style={{marginBottom: 4}}>Animation storyboard</h2>
           <p className='muted' style={{marginTop: 0}}>Edit the drawn scenes, preview for free, then voice and render. The AI only fills fixed ids.</p>
         </div>
-        <div style={{display: 'flex', gap: 8, flexWrap: 'wrap'}}>
-          <button className='btn ghost small' onClick={() => saveScenes([...scenes, {id: 's' + Date.now(), narration: 'New scene narration...', background: 'whiteboard', characters: [{character: characters[0].id, pose: 'talk', emotion: 'neutral', actions: []}], props: [], camera: 'static', text: [], chart: null, callouts: [], transition: 'fade', sfx: [], mood: 'neutral'}], 'Scene added')} disabled={saving || busy}>+ Add scene</button>
-        </div>
+        <button className='btn ghost small' onClick={() => saveScenes([...scenes, {id: 's' + Date.now(), narration: 'New scene narration...', background: 'whiteboard', characters: [{character: characters[0].id, pose: 'talk', emotion: 'neutral', actions: []}], props: [], camera: 'static', text: [], chart: null, callouts: [], transition: 'fade', sfx: [], mood: 'neutral'}], 'Scene added')} disabled={saving || busy}>+ Add scene</button>
       </div>
 
-      <div style={{display: 'grid', gridTemplateColumns: 'minmax(0, 1fr) minmax(220px, 320px)', gap: 16, alignItems: 'start', marginTop: 12}}>
-        <div style={{minWidth: 0}}>
-          {scenes.map((scene, i) => {
-            const char = scene.characters?.[0] || {};
-            return (
-              <div key={scene.id || i} className='scene-card' style={{marginBottom: 10}}>
-                <div className='scene-body' style={{width: '100%'}}>
-                  <div className='scene-head'>
-                    <div style={{fontWeight: 800}}>Scene {i + 1}</div>
-                    <div className='tiny'>{durations[i] ? `${durations[i].toFixed(1)}s` : ''}{openPreview === i ? ' · previewing' : ''}</div>
-                  </div>
-                  <label style={{marginTop: 0}}>Narration</label>
-                  <textarea value={scene.narration || ''} onChange={(e) => updateLocal(i, {narration: e.target.value})} rows={2} style={{width: '100%', resize: 'vertical'}} />
-                  <div className='field-grid' style={{marginTop: 8}}>
-                    <div>
-                      <label style={{marginTop: 0}}>Character</label>
-                      <select value={char.character || characters[0].id} onChange={(e) => updateCharacter(i, 0, {character: e.target.value})}>
-                        {characters.map((c) => <option key={c.id} value={c.id}>{c.name}</option>)}
-                      </select>
-                    </div>
-                    <div>
-                      <label style={{marginTop: 0}}>Pose</label>
-                      <select value={char.pose || 'idle'} onChange={(e) => updateCharacter(i, 0, {pose: e.target.value})}>
-                        {POSES.map((p) => <option key={p.id} value={p.id}>{p.label}</option>)}
-                      </select>
-                    </div>
-                    <div>
-                      <label style={{marginTop: 0}}>Emotion</label>
-                      <select value={char.emotion || 'neutral'} onChange={(e) => updateCharacter(i, 0, {emotion: e.target.value})}>
-                        {EMOTIONS.map((p) => <option key={p.id} value={p.id}>{p.label}</option>)}
-                      </select>
-                    </div>
-                    <div>
-                      <label style={{marginTop: 0}}>Background</label>
-                      <select value={scene.background || 'whiteboard'} onChange={(e) => updateLocal(i, {background: e.target.value})}>
-                        {BACKGROUNDS.map((p) => <option key={p.id} value={p.id}>{p.label}</option>)}
-                      </select>
-                    </div>
-                    <div>
-                      <label style={{marginTop: 0}}>Camera</label>
-                      <select value={scene.camera || 'static'} onChange={(e) => updateLocal(i, {camera: e.target.value})}>
-                        {CAMERA_MOVES.map((p) => <option key={p.id} value={p.id}>{p.label}</option>)}
-                      </select>
-                    </div>
-                    <div>
-                      <label style={{marginTop: 0}}>Transition</label>
-                      <select value={scene.transition || 'fade'} onChange={(e) => updateLocal(i, {transition: e.target.value})}>
-                        {TRANSITIONS.map((p) => <option key={p.id} value={p.id}>{p.label}</option>)}
-                      </select>
-                    </div>
-                  </div>
-                  <label>Props (up to 3)</label>
-                  <div style={{display: 'flex', gap: 6, flexWrap: 'wrap'}}>
-                    {[0, 1, 2].map((pi) => (
-                      <select key={pi} value={scene.props?.[pi] || ''} onChange={(e) => updateProp(i, pi, e.target.value)} style={{maxWidth: 160}}>
-                        <option value=''>No prop</option>
-                        {PROPS.map((p) => <option key={p.id} value={p.id}>{p.label}</option>)}
-                      </select>
-                    ))}
-                  </div>
-                  <div style={{marginTop: 8, display: 'flex', gap: 6, flexWrap: 'wrap'}}>
-                    <input placeholder='AI instruction for this scene (optional)' value={instructions[i] || ''} onChange={(e) => setInstructions((cur) => ({...cur, [i]: e.target.value}))} style={{flex: 1, minWidth: 160}} />
-                    <button className='btn ghost small' onClick={() => regenScene(i)} disabled={regenBusy === i || busy}>{regenBusy === i ? 'Working...' : 'Regenerate scene'}</button>
-                  </div>
-                  <div className='scene-actions' style={{marginTop: 8}}>
-                    <button className='btn ghost small' onClick={() => setOpenPreview(i)}>Preview</button>
-                    <button className='btn ghost small' onClick={() => saveScenes(scenes, 'Scene saved')} disabled={saving || busy}>{saving ? 'Saving...' : 'Save changes'}</button>
-                    <button className='btn ghost small' onClick={() => saveScenes(scenes.filter((_, k) => k !== i), 'Scene deleted')} disabled={saving || busy || scenes.length <= 1}>Delete</button>
-                    <button className='btn ghost small' onClick={() => { const n = [...scenes]; [n[i - 1], n[i]] = [n[i], n[i - 1]]; saveScenes(n, 'Moved up'); }} disabled={saving || busy || i === 0}>↑</button>
-                    <button className='btn ghost small' onClick={() => { const n = [...scenes]; [n[i + 1], n[i]] = [n[i], n[i + 1]]; saveScenes(n, 'Moved down'); }} disabled={saving || busy || i === scenes.length - 1}>↓</button>
-                  </div>
+      <div className='storyboard-list'>
+        {scenes.map((scene, i) => {
+          const char = scene.characters?.[0] || {};
+          const isPreview = openPreview === i;
+          return (
+            <div key={scene.id || i} className='scene-card scene-card-v2'>
+              <div className='scene-head-v2'>
+                <div className='scene-head-main'>
+                  <span className='scene-number'>Scene {i + 1}</span>
+                  <span className='pill scene-duration'>{durations[i] ? `${durations[i].toFixed(1)}s` : '—'}</span>
+                </div>
+                <div className='scene-head-actions'>
+                  <button type='button' className='icon-btn' aria-label={`Move scene ${i + 1} up`} title='Move up' onClick={() => moveScene(i, -1)} disabled={saving || busy || i === 0}>↑</button>
+                  <button type='button' className='icon-btn' aria-label={`Move scene ${i + 1} down`} title='Move down' onClick={() => moveScene(i, 1)} disabled={saving || busy || i === scenes.length - 1}>↓</button>
+                  <button type='button' className='icon-btn danger' aria-label={`Delete scene ${i + 1}`} title='Delete' onClick={() => saveScenes(scenes.filter((_, k) => k !== i), 'Scene deleted')} disabled={saving || busy || scenes.length <= 1}>✕</button>
                 </div>
               </div>
-            );
-          })}
-        </div>
-        <div style={{position: 'sticky', top: 10}}>
-          <AnimationPreview
-            plan={{...storyboard, style, format, scenes}}
-            scene={previewScene}
-            narrationUrl={previewAudio}
-            wordTimings={previewScene?.word_timings || []}
-            theme={theme}
-            accents={accents}
-            captionStyle={captions.style || 'pop'}
-            captionSize={captions.size || 'large'}
-            captionPosition={captions.position || 'lower'}
-            showCaptions={captions.enabled !== false}
-          />
-          <div style={{marginTop: 10, padding: 12, background: '#101014', border: '1px solid #2a2a2f', borderRadius: 12}}>
-            <div className='tiny'>Estimated render: <b style={{color: '#ddd'}}>{formatEstimate(estimate)}</b>{threeD ? ' (3D beta)' : ''}</div>
-            <div className='tiny' style={{marginTop: 4}}>ElevenLabs characters: <b style={{color: '#ddd'}}>{voiceChars.toLocaleString()}</b></div>
-            <div className='tiny' style={{marginTop: 4, color: '#f6c36a'}}>Drawn 2D animation, not AI generated video.</div>
-            <div style={{display: 'flex', flexDirection: 'column', gap: 8, marginTop: 10}}>
-              <button className='btn small' onClick={async () => { await saveScenes(scenes); await onStart('animation_voice'); }} disabled={busy || saving || voiceChars === 0}>Create voice &amp; effects</button>
-              <button className='btn small' onClick={() => saveScenes(scenes).then(() => startRender())} disabled={busy || saving}>Render animation</button>
+
+              {isPreview && previewScene ? (
+                <div className='scene-preview-block'>
+                  <AnimationPreview
+                    plan={{...storyboard, style, format, scenes}}
+                    scene={previewScene}
+                    narrationUrl={previewAudio}
+                    wordTimings={previewScene?.word_timings || []}
+                    theme={theme}
+                    accents={accents}
+                    captionStyle={captions.style || 'pop'}
+                    captionSize={captions.size || 'large'}
+                    captionPosition={captions.position || 'lower'}
+                    showCaptions={captions.enabled !== false}
+                  />
+                </div>
+              ) : null}
+
+              <div className='scene-fields'>
+                <Field label='Narration'>
+                  <AutoTextarea value={scene.narration || ''} onChange={(v) => updateLocal(i, {narration: v})} placeholder='What should the narrator say?' />
+                </Field>
+                <Field label='Character'>
+                  <select value={char.character || characters[0].id} onChange={(e) => updateCharacter(i, 0, {character: e.target.value})}>
+                    {characters.map((c) => <option key={c.id} value={c.id}>{c.name}</option>)}
+                  </select>
+                </Field>
+                <Field label='Pose'>
+                  <select value={char.pose || 'idle'} onChange={(e) => updateCharacter(i, 0, {pose: e.target.value})}>
+                    {POSES.map((p) => <option key={p.id} value={p.id}>{p.label}</option>)}
+                  </select>
+                </Field>
+                <Field label='Emotion'>
+                  <select value={char.emotion || 'neutral'} onChange={(e) => updateCharacter(i, 0, {emotion: e.target.value})}>
+                    {EMOTIONS.map((p) => <option key={p.id} value={p.id}>{p.label}</option>)}
+                  </select>
+                </Field>
+                <Field label='Background'>
+                  <select value={scene.background || 'whiteboard'} onChange={(e) => updateLocal(i, {background: e.target.value})}>
+                    {BACKGROUNDS.map((p) => <option key={p.id} value={p.id}>{p.label}</option>)}
+                  </select>
+                </Field>
+                <Field label='Camera'>
+                  <select value={scene.camera || 'static'} onChange={(e) => updateLocal(i, {camera: e.target.value})}>
+                    {CAMERA_MOVES.map((p) => <option key={p.id} value={p.id}>{p.label}</option>)}
+                  </select>
+                </Field>
+                <Field label='Transition'>
+                  <select value={scene.transition || 'fade'} onChange={(e) => updateLocal(i, {transition: e.target.value})}>
+                    {TRANSITIONS.map((p) => <option key={p.id} value={p.id}>{p.label}</option>)}
+                  </select>
+                </Field>
+                {[0, 1, 2].map((pi) => (
+                  <Field key={pi} label={pi === 0 ? 'Props (up to 3)' : 'Prop ' + (pi + 1)}>
+                    <select value={scene.props?.[pi] || ''} onChange={(e) => updateProp(i, pi, e.target.value)}>
+                      <option value=''>No prop</option>
+                      {PROPS.map((p) => <option key={p.id} value={p.id}>{p.label}</option>)}
+                    </select>
+                  </Field>
+                ))}
+              </div>
+
+              <div className='ai-instruction'>
+                <label className='scene-label' htmlFor={`scene-instruction-${i}`}>AI instruction for this scene (optional)</label>
+                <input id={`scene-instruction-${i}`} placeholder='e.g. make it shorter and more visual' value={instructions[i] || ''} onChange={(e) => setInstructions((cur) => ({...cur, [i]: e.target.value}))} />
+                <button className='btn ghost small' onClick={() => regenScene(i)} disabled={regenBusy === i || busy}>{regenBusy === i ? 'Working...' : 'Regenerate scene'}</button>
+              </div>
+
+              <div className='scene-actions'>
+                <button className='btn ghost small' onClick={() => setOpenPreview(isPreview ? -1 : i)}>{isPreview ? 'Hide preview' : 'Preview'}</button>
+                <button className='btn ghost small' onClick={() => saveScenes(scenes, 'Scene saved')} disabled={saving || busy}>{saving ? 'Saving...' : 'Save changes'}</button>
+              </div>
             </div>
-            <p className='tiny' style={{marginTop: 8, marginBottom: 0}}>Render limit: 180 seconds per animation. If it fails, one retry runs at 720p; the storyboard and preview are always kept.</p>
-          </div>
-        </div>
+          );
+        })}
+      </div>
+
+      <div className='storyboard-summary'>
+        <h3 className='section-title' style={{marginBottom: 8}}>Summary</h3>
+        <div className='summary-row'><span>Estimated render</span><b>{formatEstimate(estimate)}{threeD ? ' (3D beta)' : ''}</b></div>
+        <div className='summary-row'><span>ElevenLabs characters</span><b>{voiceChars.toLocaleString()}</b></div>
+        <div className='summary-row'><span>Voice</span><b>{voiceStatus === 'voiced' ? `Added${voiceName ? ' · ' + voiceName : ''}` : (voiceStatus === 'failed' ? 'Not added (see banner)' : 'Not added')}</b></div>
+        <div className='summary-row'><span>Scenes</span><b>{scenes.length}</b></div>
+        <p className='tiny' style={{marginTop: 8, marginBottom: 0, color: '#f6c36a'}}>Drawn 2D animation, not AI generated video.</p>
+        <p className='tiny' style={{marginTop: 6, marginBottom: 0}}>Render limit: 180 seconds per animation. If it fails, one retry runs at 720p; the storyboard and preview are always kept.</p>
+      </div>
+
+      <div className='storyboard-actionbar'>
+        <button className='btn' onClick={() => saveScenes(scenes).then(() => startRender())} disabled={busy || saving}>Render animation</button>
+        <button className='btn ghost' onClick={() => { if (onOpenVoice) onOpenVoice(); }} disabled={busy || saving}>Add voice</button>
+        <button className='btn ghost' onClick={() => { if (onAddSfx) onAddSfx(); }} disabled={busy || saving}>Add sound effects</button>
       </div>
     </div>
   );
