@@ -6,6 +6,7 @@ import {Prop} from './Props';
 import {Callouts, Camera, Chart, KineticText, cameraProgress, transitionStyle} from './Effects';
 import {HandDrawn} from './HandDrawn';
 import {OverviewShot} from './Overview';
+import {Stickers} from './Stickers';
 import {wordIndexAt, resolveActionTime, activeAction} from '../../lib/animationPlan.mjs';
 import {mouthForChar} from '../../lib/rig.mjs';
 import {ANIMATION_THEMES, pickId, POSE_IDS, EMOTION_IDS} from './vocab.mjs';
@@ -184,6 +185,14 @@ export const AnimationScene: React.FC<AnimationSceneProps> = ({scene, index, dur
               <Prop id={id} color={accents[i % Math.max(1, accents.length)] || themeDef.accents[0]} ink={theme.ink} scale={0.9} />
             </div>
           ))}
+          <Stickers
+            stickers={scene.stickers}
+            frame={frame}
+            fps={fps}
+            sceneDuration={durationSec}
+            anchors={Object.fromEntries(characters.map((c) => [c.character, {x: c.x, y: Math.max(0.08, c.y - 0.24)}]))}
+            theme={{ink: theme.ink, accent: theme.accent}}
+          />
           <KineticText items={scene.text} activeWord={activeWordGlobal} frame={frame} theme={{ink: theme.ink, accent: theme.accent}} />
           <Chart chart={scene.chart} progress={interpolate(frame, [0, Math.max(1, durationInFrames * 0.5)], [0, 1], {extrapolateRight: 'clamp'})} theme={{ink: theme.ink, accent: theme.accent, bg: themeDef.bg}} />
         </div>
