@@ -191,11 +191,27 @@ def insert(table, body):
 def delete_rows(table, filt):
     return rest(table + '?' + filt, 'DELETE')
 
+_STEP_STATE = {'t': 0.0, 'progress': None, 'stage': None, 'project': None}
+
 def step(progress, stage, status):
     log(f'step {progress}% - {stage} ({status})')
     try:
-        patch('jobs', 'id=eq.' + cfg['jobId'], {'progress': progress, 'stage': stage, 'status': 'running'})
-        patch('projects', 'id=eq.' + cfg['projectId'], {'status': status})
+        now = time.time()
+        p = float(progress)
+        job_body = {}
+        # At most one progress update per 3 seconds, and only when it changed.
+        if p != _STEP_STATE['progress'] and (now - _STEP_STATE['t'] >= 3 or p >= 100):
+            job_body = {'progress': p, 'stage': stage, 'status': 'running'}
+        elif stage != _STEP_STATE['stage'] and now - _STEP_STATE['t'] >= 3:
+            job_body = {'stage': stage, 'status': 'running'}
+        if job_body:
+            _STEP_STATE['t'] = now
+            _STEP_STATE['progress'] = p
+            _STEP_STATE['stage'] = stage
+            patch('jobs', 'id=eq.' + cfg['jobId'], job_body)
+        if status != _STEP_STATE['project']:
+            _STEP_STATE['project'] = status
+            patch('projects', 'id=eq.' + cfg['projectId'], {'status': status})
     except Exception as e:
         log('step update failed: ' + safe_msg(e))
 
@@ -2751,8 +2767,15 @@ def groq_transcribe(file, offset, language=None):
                     timeout=300,
                 )
             if r.status_code == 429:
-                log('Groq rate limited, waiting 25s...')
-                sleep(25)
+                retry_after = 0
+                try:
+                    retry_after = float(r.headers.get('retry-after') or 0)
+                except Exception:
+                    retry_after = 0
+                wait = retry_after or min(60, 5 * (2 ** attempt))
+                wait += _random.uniform(0, 2)
+                log('Groq rate limited, waiting %.1fs...' % wait)
+                sleep(wait)
                 continue
             if not r.ok:
                 raise RuntimeError('Groq ' + str(r.status_code) + ': ' + r.text[:300])
@@ -2802,18 +2825,34 @@ def groq_translate(file, offset):
     raise RuntimeError('Groq translation failed')
 
 def translate_segments_to_english(segs):
-    # Fallback: translate segment texts via LLM, preserve timings.
+    return translate_segment_texts(segs, 'en')
+
+
+def language_label(code):
+    c = normalize_lang_code(code) or str(code or '').strip().lower()
+    try:
+        return dub_lang_name(c)
+    except Exception:
+        return c or 'the target language'
+
+
+def translate_segment_texts(segs, target_lang):
+    """Translate segment texts, preserving timing. One batched LLM call per 20
+    segments. On any failure the original text is kept (never raises)."""
+    target = normalize_lang_code(target_lang) or str(target_lang or '')
+    label = language_label(target)
     out = []
     batch = []
+
     def flush_batch():
         if not batch:
             return
         src = NL.join([f"[{i}] {t}" for i, t in batch])
         try:
             res = llm(
-                'Translate each numbered line to natural English. Return JSON {"lines":[{"i":<number>,"t":"<english translation>"}]}. Keep meaning and tone.' + NL + src,
+                'Translate each numbered line to natural ' + label + '. Return JSON {"lines":[{"i":<number>,"t":"<translation>"}]}. Keep meaning and tone. Do not merge or split lines.' + NL + src,
                 system='You translate subtitles. Reply with ONLY valid JSON.',
-                tag='translate-segments',
+                tag='translate-segments-' + target,
                 temperature=0.1,
                 json_mode=True,
             )
@@ -2822,8 +2861,10 @@ def translate_segments_to_english(segs):
             if isinstance(items, list):
                 for it in items:
                     if isinstance(it, dict):
-                        try: mp[int(it.get('i'))] = str(it.get('t') or '').strip()
-                        except Exception: pass
+                        try:
+                            mp[int(it.get('i'))] = str(it.get('t') or '').strip()
+                        except Exception:
+                            pass
             for i, t in batch:
                 out.append(mp.get(i, t))
         except Exception as e:
@@ -2838,6 +2879,63 @@ def translate_segments_to_english(segs):
             flush_batch()
     flush_batch()
     return out
+
+
+def translate_words_to_language(words, target_lang, source_lang=None):
+    """Translate caption words while keeping the exact count, order and timing.
+    Returns (translated_words, ok, warning). Right-to-left text is kept as-is;
+    the caption font resolver handles shaping. On failure the original words are
+    returned with a visible warning."""
+    target = normalize_lang_code(target_lang) or str(target_lang or '')
+    source = normalize_lang_code(source_lang) or ''
+    if not words:
+        return words, False, 'No caption words to translate.'
+    if target and source and target == source:
+        return words, True, ''
+    if target == 'original' or not target:
+        return words, True, ''
+    label = language_label(target)
+    texts = [str(w.get('w') or '') for w in words]
+    translated = []
+    chunk = 60
+    for start in range(0, len(texts), chunk):
+        piece = list(enumerate(texts[start:start + chunk], start=start))
+        src = NL.join([f"[{i}] {t}" for i, t in piece])
+        try:
+            res = llm(
+                'Translate each numbered caption word/line to ' + label + '. Return JSON {"lines":[{"i":<number>,"t":"<translation>"}]}. '
+                'Keep the same number of lines and the same order. Never add explanations.' + NL + src,
+                system='You translate subtitles. Reply with ONLY valid JSON.',
+                tag='caption-translate-' + target,
+                temperature=0.1,
+                json_mode=True,
+                max_tokens=1200,
+            )
+            items = res.get('lines') if isinstance(res, dict) else None
+            mp = {}
+            if isinstance(items, list):
+                for it in items:
+                    if isinstance(it, dict):
+                        try:
+                            mp[int(it.get('i'))] = str(it.get('t') or '').strip()
+                        except Exception:
+                            pass
+            for i, original in piece:
+                translated.append(mp.get(i) or original)
+        except Exception as e:
+            log('caption word translation failed: ' + safe_msg(e))
+            translated.extend(t for _, t in piece)
+    out = []
+    changed = 0
+    for w, t in zip(words, translated):
+        nw = dict(w)
+        nw['w'] = t
+        if t and t != str(w.get('w') or ''):
+            changed += 1
+        out.append(nw)
+    if changed == 0:
+        return words, False, 'Caption translation returned no changes; kept the original text.'
+    return out, True, ''
 
 def build_words_from_segments(segs):
     words = []
@@ -2862,39 +2960,43 @@ def build_words_from_segments(segs):
 
 def maybe_translate_for_captions(source_parts, segs, words, language, caption_lang):
     # Return (caption_words, caption_segs, caption_language) for on-video captions.
-    if caption_lang != 'en':
+    raw = str(caption_lang or 'original').strip().lower()
+    if raw in ('', 'original', 'same', 'auto'):
         return words, segs, (language or '')
-    lang = (language or '').lower()
-    if lang in ('en', 'english'):
+    target = normalize_lang_code(raw) or raw
+    src = normalize_lang_code(language) or ''
+    if target and src and target == src:
         return words, segs, language
-    log('translating captions to English')
-    # Try Groq audio translation endpoint on audio chunks
+    log('translating captions to ' + language_label(target))
+    # English can use Groq's audio translation endpoint on the source audio.
+    if target == 'en':
+        try:
+            translated_segs = []
+            for i, part in enumerate(source_parts):
+                tr = groq_translate(part, i * 1200)
+                for sg in (tr.get('segs') or []):
+                    if str(sg.get('t') or '').strip():
+                        translated_segs.append(sg)
+            if translated_segs:
+                tw = build_words_from_segments(translated_segs)
+                if tw:
+                    log('caption translation via Groq translation endpoint')
+                    return tw, translated_segs, 'en'
+        except Exception as e:
+            log('Groq translation endpoint unavailable: ' + safe_msg(e))
+    # LLM translation of the existing segments keeps the timing.
     try:
-        translated_segs = []
-        for i, part in enumerate(source_parts):
-            tr = groq_translate(part, i * 1200)
-            for sg in (tr.get('segs') or []):
-                if str(sg.get('t') or '').strip():
-                    translated_segs.append(sg)
-        if translated_segs:
-            tw = build_words_from_segments(translated_segs)
-            if tw:
-                log('caption translation via Groq translation endpoint')
-                return tw, translated_segs, 'en'
-    except Exception as e:
-        log('Groq translation endpoint unavailable: ' + safe_msg(e))
-    # Fallback: LLM translation of existing segments
-    try:
-        translated_texts = translate_segments_to_english(segs)
+        translated_texts = translate_segment_texts(segs, target)
         translated_segs = []
         for sg, t in zip(segs, translated_texts):
             translated_segs.append({'s': float(sg.get('s') or 0), 'e': float(sg.get('e') or 0), 't': str(t or '').strip()})
         tw = build_words_from_segments(translated_segs)
         if tw:
-            log('caption translation via LLM fallback')
-            return tw, translated_segs, 'en'
+            log('caption translation via LLM')
+            return tw, translated_segs, target
     except Exception as e:
-        log('caption translation fallback failed: ' + safe_msg(e))
+        log('caption translation failed, keeping the original text: ' + safe_msg(e))
+    log('caption translation produced nothing; keeping the original text')
     return words, segs, language
 
 def content_language_instruction(copy_lang, language, for_hook=False, caption_lang='original'):
@@ -2922,7 +3024,18 @@ def ai_guidance():
 
 SYSTEM = 'You are an expert short-form video editor. From the transcript, pick the moments most likely to go viral on TikTok, Reels and Shorts: strong hooks, emotional peaks, surprising claims, stories with a payoff, quotable lines. Each clip must start at the beginning of a thought and end at the end of one. Reply with ONLY valid JSON, no markdown, in this shape: {"clips":[{"start":<seconds>,"end":<seconds>,"score":<0-100>,"title":"<catchy title>","hook":"<the opening line>","reason":"<why it works>"}]}'
 
-def llm(user, system=SYSTEM, temperature=0.3, json_mode=True, tag='llm'):
+LLM_CACHE = {}
+
+def llm(user, system=SYSTEM, temperature=0.3, json_mode=True, tag='llm', max_tokens=None):
+    cache_key = hashlib.sha256((str(system) + '\x00' + str(user) + '\x00' + str(temperature) + '\x00' + str(bool(json_mode))).encode('utf-8', 'ignore')).hexdigest()
+    if cache_key in LLM_CACHE:
+        log('llm cache hit (' + str(tag) + ')')
+        return LLM_CACHE[cache_key]
+    try:
+        token_cap = int(max_tokens or cfg.get('llmMaxTokens') or 2000)
+    except Exception:
+        token_cap = 2000
+    token_cap = max(64, min(4096, token_cap))
     last = ''
     chain = []
     if cfg.get('deepseekKey'):
@@ -2946,6 +3059,7 @@ def llm(user, system=SYSTEM, temperature=0.3, json_mode=True, tag='llm'):
         body = {
             'model': item['model'],
             'temperature': temperature,
+            'max_tokens': token_cap,
             'messages': [
                 {'role': 'system', 'content': system},
                 {'role': 'user', 'content': user},
@@ -2975,6 +3089,7 @@ def llm(user, system=SYSTEM, temperature=0.3, json_mode=True, tag='llm'):
                 })
             except Exception:
                 pass
+            LLM_CACHE[cache_key] = parsed
             return parsed
         except Exception as e:
             last = item['model'] + ': ' + str(e)
@@ -7136,7 +7251,11 @@ def generate_main():
     else:
         t_transcribe = time.time()
         step(10, 'Extracting audio', 'transcribing')
-        ff(['-y', '-i', work_source, '-vn', '-ac', '1', '-ar', '16000', '-b:a', '32k', '-f', 'segment', '-segment_time', '1200', '-reset_timestamps', '1', 'aud_%03d.mp3'], check=True)
+        existing_parts = sorted([p.name for p in Path('.').iterdir() if p.name.startswith('aud_') and p.suffix == '.mp3'])
+        if existing_parts and all(os.path.getsize(p) > 1000 for p in existing_parts):
+            log('reusing %d extracted audio part(s)' % len(existing_parts))
+        else:
+            ff(['-y', '-i', work_source, '-vn', '-ac', '1', '-ar', '16000', '-b:a', '32k', '-f', 'segment', '-segment_time', '1200', '-reset_timestamps', '1', 'aud_%03d.mp3'], check=True)
         parts = sorted([p.name for p in Path('.').iterdir() if p.name.startswith('aud_') and p.suffix == '.mp3'])
         if not parts:
             raise RuntimeError('This video has no audio track')
@@ -7190,7 +7309,7 @@ def generate_main():
             t_res = groq_transcribe(part, i * 1200, language=transcribe_lang)
             return i, t_res
         results_by_i = {}
-        with ThreadPoolExecutor(max_workers=2) as ex:
+        with ThreadPoolExecutor(max_workers=3) as ex:
             futures = {ex.submit(transcribe_one, (i, part)): i for i, part in enumerate(parts)}
             for fut in as_completed(futures):
                 i, t_res = fut.result()
@@ -7235,17 +7354,22 @@ def generate_main():
                 windows.append({'start': t0, 'text': chunk[:6000]})
             t0 += win_sec
         partials = []
-        for i, w in enumerate(windows):
+        from concurrent.futures import ThreadPoolExecutor
+        def summarize_window(i_w):
+            i, w = i_w
             step(37 + int(6 * i / max(1, len(windows))), f'Summarizing section {i+1}/{len(windows)}', 'analyzing')
-            p = llm(
+            return llm(
                 'Summarize this video section. Return JSON: {"summary":"1-2 sentences","chapters":[{"start":<seconds number>,"title":"short title"}],"topics":["topic1","topic2"]}. Keep chapters within this section. Section starts at ' + str(int(w['start'])) + ' seconds.' + ai_guidance() + lang_instr + NL + w['text'],
                 system='You summarize videos. Reply with ONLY valid JSON.' + ai_guidance() + lang_instr,
                 tag='insights-window',
                 json_mode=True,
                 temperature=0.2,
             )
-            if p:
-                partials.append(p)
+        # Independent section summaries run in parallel.
+        with ThreadPoolExecutor(max_workers=3) as ex:
+            for p in ex.map(summarize_window, list(enumerate(windows))):
+                if p:
+                    partials.append(p)
         if partials:
             combined = None
             try:
@@ -10793,6 +10917,23 @@ def _animation_generate_sfx(project):
     return storyboard
 
 
+def audio_levels(path):
+    """Real measured audio levels with ffmpeg volumedetect (mean/max dB)."""
+    try:
+        code, out, err = run_cmd([ffmpeg_bin(), '-hide_banner', '-nostats', '-i', path, '-af', 'volumedetect', '-f', 'null', '-'], capture=True, timeout=90)
+        text = (out or '') + '\n' + (err or '')
+        mean = re.search(r'mean_volume:\s*(-?[0-9.]+|-inf)\s*dB', text)
+        peak = re.search(r'max_volume:\s*(-?[0-9.]+|-inf)\s*dB', text)
+        def val(m):
+            if not m:
+                return None
+            return -120.0 if m.group(1) == '-inf' else float(m.group(1))
+        return {'mean_db': val(mean), 'max_db': val(peak), 'ok': code == 0}
+    except Exception as e:
+        log('audio level check failed: ' + safe_msg(e))
+        return {'mean_db': None, 'max_db': None, 'ok': False}
+
+
 def _animation_mix_scenes(project):
     """Mix narration + SFX + ambient music with soft ducking. Best effort: on
     failure the narration is kept and a warning is stored (never silently
@@ -10810,8 +10951,6 @@ def _animation_mix_scenes(project):
         music_mood in ANIMATION_MUSIC_MOODS or (music_upload and music_rights)
     )
     music_volume = max(0.0, min(1.0, float(music_cfg.get('volume', 0.22) or 0)))
-    if not sfx_on and not music_on:
-        return storyboard
     for i, sc in enumerate(scenes):
         if not isinstance(sc, dict) or not sc.get('audio_path'):
             continue
@@ -10821,13 +10960,18 @@ def _animation_mix_scenes(project):
             storage_download(sc['audio_path'], voice)
             inputs = ['-i', voice]
             filters = []
+            sfx_labels = []
             if sfx_on:
                 for k, (_name, _path) in enumerate(assets.items()):
                     local = f'sfx_{_name}.wav'
                     animation_sfx_wav(_name, local)
                     inputs += ['-i', local]
                     delay = int((0.15 + k * 0.7) * 1000)
-                    filters.append(f'[{k + 1}:a]volume=0.32,adelay={delay}|{delay}[s{k}]')
+                    # Sound effects stay about 10 dB below the narration.
+                    filters.append(f'[{k + 1}:a]volume=0.10,adelay={delay}|{delay}[s{k}]')
+                    sfx_labels.append(f'[s{k}]')
+            # Normalise narration to about -16 LUFS before mixing.
+            filters.append('[0:a]loudnorm=I=-16:TP=-1.5:LRA=11[vn]')
             duck_label = ''
             if music_on:
                 scene_dur = max(1.0, float(sc.get('duration_actual') or 0) or (len(str(sc.get('narration') or '').split()) / 2.5) or 6.0)
@@ -10840,15 +10984,32 @@ def _animation_mix_scenes(project):
                 m_idx = (len(inputs) // 2) - 1
                 filters.append(f'[{m_idx}:a]volume={music_volume:.3f},apad,atrim=0:{scene_dur:.3f},asetpts=N/SR/TB[mus{i}]')
                 # Duck the music under the narration (soft sidechain compression).
-                filters.append(f'[mus{i}][0:a]sidechaincompress=threshold=0.04:ratio=6:attack=15:release=320[duck{i}]')
+                filters.append(f'[vn]asplit=2[vmain][vsc]')
+                filters.append(f'[mus{i}][vsc]sidechaincompress=threshold=0.04:ratio=6:attack=15:release=320[duck{i}]')
                 duck_label = f'[duck{i}]'
-            if not filters:
-                continue
-            mix_inputs = '[0:a]' + duck_label + ''.join(f'[s{k}]' for k in range(len(assets) if sfx_on else 0))
-            n_inputs = 1 + (1 if duck_label else 0) + (len(assets) if sfx_on else 0)
-            filters.append(f'{mix_inputs}amix=inputs={n_inputs}:duration=first:dropout_transition=0[a]')
+                voice_label = '[vmain]'
+            else:
+                voice_label = '[vn]'
+            mix_inputs = voice_label + duck_label + ''.join(sfx_labels)
+            n_inputs = 1 + (1 if duck_label else 0) + len(sfx_labels)
+            # Soft limiter on the final mix prevents clipping.
+            filters.append(f'{mix_inputs}amix=inputs={n_inputs}:duration=first:dropout_transition=0,alimiter=limit=0.95[a]')
             out = f'mix_scene_{i}.mp3'
             run_cmd([ffmpeg_bin(), '-y', *inputs, '-filter_complex', ';'.join(filters), '-map', '[a]', '-b:a', '128k', out], capture=True, check=True)
+            levels = audio_levels(out)
+            mean_db = levels.get('mean_db')
+            if mean_db is None or mean_db < -45:
+                warn = 'Voice missing or too quiet (measured %s dB). Remixing with a boost.' % ('?' if mean_db is None else round(mean_db, 1))
+                log(warn)
+                boosted = f'mix_scene_{i}_boost.mp3'
+                try:
+                    run_cmd([ffmpeg_bin(), '-y', '-i', out, '-af', 'loudnorm=I=-16:TP=-1.5:LRA=11,alimiter=limit=0.95', '-b:a', '128k', boosted], capture=True, check=True)
+                    if (audio_levels(boosted).get('mean_db') or -120) > (mean_db if mean_db is not None else -120):
+                        os.replace(boosted, out)
+                        warn = 'Voice was too quiet and was remixed. Check the narration before publishing.'
+                except Exception as be:
+                    log('remix boost failed: ' + safe_msg(be))
+                sc['mix_warning'] = warn[:300]
             path = f"{cfg['userId']}/{cfg['projectId']}/animation/mix/scene_{i + 1}.mp3"
             storage_put(out, path, content_type='audio/mpeg')
             sc['mix_path'] = path
@@ -10910,7 +11071,13 @@ def animation_voice_main():
     storyboard = _animation_generate_sfx(project)
     story_voice_main()
     project2 = story_get_project()
-    _animation_mix_scenes(project2)
+    mixed = _animation_mix_scenes(project2)
+    warns = [s.get('mix_warning') for s in (mixed.get('scenes') if isinstance(mixed, dict) else []) if isinstance(s, dict) and s.get('mix_warning')]
+    if warns:
+        try:
+            patch('projects', 'id=eq.' + cfg['projectId'], {'error': ' | '.join(warns)[:500]})
+        except Exception:
+            pass
     patch('jobs', 'id=eq.' + cfg['jobId'], {'status': 'done', 'progress': 100, 'stage': 'Animation voice and effects ready'})
     return storyboard
 
@@ -11493,6 +11660,39 @@ def clip_editor_render_main():
     saved_plan['rawTrim'] = {'start': cs, 'end': ce}
     patch('clips', 'id=eq.' + clip_id, {'plan': saved_plan})
 
+    # Caption translation happens per clip, on this clip's words only, keeping
+    # the exact word count/order/timing. On failure the original text is used
+    # and the warning is stored for the Activity tab.
+    caption_words = words
+    caption_info = None
+    target_caption = str(caption_language or 'original').strip().lower()
+    if target_caption not in ('', 'original', 'auto', 'same'):
+        translated, ok, warn = translate_words_to_language(words, caption_language, language)
+        if ok and translated is not words:
+            caption_words = translated
+            caption_info = {
+                'translated': True,
+                'code': normalize_lang_code(caption_language) or caption_language,
+                'language': language_label(caption_language),
+                'translatedFromCode': normalize_lang_code(language) or language,
+                'translatedFrom': language_label(language),
+                'words': len(translated),
+            }
+            log('captions translated to %s (%d words)' % (caption_info['language'], len(translated)))
+        else:
+            caption_info = {
+                'translated': False,
+                'code': normalize_lang_code(language) or language,
+                'language': language_label(language),
+                'warning': warn or 'Caption translation failed; kept the original text.',
+            }
+            log('CAPTION TRANSLATION WARNING: ' + (warn or 'failed'))
+        try:
+            existing_bd = clip.get('breakdown') if isinstance(clip.get('breakdown'), dict) else {}
+            patch('clips', 'id=eq.' + clip_id, {'breakdown': {**existing_bd, 'captions': caption_info}})
+        except Exception as e:
+            log('could not save caption info: ' + safe_msg(e))
+
     if engine == 'remotion':
         choice = {
             'template': options.get('template'),
@@ -11513,7 +11713,7 @@ def clip_editor_render_main():
             ai_query=str(cfg.get('aiQuery') or ''),
             fmt=fmt,
         )
-        props = build_remotion_clip_props(cs, ce, fmt, options, language, caption_language, words, words, source_file, choice, presenter=presenter_cfg)
+        props = build_remotion_clip_props(cs, ce, fmt, options, language, caption_language, caption_words, caption_words, source_file, choice, presenter=presenter_cfg)
         props['sourceUrl'] = 'source.mp4'
         props['hookText'] = title_text
         props['showHook'] = title.get('enabled') is not False and bool(title_text)
@@ -11540,7 +11740,7 @@ def clip_editor_render_main():
         subs_ok, _ = verify_subtitles()
     out = f'edited_clip_{clip_id}_{fmt.replace(":", "x")}.mp4'
     try:
-        render_clip(source_file, cs, ce, words, title_text, options, out, 0, subs_ok,
+        render_clip(source_file, cs, ce, caption_words, title_text, options, out, 0, subs_ok,
                     fmt=fmt, caption_words=words)
     except Exception as e:
         if not subs_ok:
@@ -11549,7 +11749,7 @@ def clip_editor_render_main():
         log(warn)
         try: os.remove(out)
         except Exception: pass
-        render_clip(source_file, cs, ce, words, title_text, options, out, 0, False,
+        render_clip(source_file, cs, ce, caption_words, title_text, options, out, 0, False,
                     fmt=fmt, caption_words=words)
     dur = get_duration(out) or (ce - cs)
     version = int(clip.get('render_version') or 1) + 1

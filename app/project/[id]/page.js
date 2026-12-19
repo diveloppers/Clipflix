@@ -226,6 +226,10 @@ export default function ProjectPage() {
   const voicesFetchedRef = useRef(false);
   const hydratedProjectIdRef = useRef(null);
   const autoStartedRef = useRef('');
+  // Slow-changing data is cached so a 15s poll or a Realtime event does not
+  // refetch the transcript, AI logs and settings every time.
+  const auxCacheRef = useRef({transcript: null, transcriptAt: 0, logs: null, logsAt: 0, settings: null, settingsAt: 0});
+  const runningRef = useRef(false);
   const [dubTestMode, setDubTestMode] = useState(true);
   const [dubLangs, setDubLangs] = useState(['es']);
   const [dubVoices, setDubVoices] = useState({});
@@ -255,25 +259,34 @@ export default function ProjectPage() {
       setLoading(false);
       return;
     }
-    // Load transcript separately (avoid huge words payload; handle object/array shape)
-    let transcript = null;
-    try {
-      const { data: t } = await supabase
-        .from('transcripts')
-        .select('id,project_id,language,segments,full_text,created_at')
-        .eq('project_id', id)
-        .maybeSingle();
-      transcript = t || null;
-    } catch {
-      transcript = null;
+    // Load transcript separately (avoid huge words payload; handle object/array shape).
+    // Cached for 60 seconds so refreshes do not refetch it every time.
+    const aux = auxCacheRef.current;
+    const nowMs = Date.now();
+    const AUX_TTL = 60 * 1000;
+    if (!aux.transcript || nowMs - aux.transcriptAt > AUX_TTL) {
+      try {
+        const { data: t } = await supabase
+          .from('transcripts')
+          .select('id,project_id,language,segments,full_text,created_at')
+          .eq('project_id', id)
+          .maybeSingle();
+        aux.transcript = t || null;
+        aux.transcriptAt = nowMs;
+      } catch { /* keep the cached transcript */ }
     }
+    const transcript = aux.transcript;
     try {
-      const now = new Date();
-      const monthStart = new Date(Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), 1)).toISOString();
+      if (!aux.logs || nowMs - aux.logsAt > AUX_TTL) {
+        const now = new Date();
+        const monthStart = new Date(Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), 1)).toISOString();
+        const { data: logs } = await supabase.from('ai_logs').select('model,prompt_tokens,input_tokens,created_at').gte('created_at', monthStart);
+        aux.logs = logs || [];
+        aux.logsAt = nowMs;
+      }
       const dayStart = new Date(); dayStart.setUTCHours(0, 0, 0, 0);
-      const { data: logs } = await supabase.from('ai_logs').select('model,prompt_tokens,input_tokens,created_at').gte('created_at', monthStart);
       let cfToday = 0; let voiceMonth = 0;
-      for (const row of (logs || [])) {
+      for (const row of (aux.logs || [])) {
         const model = String(row.model || '');
         const val = Number(row.input_tokens != null ? row.input_tokens : row.prompt_tokens) || 0;
         if (STORY_CF_MODELS.includes(model) && new Date(row.created_at) >= dayStart) cfToday += val;
@@ -287,8 +300,12 @@ export default function ProjectPage() {
       const { data: { user } } = await supabase.auth.getUser();
       let account = {};
       if (user) {
-        const { data: st } = await supabase.from('settings').select('overlay_defaults').eq('user_id', user.id).maybeSingle();
-        if (st && st.overlay_defaults && typeof st.overlay_defaults === 'object') account = st.overlay_defaults;
+        if (!aux.settings || nowMs - aux.settingsAt > 5 * 60 * 1000) {
+          const { data: st } = await supabase.from('settings').select('overlay_defaults').eq('user_id', user.id).maybeSingle();
+          aux.settings = st || {};
+          aux.settingsAt = nowMs;
+        }
+        if (aux.settings && aux.settings.overlay_defaults && typeof aux.settings.overlay_defaults === 'object') account = aux.settings.overlay_defaults;
       }
       setAccountOverlay(account);
       const rawOverrides = data?.options?.overlayDefaults;
@@ -449,15 +466,25 @@ export default function ProjectPage() {
   }, [genVoiceover.enabled, genOutputType, storyVoiceEnabled, loadVoices]);
 
   useEffect(() => {
+    const onEvent = () => { if (!document.hidden) load(); };
+    const onTranscript = () => { auxCacheRef.current.transcriptAt = 0; if (!document.hidden) load(); };
     const ch = supabase
       .channel('project-' + id)
-      .on('postgres_changes', { event: '*', schema: 'public', table: 'jobs', filter: `project_id=eq.${id}` }, load)
-      .on('postgres_changes', { event: '*', schema: 'public', table: 'projects', filter: `id=eq.${id}` }, load)
-      .on('postgres_changes', { event: '*', schema: 'public', table: 'clips', filter: `project_id=eq.${id}` }, load)
-      .on('postgres_changes', { event: '*', schema: 'public', table: 'transcripts', filter: `project_id=eq.${id}` }, load)
+      .on('postgres_changes', { event: '*', schema: 'public', table: 'jobs', filter: `project_id=eq.${id}` }, onEvent)
+      .on('postgres_changes', { event: '*', schema: 'public', table: 'projects', filter: `id=eq.${id}` }, onEvent)
+      .on('postgres_changes', { event: '*', schema: 'public', table: 'clips', filter: `project_id=eq.${id}` }, onEvent)
+      .on('postgres_changes', { event: '*', schema: 'public', table: 'transcripts', filter: `project_id=eq.${id}` }, onTranscript)
       .subscribe();
-    const t = setInterval(load, 10000);
-    return () => { supabase.removeChannel(ch); clearInterval(t); };
+    // Realtime is the main path. Keep only one 15 second fallback poll while a
+    // job is running, and never poll while the tab is hidden.
+    const tick = () => {
+      if (document.hidden || !runningRef.current) return;
+      load();
+    };
+    const t = setInterval(tick, 15000);
+    const onVisible = () => { if (!document.hidden) load(); };
+    document.addEventListener('visibilitychange', onVisible);
+    return () => { supabase.removeChannel(ch); clearInterval(t); document.removeEventListener('visibilitychange', onVisible); };
   }, [id, load]);
 
   async function startStage(stage, extra = {}) {
@@ -844,6 +871,8 @@ export default function ProjectPage() {
   }
 
   const job = project ? [...(project.jobs || [])].sort((a,b)=> (a.created_at < b.created_at ? 1 : -1))[0] : null;
+  runningRef.current = !!(job && (job.status === 'queued' || job.status === 'running'))
+    || ['queued','fetching','downloading','transcribing','analyzing','rendering','scripting','imaging','voicing'].includes(String(project?.status || ''));
   const clips = project ? [...(project.clips || [])].sort((a,b)=> (b.score || 0) - (a.score || 0)) : [];
   const transcript = project ? (project.transcript || (Array.isArray(project.transcripts) ? project.transcripts[0] : (project.transcripts && project.transcripts.id ? project.transcripts : null))) : null;
   const readyClips = clips.filter((c) => c.status === 'ready').length;
@@ -865,8 +894,11 @@ export default function ProjectPage() {
   const voiceEstimateChars = voiceScenes.length
     ? estimateVoiceChars({scenes: voiceScenes})
     : Math.round((clips || []).reduce((n, c) => n + Math.max(0, (Number(c.end_seconds) || 0) - (Number(c.start_seconds) || 0)) * 12, 0));
-  const voiceHasAudio = voiceScenes.some((s) => s && (s.audio_path || s.mix_path));
-  const voiceStatus = voiceLastError ? 'failed' : (voiceCfg.enabled && (voiceHasAudio || voiceName || voiceCharsUsed) ? 'voiced' : 'none');
+  const voiceHasAudio = voiceScenes.some((s) => s && (s.audio_path || s.mix_path || (Array.isArray(s.word_timings) && s.word_timings.length > 0)));
+  // The card reflects what actually exists (audio files and the render result),
+  // never a stored "enabled" flag.
+  const voiceRenderedClip = (clips || []).find((c) => c && c.breakdown && c.breakdown.hasAudio === true);
+  const voiceStatus = voiceLastError ? 'failed' : ((voiceHasAudio || voiceRenderedClip) ? 'voiced' : 'none');
   const clipLenSecMap = { '15-30': 22.5, '30-60': 45, '60-90': 75, '90-180': 135 };
   const storyLenSec = Number(storyLength) || 60;
   const clipsAnimatedAvailable = genOutputType !== 'long_cut' && genOutputType !== 'dub' && !genVoiceover.enabled;

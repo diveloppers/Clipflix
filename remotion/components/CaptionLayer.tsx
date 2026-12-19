@@ -5,6 +5,7 @@ import {captionFontFamily} from '../fonts';
 import {CAPTION_SIZE_PX, getTheme, type CaptionPreset, type CaptionToken, type ClipProps, type PresenterConfig} from '../props';
 import {defaultCaptionY, resolveCaptionLayout, resolveTitleLayout} from '../layout';
 import {avoidObstacle, presenterRect} from '../../lib/presenter.mjs';
+import {captionPages} from '../../lib/animationPlan.mjs';
 
 const sizeScale = (size: ClipProps['captionSize']): number =>
   ({small: 0.66, medium: 0.82, large: 1, xl: 1.2} as Record<ClipProps['captionSize'], number>)[size] || 1;
@@ -42,14 +43,17 @@ export const CaptionLayer: React.FC<{
   titlePosition?: ClipProps['titlePosition'];
   titleStyle?: ClipProps['titleStyle'];
   presenter?: PresenterConfig;
-}> = ({captions, preset, captionSize, theme, font, language, emojis, showEmojis, format = '9:16', captionPositionY, captionAnchor = 'video', cropMode = 'blur', titleEnabled = false, titleText = '', titlePosition = 'top', titleStyle = 'pill', presenter}) => {
+  paging?: 'tiktok' | 'words';
+}> = ({captions, preset, captionSize, theme, font, language, emojis, showEmojis, format = '9:16', captionPositionY, captionAnchor = 'video', cropMode = 'blur', titleEnabled = false, titleText = '', titlePosition = 'top', titleStyle = 'pill', presenter, paging = 'tiktok'}) => {
   const frame = useCurrentFrame();
   const {fps, width, height} = useVideoConfig();
   const pal = getTheme(theme);
   const rtl = language.dir === 'rtl';
   const pages = useMemo(
-    () => createTikTokStyleCaptions({captions, combineTokensWithinMilliseconds: 950}).pages,
-    [captions],
+    () => (paging === 'words'
+      ? captionPages(captions, {minWords: 2, maxWords: 4, maxMs: 1500})
+      : createTikTokStyleCaptions({captions, combineTokensWithinMilliseconds: 950}).pages),
+    [captions, paging],
   );
   const hit = findPage(pages, (frame / fps) * 1000);
   if (!hit) return null;
@@ -60,7 +64,7 @@ export const CaptionLayer: React.FC<{
     extrapolateRight: 'clamp',
   });
   const active = activeTokenIndex(page.tokens, (frame / fps) * 1000);
-  const fontSize = Math.round(CAPTION_SIZE_PX[captionSize] * sizeScale(captionSize) * (width < 1100 ? 0.78 : 1));
+  const fontSize = Math.round(CAPTION_SIZE_PX[captionSize] * sizeScale(captionSize) * (width < 720 ? 0.8 : 1));
   const family = captionFontFamily(font, rtl);
   const emoji = showEmojis ? (emojis[String(index)] || emojis[index] || '') : '';
 
@@ -149,7 +153,7 @@ export const CaptionLayer: React.FC<{
           {emoji}
         </div>
       )}
-      <div style={{...textStyle, maxWidth: '100%'}}>{page.tokens.map(tokenView)}</div>
+      <div style={{...textStyle, maxWidth: '100%', display: '-webkit-box', WebkitLineClamp: 2, WebkitBoxOrient: 'vertical', overflow: 'hidden'}}>{page.tokens.map(tokenView)}</div>
       {preset === 'karaoke' && (
         <div style={{width: '100%', height: Math.max(4, fontSize * 0.09), background: 'rgba(255,255,255,.25)', borderRadius: 99, marginTop: 10, overflow: 'hidden'}}>
           <div style={{width: `${pageProgress * 100}%`, height: '100%', background: pal.accent}} />

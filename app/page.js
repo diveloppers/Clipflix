@@ -3,7 +3,7 @@
 import { useEffect, useState, useCallback, useRef } from 'react';
 import Link from 'next/link';
 import { supabase } from '../lib/supabase';
-import { getStorageUsage, uploadSourceParts, SOURCE_PART_BYTES, STORAGE_LIMIT_BYTES, STORAGE_WARN_BYTES } from '../lib/storage';
+import { getStorageUsage, invalidateStorageUsage, uploadSourceParts, SOURCE_PART_BYTES, STORAGE_LIMIT_BYTES, STORAGE_WARN_BYTES } from '../lib/storage';
 import { getOrphanObjects, removeOrphanObjects } from '../lib/storageDelete';
 import { THEMES, DEFAULT_THEME, getStoredTheme, applyTheme, THEME_KEY } from '../lib/theme';
 import { CaptionFontPreviewBlock } from './components/CaptionPreview';
@@ -33,6 +33,15 @@ function fmtBytes(n) {
   if (v < 1024 * 1024) return (v / 1024).toFixed(1) + ' KB';
   if (v < 1024 * 1024 * 1024) return (v / (1024 * 1024)).toFixed(1) + ' MB';
   return (v / (1024 * 1024 * 1024)).toFixed(2) + ' GB';
+}
+
+function fmtEta(seconds) {
+  const s = Math.max(0, Math.round(Number(seconds) || 0));
+  if (s < 60) return s + 's';
+  const m = Math.floor(s / 60);
+  const r = s % 60;
+  if (m < 60) return r ? `${m}m ${r}s` : `${m}m`;
+  return `${Math.floor(m / 60)}h ${m % 60}m`;
 }
 
 function normalizeOutputSize(ref) {
@@ -298,17 +307,30 @@ function Dashboard() {
     setLoading(false);
   }, []);
 
+  const activeRef = useRef(false);
+  activeRef.current = projects.some((p) => ['queued','fetching','downloading','transcribing','analyzing','rendering','scripting','imaging','voicing'].includes(String(p.status || ''))
+    || (Array.isArray(p.jobs) ? p.jobs : []).some((j) => j && (j.status === 'queued' || j.status === 'running')));
+
   useEffect(() => {
     load();
     fetch('/api/health').then((r) => r.json()).then(setHealth).catch(() => setHealth({ groq: false, openrouter: false }));
+    const onEvent = () => { if (!document.hidden) load(); };
     const ch = supabase
       .channel('clipflix-live')
-      .on('postgres_changes', { event: '*', schema: 'public', table: 'jobs' }, load)
-      .on('postgres_changes', { event: '*', schema: 'public', table: 'projects' }, load)
-      .on('postgres_changes', { event: '*', schema: 'public', table: 'clips' }, load)
+      .on('postgres_changes', { event: '*', schema: 'public', table: 'jobs' }, onEvent)
+      .on('postgres_changes', { event: '*', schema: 'public', table: 'projects' }, onEvent)
+      .on('postgres_changes', { event: '*', schema: 'public', table: 'clips' }, onEvent)
       .subscribe();
-    const t = setInterval(load, 10000);
-    return () => { supabase.removeChannel(ch); clearInterval(t); };
+    // One 15 second fallback poll, only while a job is running and only when
+    // the tab is visible. Realtime does the rest.
+    const tick = () => {
+      if (document.hidden || !activeRef.current) return;
+      load();
+    };
+    const t = setInterval(tick, 15000);
+    const onVisible = () => { if (!document.hidden) load(); };
+    document.addEventListener('visibilitychange', onVisible);
+    return () => { supabase.removeChannel(ch); clearInterval(t); document.removeEventListener('visibilitychange', onVisible); };
   }, [load]);
 
   useEffect(() => {
@@ -469,6 +491,7 @@ function Dashboard() {
       }
       setConfirm(null);
       setConfirmError('');
+      invalidateStorageUsage();
       await load();
     } catch (e) {
       const msg = (e && e.message) || String(e);
@@ -2022,9 +2045,12 @@ function VideoModeCard({ mode, toast, voices, voicesLoading, voicesError, onRetr
           <div style={{ marginTop: 10 }}>
             <div className='bar'><div style={{ width: (uploadProgress.percent ?? uploadProgress.partPercent ?? 0) + '%' }} /></div>
             <div className='muted' style={{ fontSize: 12, marginTop: 4 }}>
-              Uploading part {uploadProgress.part} of {uploadProgress.parts} ({uploadProgress.percent ?? uploadProgress.partPercent ?? 0}%)
+              Uploading {uploadProgress.parts} parts, 3 at a time ({uploadProgress.percent ?? uploadProgress.partPercent ?? 0}%)
+              {uploadProgress.speedBps ? ` · ${fmtBytes(uploadProgress.speedBps)}/s` : ''}
+              {uploadProgress.etaSeconds != null ? ` · about ${fmtEta(uploadProgress.etaSeconds)} left` : ''}
               {uploadProgress.resumed ? ' · resumed already-uploaded part' : ''}
             </div>
+            {uploadProgress.slow && <div className='warn' style={{ fontSize: 12, marginTop: 4 }}>Your connection looks slow. Keep the app open; the upload resumes where it stopped if it drops.</div>}
           </div>
         )}
         {error && <p className='err' style={{ marginTop: 8, marginBottom: 0 }}>{error}</p>}

@@ -76,18 +76,18 @@ export const EMOTIONS = [
 
 // ---------------------------- backgrounds ---------------------------------
 export const BACKGROUNDS = [
-  {id: 'whiteboard', label: 'Whiteboard', kind: 'interior'},
-  {id: 'room', label: 'Room', kind: 'interior'},
-  {id: 'office', label: 'Office', kind: 'interior'},
-  {id: 'street', label: 'Street', kind: 'exterior'},
-  {id: 'city_skyline', label: 'City skyline', kind: 'exterior'},
-  {id: 'forest', label: 'Forest', kind: 'exterior'},
-  {id: 'space', label: 'Space', kind: 'exterior'},
-  {id: 'stage', label: 'Stage', kind: 'interior'},
-  {id: 'classroom', label: 'Classroom', kind: 'interior'},
-  {id: 'kitchen', label: 'Kitchen', kind: 'interior'},
-  {id: 'desert', label: 'Desert', kind: 'exterior'},
-  {id: 'abstract_gradient', label: 'Abstract gradient', kind: 'abstract'},
+  {id: 'whiteboard', label: 'Whiteboard', kind: 'interior', meaning: 'neutral explainer, teaching and drawing', tags: ['explain', 'teach', 'learn', 'lesson', 'idea', 'how', 'science', 'math', 'guide', 'tutorial']},
+  {id: 'room', label: 'Room', kind: 'interior', meaning: 'cozy everyday indoor life', tags: ['home', 'life', 'daily', 'habit', 'sleep', 'family', 'relax']},
+  {id: 'office', label: 'Office', kind: 'interior', meaning: 'work, business and careers', tags: ['work', 'business', 'job', 'career', 'startup', 'money', 'meeting', 'productivity']},
+  {id: 'street', label: 'Street', kind: 'exterior', meaning: 'city life, travel and society', tags: ['city', 'travel', 'people', 'society', 'commute', 'urban', 'news']},
+  {id: 'city_skyline', label: 'City skyline', kind: 'exterior', meaning: 'growth, economy and the big picture', tags: ['economy', 'growth', 'business', 'market', 'news', 'future', 'city', 'world']},
+  {id: 'forest', label: 'Forest', kind: 'exterior', meaning: 'nature, calm and the environment', tags: ['nature', 'environment', 'animal', 'calm', 'climate', 'earth', 'health', 'outdoors']},
+  {id: 'space', label: 'Space', kind: 'exterior', meaning: 'science, technology and the future', tags: ['space', 'science', 'technology', 'future', 'universe', 'ai', 'physics', 'discovery']},
+  {id: 'stage', label: 'Stage', kind: 'interior', meaning: 'performance, music and events', tags: ['music', 'performance', 'event', 'show', 'entertainment', 'dance', 'speech']},
+  {id: 'classroom', label: 'Classroom', kind: 'interior', meaning: 'school and learning', tags: ['school', 'education', 'teacher', 'student', 'learn', 'history', 'exam']},
+  {id: 'kitchen', label: 'Kitchen', kind: 'interior', meaning: 'cooking and food', tags: ['food', 'cook', 'recipe', 'eating', 'restaurant', 'health']},
+  {id: 'desert', label: 'Desert', kind: 'exterior', meaning: 'survival, history and isolation', tags: ['history', 'ancient', 'survival', 'isolation', 'egypt', 'climate', 'war']},
+  {id: 'abstract_gradient', label: 'Abstract gradient', kind: 'abstract', meaning: 'neutral abstract fallback for any topic', tags: ['abstract', 'general', 'concept', 'psychology', 'philosophy', 'technology', 'love', 'mind']},
 ];
 
 // ------------------------------- props ------------------------------------
@@ -376,6 +376,25 @@ export const BEAT_KIND_IDS = listIds(BEAT_KINDS);
 
 export const characterById = (id) => CHARACTERS.find((c) => c.id === id) || null;
 export const hexFor = (id, fallback = '#22212b') => (PALETTE.find((p) => p.id === id) || {}).hex || fallback;
+
+// Pick a background that actually fits the topic. A valid but off-topic choice
+// (e.g. a kitchen for a video-games topic) is replaced with the abstract or
+// whiteboard background instead.
+export function backgroundForTopic(backgroundId, topicText) {
+  const id = BACKGROUND_IDS.includes(backgroundId) ? backgroundId : 'whiteboard';
+  const topic = String(topicText || '').toLowerCase();
+  if (!topic.trim()) return id;
+  const words = new Set(topic.split(/[^a-z0-9]+/).filter((w) => w.length > 2));
+  const score = (bg) => (bg ? (bg.tags || []).filter((tag) => words.has(tag) || topic.includes(tag)).length : 0);
+  const chosen = BACKGROUNDS.find((b) => b.id === id);
+  if (score(chosen) > 0) return id;
+  const exact = BACKGROUNDS.map((b) => ({b, n: score(b)})).filter((x) => x.n > 0).sort((a, b) => b.n - a.n)[0];
+  if (exact) return exact.b.id;
+  // No topic clue at all: keep abstract for a general look, whiteboard for a
+  // lesson-style script.
+  return /how|why|explain|learn|guide|tutorial|step/.test(topic) ? 'whiteboard' : 'abstract_gradient';
+}
+
 
 // Pick a known id, case-insensitively, or a fallback. Never throws.
 export function pickId(value, allowed, fallback) {
