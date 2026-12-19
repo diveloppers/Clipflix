@@ -48,7 +48,7 @@ function Field({label, children}) {
 }
 
 // Full storyboard review + editor for Animation Studio projects.
-export default function AnimationStoryboard({project, busy, onStart, onReload, showToast}) {
+export default function AnimationStoryboard({project, busy, onStart, onReload, showToast, onOpenVoice, onAddSfx, voiceStatus = 'none', voiceName = ''}) {
   const storyboard = project?.storyboard && typeof project.storyboard === 'object' ? project.storyboard : {};
   const options = project?.options && typeof project.options === 'object' ? project.options : {};
   const animation = options.animation && typeof options.animation === 'object' ? options.animation : {};
@@ -271,6 +271,7 @@ export default function AnimationStoryboard({project, busy, onStart, onReload, s
         <h3 className='section-title' style={{marginBottom: 8}}>Summary</h3>
         <div className='summary-row'><span>Estimated render</span><b>{formatEstimate(estimate)}{threeD ? ' (3D beta)' : ''}</b></div>
         <div className='summary-row'><span>ElevenLabs characters</span><b>{voiceChars.toLocaleString()}</b></div>
+        <div className='summary-row'><span>Voice</span><b>{voiceStatus === 'voiced' ? `Added${voiceName ? ' · ' + voiceName : ''}` : (voiceStatus === 'failed' ? 'Not added (see banner)' : 'Not added')}</b></div>
         <div className='summary-row'><span>Scenes</span><b>{scenes.length}</b></div>
         <p className='tiny' style={{marginTop: 8, marginBottom: 0, color: '#f6c36a'}}>Drawn 2D animation, not AI generated video.</p>
         <p className='tiny' style={{marginTop: 6, marginBottom: 0}}>Render limit: 180 seconds per animation. If it fails, one retry runs at 720p; the storyboard and preview are always kept.</p>
@@ -278,7 +279,8 @@ export default function AnimationStoryboard({project, busy, onStart, onReload, s
 
       <div className='storyboard-actionbar'>
         <button className='btn' onClick={() => saveScenes(scenes).then(() => startRender())} disabled={busy || saving}>Render animation</button>
-        <button className='btn ghost' onClick={async () => { await saveScenes(scenes); await onStart('animation_voice'); }} disabled={busy || saving || voiceChars === 0}>Create voice &amp; effects</button>
+        <button className='btn ghost' onClick={() => { if (onOpenVoice) onOpenVoice(); }} disabled={busy || saving}>Add voice</button>
+        <button className='btn ghost' onClick={() => { if (onAddSfx) onAddSfx(); }} disabled={busy || saving}>Add sound effects</button>
       </div>
     </div>
   );

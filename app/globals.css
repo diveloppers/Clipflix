@@ -142,9 +142,9 @@ input[type='checkbox'],input[type='radio'],input[type='range']{accent-color:var(
 .btn.block{width:100%}
 .icon-btn{width:42px;height:42px;min-width:42px;padding:0;border-radius:10px;border:1px solid #3a3a48;background:#16161e;color:var(--text);display:inline-flex;align-items:center;justify-content:center;cursor:pointer}
 .icon-btn:hover{background:#1f1f2a}
-.back-btn{display:inline-flex;align-items:center;gap:6px;background:transparent;border:0;color:var(--muted);padding:8px 0;margin:0 0 10px;font-size:14px;font-weight:700;cursor:pointer}
+.back-btn{display:inline-flex;align-items:center;gap:6px;background:transparent;border:0;color:var(--muted);padding:8px 0;margin:0 0 10px;font-size:14px;font-weight:700;cursor:pointer;min-height:40px}
 .back-btn:hover{color:#fff}
-.back-link{display:inline-flex;align-items:center;gap:6px;color:var(--muted);text-decoration:none;font-size:14px;margin-bottom:12px;padding:8px 0;font-weight:700}
+.back-link{display:inline-flex;align-items:center;gap:6px;color:var(--muted);text-decoration:none;font-size:14px;margin-bottom:12px;padding:8px 0;font-weight:700;min-height:40px}
 .back-link:hover{color:#fff}
 
 /* Inputs */
@@ -589,3 +589,26 @@ textarea{resize:vertical}
 }
 @media(min-width:980px){.storyboard-actionbar{bottom:8px}}
 .storyboard-actionbar .btn{flex:1 1 160px;white-space:nowrap;writing-mode:horizontal-tb}
+
+/* Voice card, failure banner and the shared Add voice sheet */
+.voice-card{min-width:0}
+.voice-card-head{display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap;min-width:0}
+.voice-card-actions{display:flex;gap:8px;flex-wrap:wrap;margin-top:10px;min-width:0}
+.voice-card-actions .btn{flex:0 1 auto}
+.voice-banner{
+  margin-bottom:14px;padding:14px;border-radius:14px;min-width:0;
+  border:1px solid #5a3a16;background:linear-gradient(180deg,#2a1d0d,#1c1409);color:#ffe3b0;
+}
+.voice-banner-actions{display:flex;gap:8px;flex-wrap:wrap;margin-top:10px;min-width:0}
+.voice-banner-actions .btn{flex:1 1 auto;white-space:nowrap}
+.voice-credit-card{margin-top:4px;padding:12px;border:1px solid var(--line);border-radius:12px;background:#101017;min-width:0}
+.voice-credit-head{display:flex;align-items:center;justify-content:space-between;gap:10px;margin-bottom:6px;flex-wrap:wrap;min-width:0}
+.sheet-actions{display:flex;gap:8px;flex-wrap:wrap;margin-top:16px;min-width:0}
+.sheet-actions .btn{flex:1 1 160px}
+.shorten-review{margin-top:12px;padding:12px;border:1px solid var(--line);border-radius:12px;background:#0f1420;min-width:0}
+.shorten-line{padding:8px 0;border-top:1px solid rgba(255,255,255,.06);min-width:0}
+.shorten-line:first-of-type{border-top:0}
+
+/* Remotion Player controls inside the storyboard preview: keep every tap
+   target at least 40px even when the preview is small. */
+.scene-preview-block button{min-width:40px;min-height:40px}

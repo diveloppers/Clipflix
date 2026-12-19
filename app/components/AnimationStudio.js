@@ -2,7 +2,6 @@
 
 import {useEffect, useState} from 'react';
 import {supabase} from '../../lib/supabase';
-import {VoicePickerSheet} from './VoicePicker';
 import {normalizeCaptionFont} from '../../lib/captionFonts';
 import {
   ANIMATION_STYLES, ANIMATION_STYLE_LABELS, ANIMATION_FORMATS, ANIMATION_LENGTHS,
@@ -15,7 +14,7 @@ import {formatEstimate} from '../../lib/remotionOptions.mjs';
 
 const LANG_OPTIONS = [['auto', 'Auto'], ['en', 'English'], ['ar', 'Arabic'], ['sw', 'Swahili'], ['fr', 'French'], ['es', 'Spanish'], ['pt', 'Portuguese'], ['hi', 'Hindi'], ['tr', 'Turkish'], ['ru', 'Russian'], ['de', 'German'], ['id', 'Indonesian'], ['ja', 'Japanese'], ['ko', 'Korean'], ['zh', 'Chinese']];
 
-export function animationEstimates({lengthSec = 60, style = 'stickman', format = '9:16', voice = true}) {
+export function animationEstimates({lengthSec = 60, style = 'stickman', format = '9:16', voice = false}) {
   const scenes = Math.max(5, Math.min(20, Math.round(lengthSec / 6)));
   const durations = Array.from({length: scenes}, () => lengthSec / scenes);
   const renderSeconds = estimateAnimationRenderSeconds({scenes: durations.map(() => ({narration: ''}))}, {style, format, durations});
@@ -36,11 +35,7 @@ export default function AnimationStudioCard({
   const [theme, setTheme] = useState('light');
   const [accents, setAccents] = useState([]);
   const [language, setLanguage] = useState('auto');
-  const [voiceEnabled, setVoiceEnabled] = useState(true);
-  const [voiceMode, setVoiceMode] = useState('auto');
-  const [voiceId, setVoiceId] = useState('');
-  const [voiceGender, setVoiceGender] = useState('all');
-  const [voiceSheet, setVoiceSheet] = useState(false);
+  const [voiceEnabled, setVoiceEnabled] = useState(false);
   const [sfx, setSfx] = useState(true);
   const [captionStyle, setCaptionStyle] = useState('pop');
   const [captionSize, setCaptionSize] = useState('large');
@@ -65,12 +60,6 @@ export default function AnimationStudioCard({
   const lengthOptions = ANIMATION_LENGTHS.filter((n) => style === '3d' ? n <= 60 : true);
   const styleOptions = ANIMATION_STYLES.filter((s) => s !== '3d' || threeDAllowed);
 
-  const voiceValue = voiceMode === 'manual' ? voiceId : '';
-  const selectedVoice = voices.find((v) => v.id === voiceId);
-  const voiceLabel = voiceMode === 'manual' && selectedVoice
-    ? `${selectedVoice.name}${selectedVoice.gender ? ` (${selectedVoice.gender})` : ''}`
-    : (voiceMode === 'none' ? 'No voice' : 'Auto' + (voiceGender !== 'all' ? ` (${voiceGender})` : ' (AI picks)'));
-
   function toggleAccent(hex) {
     setAccents((cur) => cur.includes(hex) ? cur.filter((c) => c !== hex) : (cur.length >= MAX_ACCENT_COLORS ? cur : [...cur, hex]));
   }
@@ -93,7 +82,7 @@ export default function AnimationStudioCard({
         style, format, lengthSec: effLength, theme, accents: accents.slice(0, MAX_ACCENT_COLORS),
         language, sfx: !!sfx,
         captions: {enabled: true, style: captionStyle, size: captionSize, position: captionPosition, font: normalizeCaptionFont('poppins')},
-        voice: {enabled: !!voiceEnabled, mode: voiceEnabled ? voiceMode : 'none', voiceId: voiceEnabled && voiceMode === 'manual' ? voiceId : '', voiceGender: voiceEnabled ? voiceGender : 'all'},
+        voice: {enabled: !!voiceEnabled, mode: 'auto', voiceId: '', voiceGender: 'all'},
         fromProjectId: inputMode === 'existing' ? fromProjectId : '',
         sourceText: inputMode === 'topic' ? topic.trim() : '',
       };
@@ -103,9 +92,9 @@ export default function AnimationStudioCard({
         language: language || 'auto',
         captionSize, captionFont: normalizeCaptionFont('poppins'), captionStyle: 'bold',
         voiceover: {
-          enabled: !!voiceEnabled, mode: voiceEnabled ? voiceMode : 'none',
-          voiceId: voiceEnabled && voiceMode === 'manual' ? voiceId : '', voiceName: '', mix: 'replace', volume: 1,
-          language: 'same', gender: voiceEnabled ? voiceGender : 'all',
+          enabled: !!voiceEnabled, mode: 'auto',
+          voiceId: '', voiceName: '', mix: 'replace', volume: 1,
+          language: 'same', gender: 'all',
         },
       };
       const {data: p, error: pe} = await supabase.from('projects').insert({
@@ -219,10 +208,15 @@ export default function AnimationStudioCard({
           ))}
         </div>
 
-        <label style={{marginTop: 12}}>Voice</label>
-        <div style={{display: 'flex', gap: 8, flexWrap: 'wrap'}}>
-          <button type='button' className={'btn ghost small' + (voiceEnabled ? '' : ' active')} onClick={() => setVoiceEnabled(false)}>No voice</button>
-          <button type='button' className='btn ghost small' onClick={() => setVoiceSheet(true)}>{voiceLabel}</button>
+        <div className='toggle-row' style={{marginTop: 12, borderTop: '1px solid #1f1f2a'}}>
+          <div>
+            <div className='tlabel'>Add voice now</div>
+            <div className='tdesc'>Off by default. You can add voice later from the project page.</div>
+          </div>
+          <label className='switch'>
+            <input type='checkbox' checked={!!voiceEnabled} onChange={(e) => setVoiceEnabled(e.target.checked)} />
+            <span className='slider' />
+          </label>
         </div>
 
         <div className='field-grid' style={{marginTop: 12}}>
@@ -249,26 +243,6 @@ export default function AnimationStudioCard({
         {error && <p className='err' style={{marginTop: 8, marginBottom: 0}}>{error}</p>}
         <button className='btn block' style={{marginTop: 12}} onClick={start} disabled={busy}>{busy ? 'Starting...' : 'Start'}</button>
       </div>
-      <VoicePickerSheet
-        open={voiceSheet}
-        title='Voice'
-        voices={voices}
-        loading={voicesLoading}
-        error={voicesError}
-        onRetry={onRetryVoices}
-        value={voiceValue}
-        gender={voiceGender}
-        onGenderChange={setVoiceGender}
-        allowAuto
-        autoLabel={'Auto' + (voiceGender !== 'all' ? ` (${voiceGender})` : ' (AI picks)')}
-        onSelect={(id) => {
-          setVoiceEnabled(true);
-          if (!id) { setVoiceMode('auto'); setVoiceId(''); }
-          else { setVoiceMode('manual'); setVoiceId(id); }
-        }}
-        onClose={() => setVoiceSheet(false)}
-        onToast={toast}
-      />
     </div>
   );
 }

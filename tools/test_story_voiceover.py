@@ -68,12 +68,13 @@ def test_approx_word_timings():
 
 
 def test_no_silent_skip_guard_present():
-    # The pipeline must not silently produce no-audio when voice is enabled.
+    # A voice problem is recorded and the project keeps its status: it must
+    # never be marked failed or stop the render.
     assert "Voiceover failed for scene" in SRC
-    assert "raise RuntimeError(err_msg)" in SRC
-    assert "allowNoVoiceFallback" in SRC
+    assert "raise RuntimeError(err_msg)" not in SRC
+    assert "lastError" in SRC
     assert "Voiceover is enabled but ELEVENLABS_API_KEY is missing" in SRC
-    # must not contain the old silent fallback pattern
+    # must not contain the old silent fallback pattern that hid the error
     assert "voice failed for scene {i+1}: ' + safe_msg(e))\n                sc['audio_path'] = None" not in SRC
     print('ok no silent skip guard')
 

@@ -12,7 +12,7 @@ const frame = Math.max(0, Number(params.get('frame') || 0));
 const props = JSON.parse(decodeURIComponent(params.get('props') || '{}'));
 const width = Number(params.get('w') || 1080);
 const height = Number(params.get('h') || 1920);
-const scale = Math.min(360 / width, 640 / height);
+const scale = params.get('full') === '1' ? 1 : Math.min(360 / width, 640 / height);
 
 function App() {
   return (
