@@ -8,6 +8,7 @@ import {OverviewShot} from './Overview';
 import {Stickers} from './Stickers';
 import {Bubbles} from './Bubbles';
 import {Evidence} from './Evidence';
+import {ChapterCard, LowerThird} from './Chapters';
 import {POSES, EMOTIONS, PROPS, BACKGROUNDS, CHARACTERS, ANIMATION_THEMES, HAND_DRAWN_TYPES, OVERVIEW_TYPES, STICKERS, BUBBLE_TYPES, EVIDENCE_TYPES, CHAPTER_DESIGNS, CROWD_MOODS, MUSIC_MOODS} from './vocab.mjs';
 
 // Dev-only contact sheet. Every pose, emotion, prop, background and character
@@ -146,6 +147,16 @@ export const AnimationGallery: React.FC<{only?: string}> = ({only = 'all'}) => {
                 <div style={{position: 'absolute', bottom: 4, left: 0, right: 0, textAlign: 'center', fontSize: 12, fontWeight: 700, color: '#333'}}>{e.label}</div>
               </div>
             ))}
+            {CHAPTER_DESIGNS.map((c: {id: string; label: string}, i: number) => (
+              <div key={c.id} style={{width: 380, height: 220, background: '#fff', border: '2px solid #e5e0d6', borderRadius: 10, overflow: 'hidden', position: 'relative'}}>
+                <ChapterCard chapter={{number: 2, title: 'The turning point', subtitle: 'A short subtitle', design: c.id, progress: true}} frame={30 + i * 5} fps={30} durationInFrames={150} theme={{ink: theme.ink, accent: '#ff6b6b', bg: theme.bg}} format="16:9" />
+                <div style={{position: 'absolute', bottom: 4, left: 0, right: 0, textAlign: 'center', fontSize: 12, fontWeight: 700, color: '#333'}}>{c.label}</div>
+              </div>
+            ))}
+            <div style={{width: 380, height: 160, background: '#fff', border: '2px solid #e5e0d6', borderRadius: 10, overflow: 'hidden', position: 'relative'}}>
+              <LowerThird lowerThird={{name: 'Ada Lovelace', place: 'London, England'}} frame={30} fps={30} theme={{ink: theme.ink, accent: '#ff6b6b', bg: theme.bg}} format="16:9" />
+              <div style={{position: 'absolute', bottom: 4, left: 0, right: 0, textAlign: 'center', fontSize: 12, fontWeight: 700, color: '#333'}}>Lower third</div>
+            </div>
           </div>
         </section>
       )}

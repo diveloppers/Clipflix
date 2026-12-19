@@ -9,6 +9,7 @@ import {OverviewShot} from './Overview';
 import {Stickers} from './Stickers';
 import {Bubbles} from './Bubbles';
 import {Evidence} from './Evidence';
+import {ChapterCard, LowerThird} from './Chapters';
 import {wordIndexAt, resolveActionTime, activeAction} from '../../lib/animationPlan.mjs';
 import {mouthForChar} from '../../lib/rig.mjs';
 import {ANIMATION_THEMES, pickId, POSE_IDS, EMOTION_IDS} from './vocab.mjs';
@@ -204,6 +205,8 @@ export const AnimationScene: React.FC<AnimationSceneProps> = ({scene, index, dur
             format={format}
           />
           <Evidence evidence={scene.evidence} frame={frame} fps={fps} theme={{ink: theme.ink, accent: theme.accent, bg: themeDef.bg}} format={format} />
+          <ChapterCard chapter={scene.chapter} frame={frame} fps={fps} durationInFrames={durationInFrames} theme={{ink: theme.ink, accent: theme.accent, bg: themeDef.bg}} format={format} />
+          <LowerThird lowerThird={scene.lowerThird} frame={frame} fps={fps} theme={{ink: theme.ink, accent: theme.accent, bg: themeDef.bg}} format={format} />
           <KineticText items={scene.text} activeWord={activeWordGlobal} frame={frame} theme={{ink: theme.ink, accent: theme.accent}} />
           <Chart chart={scene.chart} progress={interpolate(frame, [0, Math.max(1, durationInFrames * 0.5)], [0, 1], {extrapolateRight: 'clamp'})} theme={{ink: theme.ink, accent: theme.accent, bg: themeDef.bg}} />
         </div>
