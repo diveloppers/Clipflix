@@ -10618,6 +10618,81 @@ def _animation_upload_sfx(name):
     return path
 
 
+# ------------------------- ambient background music -------------------------
+# Original, royalty free, synthesized from code. Each mood is a short gentle
+# loop (8 seconds) built from a soft chord pad, a bass note and a quiet bell
+# arpeggio. No samples, no downloads.
+ANIMATION_MUSIC_MOODS = ['calm', 'tense', 'epic', 'sad', 'curious', 'upbeat']
+ANIMATION_MUSIC_LOOP_SECONDS = 8
+ANIMATION_MUSIC_SR = 22050
+
+_ANIMATION_MUSIC_CHORDS = {
+    'calm': [[261.63, 329.63, 392.00], [220.00, 261.63, 329.63], [174.61, 220.00, 261.63], [196.00, 246.94, 293.66]],
+    'tense': [[220.00, 261.63, 311.13], [207.65, 246.94, 293.66], [196.00, 233.08, 277.18], [185.00, 220.00, 261.63]],
+    'epic': [[130.81, 196.00, 261.63], [146.83, 220.00, 293.66], [174.61, 261.63, 349.23], [196.00, 293.66, 392.00]],
+    'sad': [[220.00, 261.63, 329.63], [196.00, 233.08, 293.66], [174.61, 207.65, 261.63], [164.81, 196.00, 246.94]],
+    'curious': [[261.63, 293.66, 349.23], [293.66, 329.63, 392.00], [311.13, 349.23, 415.30], [246.94, 311.13, 369.99]],
+    'upbeat': [[261.63, 329.63, 392.00], [349.23, 440.00, 523.25], [392.00, 493.88, 587.33], [329.63, 415.30, 493.88]],
+}
+_ANIMATION_MUSIC_TEMPO = {'calm': 2, 'tense': 4, 'epic': 3, 'sad': 2, 'curious': 3, 'upbeat': 4}
+
+
+def _animation_music_sample(mood, t, rnd):
+    """One bounded sample of the ambient loop. Deterministic: rnd is seeded by
+    the mood, never by the clock."""
+    name = mood if mood in _ANIMATION_MUSIC_CHORDS else 'calm'
+    loop = t % ANIMATION_MUSIC_LOOP_SECONDS
+    chords = _ANIMATION_MUSIC_CHORDS[name]
+    bar = int(loop // 2) % len(chords)
+    local = loop % 2
+    chord = chords[bar]
+    # Soft pad with a slow vibrato and a click-free per-chord envelope.
+    env = min(1.0, local / 0.18) * min(1.0, (2.0 - local) / 0.22)
+    vib = 0.25 * math.sin(2 * math.pi * 0.18 * t)
+    pad = sum(math.sin(2 * math.pi * f * t + vib) for f in chord) / len(chord)
+    # Bass pluck on the chord root, one octave down.
+    bass_env = max(0.0, 1.0 - local / 1.7) ** 2
+    bass = math.sin(2 * math.pi * (chord[0] / 2) * t) * bass_env
+    # Quiet bell arpeggio; the pattern is fixed by the mood and the bar.
+    tempo = _ANIMATION_MUSIC_TEMPO.get(name, 2)
+    step = int(loop * tempo)
+    note = chord[step % len(chord)] * 2
+    frac = (loop * tempo) % 1.0
+    bell = math.sin(2 * math.pi * note * t) * math.exp(-4.5 * frac) * 0.5
+    shimmer = (rnd.random() * 2 - 1) * 0.015 * env if name in ('tense', 'curious') else 0.0
+    trem = 1.0 - (0.25 * (0.5 + 0.5 * math.sin(2 * math.pi * 5.5 * t)) if name == 'tense' else 0.0)
+    gain = {'calm': 0.42, 'tense': 0.40, 'epic': 0.50, 'sad': 0.40, 'curious': 0.42, 'upbeat': 0.46}.get(name, 0.42)
+    v = (pad * 0.55 + bass * 0.30 + bell * 0.18 + shimmer) * env * trem * gain
+    return max(-1.0, min(1.0, v))
+
+
+def animation_music_wav(mood, path, seconds=None):
+    """Write the ambient loop (or `seconds` of the loop repeated) as an original
+    mono WAV. Deterministic and royalty free: it is generated here from math."""
+    dur = ANIMATION_MUSIC_LOOP_SECONDS if seconds is None else max(0.25, float(seconds))
+    n = max(1, int(ANIMATION_MUSIC_SR * dur))
+    rnd = _random.Random('music:' + str(mood))
+    frames = bytearray()
+    for i in range(n):
+        t = i / ANIMATION_MUSIC_SR
+        v = _animation_music_sample(mood, t, rnd)
+        frames += struct.pack('<h', int(v * 18000))
+    with wave.open(path, 'wb') as w:
+        w.setnchannels(1)
+        w.setsampwidth(2)
+        w.setframerate(ANIMATION_MUSIC_SR)
+        w.writeframes(bytes(frames))
+    return path
+
+
+def _animation_upload_music(mood):
+    local = animation_music_wav(mood, f'music_{mood}.wav')
+    path = f"{cfg['userId']}/{cfg['projectId']}/animation/music/{mood}.wav"
+    storage_put(local, path, content_type='audio/wav')
+    return path
+
+
+
 def _animation_generate_sfx(project):
     options = project.get('options') if isinstance(project.get('options'), dict) else {}
     animation = options.get('animation') if isinstance(options.get('animation'), dict) else {}
@@ -10645,13 +10720,23 @@ def _animation_generate_sfx(project):
 
 
 def _animation_mix_scenes(project):
-    """Mix narration + SFX with soft ducking. Best effort: on failure the
-    narration is kept and a warning is stored (never silently dropped)."""
+    """Mix narration + SFX + ambient music with soft ducking. Best effort: on
+    failure the narration is kept and a warning is stored (never silently
+    dropped)."""
     options = project.get('options') if isinstance(project.get('options'), dict) else {}
     animation = options.get('animation') if isinstance(options.get('animation'), dict) else {}
     storyboard = project.get('storyboard') if isinstance(project.get('storyboard'), dict) else {}
     scenes = storyboard.get('scenes') if isinstance(storyboard.get('scenes'), list) else []
-    if not animation.get('sfx', True):
+    sfx_on = bool(animation.get('sfx', True))
+    music_cfg = animation.get('music') if isinstance(animation.get('music'), dict) else {}
+    music_mood = str(music_cfg.get('mood') or 'calm')
+    music_upload = str(music_cfg.get('uploadPath') or '')
+    music_rights = bool(music_cfg.get('rightsConfirmed'))
+    music_on = bool(music_cfg.get('enabled', True)) and (
+        music_mood in ANIMATION_MUSIC_MOODS or (music_upload and music_rights)
+    )
+    music_volume = max(0.0, min(1.0, float(music_cfg.get('volume', 0.22) or 0)))
+    if not sfx_on and not music_on:
         return storyboard
     for i, sc in enumerate(scenes):
         if not isinstance(sc, dict) or not sc.get('audio_path'):
@@ -10662,23 +10747,39 @@ def _animation_mix_scenes(project):
             storage_download(sc['audio_path'], voice)
             inputs = ['-i', voice]
             filters = []
-            for k, (_name, _path) in enumerate(assets.items()):
-                local = f'sfx_{_name}.wav'
-                animation_sfx_wav(_name, local)
-                inputs += ['-i', local]
-                delay = int((0.15 + k * 0.7) * 1000)
-                filters.append(f'[{k + 1}:a]volume=0.32,adelay={delay}|{delay}[s{k}]')
+            if sfx_on:
+                for k, (_name, _path) in enumerate(assets.items()):
+                    local = f'sfx_{_name}.wav'
+                    animation_sfx_wav(_name, local)
+                    inputs += ['-i', local]
+                    delay = int((0.15 + k * 0.7) * 1000)
+                    filters.append(f'[{k + 1}:a]volume=0.32,adelay={delay}|{delay}[s{k}]')
+            duck_label = ''
+            if music_on:
+                scene_dur = max(1.0, float(sc.get('duration_actual') or 0) or (len(str(sc.get('narration') or '').split()) / 2.5) or 6.0)
+                local_music = f'music_scene_{i}.wav'
+                if music_upload and music_rights:
+                    storage_download(music_upload, local_music)
+                else:
+                    animation_music_wav(music_mood, local_music, seconds=scene_dur + 1.0)
+                inputs += ['-i', local_music]
+                m_idx = (len(inputs) // 2) - 1
+                filters.append(f'[{m_idx}:a]volume={music_volume:.3f},apad,atrim=0:{scene_dur:.3f},asetpts=N/SR/TB[mus{i}]')
+                # Duck the music under the narration (soft sidechain compression).
+                filters.append(f'[mus{i}][0:a]sidechaincompress=threshold=0.04:ratio=6:attack=15:release=320[duck{i}]')
+                duck_label = f'[duck{i}]'
             if not filters:
                 continue
-            mix_inputs = '[0:a]' + ''.join(f'[s{k}]' for k in range(len(filters)))
-            filters.append(f'{mix_inputs}amix=inputs={len(filters) + 1}:duration=first:dropout_transition=0[a]')
+            mix_inputs = '[0:a]' + duck_label + ''.join(f'[s{k}]' for k in range(len(assets) if sfx_on else 0))
+            n_inputs = 1 + (1 if duck_label else 0) + (len(assets) if sfx_on else 0)
+            filters.append(f'{mix_inputs}amix=inputs={n_inputs}:duration=first:dropout_transition=0[a]')
             out = f'mix_scene_{i}.mp3'
             run_cmd([ffmpeg_bin(), '-y', *inputs, '-filter_complex', ';'.join(filters), '-map', '[a]', '-b:a', '128k', out], capture=True, check=True)
             path = f"{cfg['userId']}/{cfg['projectId']}/animation/mix/scene_{i + 1}.mp3"
             storage_put(out, path, content_type='audio/mpeg')
             sc['mix_path'] = path
         except Exception as e:
-            msg = 'SFX mix skipped for scene ' + str(i + 1) + ': ' + safe_msg(e)
+            msg = 'Audio mix skipped for scene ' + str(i + 1) + ': ' + safe_msg(e)
             log(msg)
             sc['mix_warning'] = msg[:300]
         storyboard['scenes'] = scenes

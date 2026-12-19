@@ -5,7 +5,9 @@ import {supabase} from '../../lib/supabase';
 import AnimationPreview from './AnimationPreview';
 import {
   POSES, EMOTIONS, BACKGROUNDS, PROPS, CAMERA_MOVES, TRANSITIONS,
-  STICKMAN_CHARACTERS, CARTOON_CHARACTERS,
+  STICKMAN_CHARACTERS, CARTOON_CHARACTERS, HAND_DRAWN_TYPES, OVERVIEW_TYPES,
+  STICKERS, BUBBLE_TYPES, EVIDENCE_TYPES, CROWD_MOODS, CHAPTER_DESIGNS,
+  MUSIC_MOODS, WORLD_REGIONS,
 } from '../../remotion/animation/vocab.mjs';
 import {estimateAnimationRenderSeconds, sceneDurations, estimateVoiceChars} from '../../lib/animationPlan.mjs';
 import {formatEstimate} from '../../lib/remotionOptions.mjs';
@@ -63,6 +65,10 @@ export default function AnimationStoryboard({project, busy, onStart, onReload, s
   const [instructions, setInstructions] = useState({});
   const [expanded, setExpanded] = useState(true);
   const [openPreview, setOpenPreview] = useState(0);
+  const [music, setMusic] = useState(() => ({
+    enabled: true, mood: 'calm', volume: 0.22, uploadPath: '', rightsConfirmed: false,
+    ...(animation.music && typeof animation.music === 'object' ? animation.music : {}),
+  }));
 
   useEffect(() => { setScenes(Array.isArray(storyboard.scenes) ? storyboard.scenes : []); }, [project?.id, storyboard.scenes]);
 
@@ -91,6 +97,35 @@ export default function AnimationStoryboard({project, busy, onStart, onReload, s
     setScenes((cur) => cur.map((s, idx) => idx === i ? {...s, ...patch} : s));
   }
 
+  async function saveMusic(next) {
+    setSaving(true);
+    try {
+      const opts = {...options, animation: {...animation, music: next}};
+      const {error} = await supabase.from('projects').update({options: opts, error: null}).eq('id', project.id);
+      if (error) throw error;
+      setMusic(next);
+      showToast('Music settings saved');
+      if (onReload) await onReload();
+    } catch (e) {
+      showToast('Save failed: ' + ((e && e.message) || String(e)));
+    }
+    setSaving(false);
+  }
+
+  async function uploadMusic(file) {
+    if (!file) return;
+    try {
+      const {data: {user}} = await supabase.auth.getUser();
+      const safeName = String(file.name || 'track').replace(/[^a-zA-Z0-9._-]+/g, '_').slice(-80);
+      const path = `${user.id}/${project.id}/animation/music/${Date.now()}_${safeName}`;
+      const {error} = await supabase.storage.from('clips').upload(path, file, {upsert: true, contentType: file.type || 'audio/mpeg'});
+      if (error) throw error;
+      await saveMusic({...music, enabled: true, uploadPath: path});
+    } catch (e) {
+      showToast('Upload failed: ' + ((e && e.message) || String(e)));
+    }
+  }
+
   function updateCharacter(i, ci, patch) {
     setScenes((cur) => cur.map((s, idx) => {
       if (idx !== i) return s;
@@ -105,6 +140,21 @@ export default function AnimationStoryboard({project, busy, onStart, onReload, s
       const props = [...(s.props || [])];
       if (value) props[pi] = value; else props.splice(pi, 1);
       return {...s, props: props.filter(Boolean)};
+    }));
+  }
+
+  // Visual pack v2: each control edits the first entry of its list (or turns
+  // the element off when the blank option is picked).
+  function updateV2(i, key, value, make) {
+    setScenes((cur) => cur.map((s, idx) => {
+      if (idx !== i) return s;
+      if (!value) return {...s, [key]: Array.isArray(s[key]) ? [] : (key === 'crowd' || key === 'chapter' || key === 'overview' || key === 'lowerThird' ? null : s[key])};
+      if (Array.isArray(s[key])) {
+        const list = [...s[key]];
+        list[0] = make ? make(value) : value;
+        return {...s, [key]: list};
+      }
+      return {...s, [key]: make ? make(value) : value};
     }));
   }
 
@@ -170,7 +220,7 @@ export default function AnimationStoryboard({project, busy, onStart, onReload, s
           <h2 className='section-title' style={{marginBottom: 4}}>Animation storyboard</h2>
           <p className='muted' style={{marginTop: 0}}>Edit the drawn scenes, preview for free, then voice and render. The AI only fills fixed ids.</p>
         </div>
-        <button className='btn ghost small' onClick={() => saveScenes([...scenes, {id: 's' + Date.now(), narration: 'New scene narration...', background: 'whiteboard', characters: [{character: characters[0].id, pose: 'talk', emotion: 'neutral', actions: []}], props: [], camera: 'static', text: [], chart: null, callouts: [], transition: 'fade', sfx: [], mood: 'neutral'}], 'Scene added')} disabled={saving || busy}>+ Add scene</button>
+        <button className='btn ghost small' onClick={() => saveScenes([...scenes, {id: 's' + Date.now(), narration: 'New scene narration...', background: 'whiteboard', characters: [{character: characters[0].id, pose: 'talk', emotion: 'neutral', actions: []}], props: [], camera: 'static', text: [], chart: null, callouts: [], handDrawn: [], overview: null, stickers: [], bubbles: [], evidence: [], chapter: null, lowerThird: null, crowd: null, beats: [], holdSeconds: 0, transition: 'fade', sfx: [], mood: 'neutral'}], 'Scene added')} disabled={saving || busy}>+ Add scene</button>
       </div>
 
       <div className='storyboard-list'>
@@ -250,6 +300,60 @@ export default function AnimationStoryboard({project, busy, onStart, onReload, s
                     </select>
                   </Field>
                 ))}
+                <Field label='Hand drawn mark'>
+                  <select value={scene.handDrawn?.[0]?.type || ''} onChange={(e) => updateV2(i, 'handDrawn', e.target.value, (v) => ({type: v, text: '', x: 0.5, y: 0.55}))}>
+                    <option value=''>None</option>
+                    {HAND_DRAWN_TYPES.map((p) => <option key={p.id} value={p.id}>{p.label}</option>)}
+                  </select>
+                </Field>
+                <Field label='Overview shot'>
+                  <select value={scene.overview?.type || ''} onChange={(e) => updateV2(i, 'overview', e.target.value, (v) => ({type: v, region: 'europe', title: '', events: []}))}>
+                    <option value=''>None</option>
+                    {OVERVIEW_TYPES.map((p) => <option key={p.id} value={p.id}>{p.label}</option>)}
+                  </select>
+                </Field>
+                {scene.overview ? (
+                  <Field label='Map region'>
+                    <select value={scene.overview.region || 'europe'} onChange={(e) => updateV2(i, 'overview', scene.overview.type, (v) => ({...scene.overview, region: e.target.value}))}>
+                      {WORLD_REGIONS.map((p) => <option key={p.id} value={p.id}>{p.label}</option>)}
+                    </select>
+                  </Field>
+                ) : null}
+                <Field label='Pop-up sticker'>
+                  <select value={scene.stickers?.[0]?.id || ''} onChange={(e) => updateV2(i, 'stickers', e.target.value, (v) => ({id: v, x: 0.8, y: 0.3, attachTo: '', at: 0.5, duration: 2}))}>
+                    <option value=''>None</option>
+                    {STICKERS.map((p) => <option key={p.id} value={p.id}>{p.label}</option>)}
+                  </select>
+                </Field>
+                <Field label='Bubble / caption'>
+                  <select value={scene.bubbles?.[0]?.type || ''} onChange={(e) => updateV2(i, 'bubbles', e.target.value, (v) => ({type: v, character: char.character || '', text: '', style: 'bar'}))}>
+                    <option value=''>None</option>
+                    {BUBBLE_TYPES.map((p) => <option key={p.id} value={p.id}>{p.label}</option>)}
+                  </select>
+                </Field>
+                <Field label='Evidence card'>
+                  <select value={scene.evidence?.[0]?.type || ''} onChange={(e) => updateV2(i, 'evidence', e.target.value, (v) => ({type: v, title: '', lines: []}))}>
+                    <option value=''>None</option>
+                    {EVIDENCE_TYPES.map((p) => <option key={p.id} value={p.id}>{p.label}</option>)}
+                  </select>
+                </Field>
+                <Field label='Crowd mood'>
+                  <select value={scene.crowd?.mood || ''} onChange={(e) => updateV2(i, 'crowd', e.target.value, (v) => ({count: scene.crowd?.count || 8, mood: v, style: 'stickman'}))}>
+                    <option value=''>None</option>
+                    {CROWD_MOODS.map((p) => <option key={p.id} value={p.id}>{p.label}</option>)}
+                  </select>
+                </Field>
+                {scene.crowd ? (
+                  <Field label='Crowd size (3-30)'>
+                    <input type='number' min={3} max={30} value={scene.crowd.count || 8} onChange={(e) => updateV2(i, 'crowd', scene.crowd.mood, (v) => ({...scene.crowd, count: Math.max(3, Math.min(30, Number(e.target.value) || 8))}))} />
+                  </Field>
+                ) : null}
+                <Field label='Chapter card'>
+                  <select value={scene.chapter?.design || ''} onChange={(e) => updateV2(i, 'chapter', e.target.value, (v) => ({number: i + 1, title: '', subtitle: '', design: v, progress: true}))}>
+                    <option value=''>None</option>
+                    {CHAPTER_DESIGNS.map((p) => <option key={p.id} value={p.id}>{p.label}</option>)}
+                  </select>
+                </Field>
               </div>
 
               <div className='ai-instruction'>
@@ -273,6 +377,30 @@ export default function AnimationStoryboard({project, busy, onStart, onReload, s
         <div className='summary-row'><span>ElevenLabs characters</span><b>{voiceChars.toLocaleString()}</b></div>
         <div className='summary-row'><span>Voice</span><b>{voiceStatus === 'voiced' ? `Added${voiceName ? ' · ' + voiceName : ''}` : (voiceStatus === 'failed' ? 'Not added (see banner)' : 'Not added')}</b></div>
         <div className='summary-row'><span>Scenes</span><b>{scenes.length}</b></div>
+        <div className='music-box' style={{marginTop: 10, borderTop: '1px solid rgba(127,127,127,.25)', paddingTop: 10}}>
+          <div className='summary-row'><span>Background music</span><b>{music.enabled ? (music.uploadPath ? 'My track' : (MUSIC_MOODS.find((m) => m.id === music.mood)?.label || 'Calm')) : 'Off'}</b></div>
+          <div className='scene-field' style={{marginTop: 6}}>
+            <label className='scene-label'>Mood (original, generated music)</label>
+            <select value={music.mood || 'calm'} disabled={!music.enabled || Boolean(music.uploadPath)} onChange={(e) => saveMusic({...music, mood: e.target.value})}>
+              {MUSIC_MOODS.map((m) => <option key={m.id} value={m.id}>{m.label}</option>)}
+            </select>
+          </div>
+          <div className='scene-field'>
+            <label className='scene-label'>Volume · {Math.round((music.volume ?? 0.22) * 100)}%</label>
+            <input type='range' className='music-range' min={0} max={1} step={0.05} value={music.volume ?? 0.22} disabled={!music.enabled} onChange={(e) => setMusic((m) => ({...m, volume: Number(e.target.value)}))} onMouseUp={(e) => saveMusic({...music, volume: Number(e.target.value)})} onTouchEnd={(e) => saveMusic({...music, volume: Number(e.target.value)})} />
+          </div>
+          <button type='button' className='btn ghost small' aria-pressed={!music.enabled} onClick={() => saveMusic({...music, enabled: !music.enabled})}>
+            {music.enabled ? 'Music on · tap to turn off' : 'Music off · tap to turn on'}
+          </button>
+          <div className='scene-field'>
+            <label className='scene-label'>Use my own track</label>
+            <input type='file' accept='audio/*' onChange={(e) => uploadMusic(e.target.files && e.target.files[0])} />
+            {music.uploadPath ? <button type='button' className='btn ghost small' onClick={() => saveMusic({...music, uploadPath: ''})}>Use generated music instead</button> : null}
+          </div>
+          <button type='button' className='btn ghost small' aria-pressed={Boolean(music.rightsConfirmed)} onClick={() => saveMusic({...music, rightsConfirmed: !music.rightsConfirmed})}>
+            {music.rightsConfirmed ? '✓ I have the rights' : 'I have the rights to this track'}
+          </button>
+        </div>
         <p className='tiny' style={{marginTop: 8, marginBottom: 0, color: '#f6c36a'}}>Drawn 2D animation, not AI generated video.</p>
         <p className='tiny' style={{marginTop: 6, marginBottom: 0}}>Render limit: 180 seconds per animation. If it fails, one retry runs at 720p; the storyboard and preview are always kept.</p>
       </div>

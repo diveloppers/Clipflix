@@ -4,6 +4,13 @@ import {Rig, type MouthShape} from './Rig';
 import {Background, type BackgroundTheme} from './Backgrounds';
 import {Prop} from './Props';
 import {Callouts, Camera, Chart, KineticText, cameraProgress, transitionStyle} from './Effects';
+import {HandDrawn} from './HandDrawn';
+import {OverviewShot} from './Overview';
+import {Stickers} from './Stickers';
+import {Bubbles} from './Bubbles';
+import {Evidence} from './Evidence';
+import {ChapterCard, LowerThird} from './Chapters';
+import {Crowd} from './Crowd';
 import {wordIndexAt, resolveActionTime, activeAction} from '../../lib/animationPlan.mjs';
 import {mouthForChar} from '../../lib/rig.mjs';
 import {ANIMATION_THEMES, pickId, POSE_IDS, EMOTION_IDS} from './vocab.mjs';
@@ -20,6 +27,16 @@ export type AnimationSceneData = {
   text: Array<{text: string; style: string; atWord: number}>;
   chart: {type: string; title: string; values: Array<{label: string; value: number}>} | null;
   callouts: Array<{type: string; x: number; y: number; label: string}>;
+  handDrawn?: Array<{type: string; text: string; x: number; y: number}>;
+  overview?: {type: string; region: string; title: string; events: Array<{label: string; at: number}>} | null;
+  stickers?: Array<{id: string; x: number; y: number; attachTo: string; at: number; duration: number}>;
+  bubbles?: Array<{type: string; character: string; text: string; style: string}>;
+  evidence?: Array<{type: string; title: string; lines: string[]}>;
+  chapter?: {number: number; title: string; subtitle: string; design: string; progress: boolean} | null;
+  lowerThird?: {name: string; place: string} | null;
+  crowd?: {count: number; mood: string; style: string} | null;
+  beats?: Array<{at: number; kind: string; value: string}>;
+  holdSeconds?: number;
   transition: string;
   sfx: string[];
   mood: string;
@@ -113,6 +130,16 @@ export const AnimationScene: React.FC<AnimationSceneProps> = ({scene, index, dur
     return list.map((id, i) => ({id, from: Math.round((0.15 + i * 0.7) * fps), url: sfxUrls[id]})).filter((x) => x.url);
   }, [scene.sfx, fps, sfxUrls]);
 
+  // Pacing beats become real visual changes: a camera move, an extra sticker
+  // or an extra prop. The latest beat of each kind wins; all are seek safe.
+  const beats = Array.isArray(scene.beats) ? scene.beats : [];
+  const pastBeats = beats.filter((b) => Number(b.at) <= t);
+  const cameraMove = [...pastBeats].reverse().find((b) => b.kind === 'camera')?.value || scene.camera;
+  const beatStickers = pastBeats.filter((b) => b.kind === 'sticker' && Number(b.at) > 0).map((b, i) => ({
+    id: b.value, x: 0.82, y: 0.24 + i * 0.08, attachTo: '', at: Number(b.at), duration: Math.max(1, durationSec - Number(b.at)),
+  }));
+  const beatProps = pastBeats.filter((b) => b.kind === 'prop').map((b) => b.value);
+
   const charH = height * (format === '16:9' ? 0.66 : 0.46);
   const groundY = height * (format === '16:9' ? 0.78 : SAFE_H);
 
@@ -131,9 +158,12 @@ export const AnimationScene: React.FC<AnimationSceneProps> = ({scene, index, dur
           <Audio src={w.url} volume={0.32} />
         </Sequence>
       ))}
-      <Camera move={scene.camera} progress={progress} frame={frame} focusX={characters[0]?.x || 0.5}>
+      <Camera move={cameraMove} progress={progress} frame={frame} focusX={characters[0]?.x || 0.5}>
         <div style={{position: 'absolute', inset: 0}}>
           <Background id={scene.background} p={progress} theme={theme} />
+          <Crowd crowd={scene.crowd} frame={frame} fps={fps} seed={scene.id || `s${index}`} theme={{ink: theme.ink, accent: theme.accent, muted: theme.muted}} />
+          <HandDrawn items={scene.handDrawn} frame={frame} fps={fps} theme={{ink: theme.ink, accent: theme.accent}} showHand={scene.background === 'whiteboard'} />
+          <OverviewShot overview={scene.overview} frame={frame} fps={fps} durationInFrames={durationInFrames} theme={{ink: theme.ink, accent: theme.accent, muted: theme.muted}} />
           <Callouts callouts={scene.callouts} theme={{ink: theme.ink, accent: theme.accent}} appear={Math.min(1, frame / Math.max(1, fps * 0.6))} />
           {characters.map((c, i) => (
             <div
@@ -165,11 +195,30 @@ export const AnimationScene: React.FC<AnimationSceneProps> = ({scene, index, dur
               </svg>
             </div>
           ))}
-          {scene.props.map((id, i) => (
+          {[...scene.props, ...beatProps].slice(0, 6).map((id, i) => (
             <div key={id + i} style={{position: 'absolute', left: `${8 + i * 11}%`, top: groundY - height * 0.1, width: height * 0.09, height: height * 0.09, opacity: 0.95}}>
               <Prop id={id} color={accents[i % Math.max(1, accents.length)] || themeDef.accents[0]} ink={theme.ink} scale={0.9} />
             </div>
           ))}
+          <Stickers
+            stickers={[...(scene.stickers || []), ...beatStickers].slice(0, 4)}
+            frame={frame}
+            fps={fps}
+            sceneDuration={durationSec}
+            anchors={Object.fromEntries(characters.map((c) => [c.character, {x: c.x, y: Math.max(0.08, c.y - 0.24)}]))}
+            theme={{ink: theme.ink, accent: theme.accent}}
+          />
+          <Bubbles
+            bubbles={scene.bubbles}
+            frame={frame}
+            fps={fps}
+            anchors={Object.fromEntries(characters.map((c) => [c.character, {x: c.x, y: Math.max(0.08, c.y - 0.24)}]))}
+            theme={{ink: theme.ink, accent: theme.accent, bg: themeDef.bg}}
+            format={format}
+          />
+          <Evidence evidence={scene.evidence} frame={frame} fps={fps} theme={{ink: theme.ink, accent: theme.accent, bg: themeDef.bg}} format={format} />
+          <ChapterCard chapter={scene.chapter} frame={frame} fps={fps} durationInFrames={durationInFrames} theme={{ink: theme.ink, accent: theme.accent, bg: themeDef.bg}} format={format} />
+          <LowerThird lowerThird={scene.lowerThird} frame={frame} fps={fps} theme={{ink: theme.ink, accent: theme.accent, bg: themeDef.bg}} format={format} />
           <KineticText items={scene.text} activeWord={activeWordGlobal} frame={frame} theme={{ink: theme.ink, accent: theme.accent}} />
           <Chart chart={scene.chart} progress={interpolate(frame, [0, Math.max(1, durationInFrames * 0.5)], [0, 1], {extrapolateRight: 'clamp'})} theme={{ink: theme.ink, accent: theme.accent, bg: themeDef.bg}} />
         </div>
