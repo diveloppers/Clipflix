@@ -1,4 +1,5 @@
 import { userClient, bearer } from '../../../lib/server';
+import { isFreshJob } from '../../../lib/jobs.mjs';
 import {
   collectDubRefsFromProject,
   collectFreeSpaceTargets,
@@ -9,13 +10,15 @@ import {
 
 export const runtime = 'nodejs';
 
+// A stale "running" row (dead worker, no heartbeat) must never block deletion.
 async function runningJob(sb, projectId) {
   const { data } = await sb.from('jobs')
-    .select('id,status')
+    .select('id,status,updated_at')
     .eq('project_id', projectId)
     .in('status', ['running', 'queued'])
-    .limit(1);
-  return data && data.length > 0;
+    .limit(10);
+  const now = Date.now();
+  return (data || []).some((j) => isFreshJob(j, now));
 }
 
 export async function POST(req) {
