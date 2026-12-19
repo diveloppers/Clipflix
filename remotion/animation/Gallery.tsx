@@ -3,7 +3,7 @@ import {AbsoluteFill, useCurrentFrame} from 'remotion';
 import {Rig} from './Rig';
 import {Prop} from './Props';
 import {Background} from './Backgrounds';
-import {POSES, EMOTIONS, PROPS, BACKGROUNDS, CHARACTERS, ANIMATION_THEMES} from './vocab.mjs';
+import {POSES, EMOTIONS, PROPS, BACKGROUNDS, CHARACTERS, ANIMATION_THEMES, HAND_DRAWN_TYPES, OVERVIEW_TYPES, STICKERS, BUBBLE_TYPES, EVIDENCE_TYPES, CHAPTER_DESIGNS, CROWD_MOODS, MUSIC_MOODS} from './vocab.mjs';
 
 // Dev-only contact sheet. Every pose, emotion, prop, background and character
 // preset is drawn on one page so they can be checked by eye.
@@ -65,6 +65,28 @@ export const AnimationGallery: React.FC<{only?: string}> = ({only = 'all'}) => {
               <div key={b.id} style={{width: 156, height: 116, border: '2px solid #e5e0d6', borderRadius: 10, overflow: 'hidden', background: '#fff'}}>
                 <div style={{height: 92}}><Background id={b.id} p={0.5} theme={{bg: theme.bg, ink: theme.ink, accent: '#ff6b6b', muted: theme.mute}} /></div>
                 <div style={{fontSize: 12, fontWeight: 700, textAlign: 'center', padding: 3, color: '#333'}}>{b.label}</div>
+              </div>
+            ))}
+          </div>
+        </section>
+      )}
+      {show('v2') && (
+        <section style={{marginTop: 14}}>
+          <h3 style={{color: theme.ink, margin: '0 0 8px'}}>Visual pack v2</h3>
+          <div style={{display: 'flex', flexWrap: 'wrap', gap: 6}}>
+            {([
+              ['Hand drawn', HAND_DRAWN_TYPES],
+              ['Overview', OVERVIEW_TYPES],
+              ['Stickers', STICKERS],
+              ['Bubbles', BUBBLE_TYPES],
+              ['Evidence', EVIDENCE_TYPES],
+              ['Chapters', CHAPTER_DESIGNS],
+              ['Crowd', CROWD_MOODS],
+              ['Music', MUSIC_MOODS],
+            ] as Array<[string, Array<{id: string; label: string}>]>).map(([label, list]) => (
+              <div key={label} style={{background: '#fff', border: '2px solid #e5e0d6', borderRadius: 10, padding: '6px 10px', maxWidth: 320}}>
+                <div style={{fontSize: 13, fontWeight: 800, color: '#333'}}>{label} ({list.length})</div>
+                <div style={{fontSize: 11, color: '#666'}}>{list.map((x) => x.id).join(', ')}</div>
               </div>
             ))}
           </div>

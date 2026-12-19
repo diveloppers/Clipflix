@@ -180,6 +180,117 @@ export const CHART_TYPES = ['bar', 'line', 'pie', 'counter'];
 export const TEXT_ANIMATIONS = ['word', 'pop', 'typewriter'];
 export const CALLOUT_TYPES = ['arrow', 'highlight', 'circle'];
 
+// ------------------------- visual pack v2 ---------------------------------
+// Long-form storytelling and documentary elements. Everything is still drawn
+// from original vector shapes in code; the AI only returns these ids.
+
+export const HAND_DRAWN_TYPES = [
+  {id: 'underline', label: 'Underline'},
+  {id: 'box', label: 'Box'},
+  {id: 'circle', label: 'Circle'},
+  {id: 'arrow', label: 'Arrow'},
+  {id: 'line', label: 'Line'},
+  {id: 'text', label: 'Handwritten text'},
+];
+
+export const WORLD_REGIONS = [
+  {id: 'africa', label: 'Africa'},
+  {id: 'asia', label: 'Asia'},
+  {id: 'europe', label: 'Europe'},
+  {id: 'north_america', label: 'North America'},
+  {id: 'south_america', label: 'South America'},
+  {id: 'oceania', label: 'Oceania'},
+  {id: 'antarctica', label: 'Antarctica'},
+];
+
+export const OVERVIEW_TYPES = [
+  {id: 'world_map', label: 'World map'},
+  {id: 'country_highlight', label: 'Country highlight'},
+  {id: 'timeline', label: 'Timeline'},
+  {id: 'zoom_into_scene', label: 'Zoom into scene'},
+];
+
+export const STICKERS = [
+  {id: 'tick', label: 'Tick'},
+  {id: 'cross', label: 'Cross'},
+  {id: 'exclamation', label: 'Exclamation'},
+  {id: 'question', label: 'Question'},
+  {id: 'star', label: 'Star'},
+  {id: 'heart', label: 'Heart'},
+  {id: 'warning', label: 'Warning'},
+  {id: 'money', label: 'Money'},
+  {id: 'lightbulb', label: 'Lightbulb'},
+  {id: 'clock', label: 'Clock'},
+  {id: 'lock', label: 'Lock'},
+  {id: 'fire', label: 'Fire'},
+];
+
+export const BUBBLE_TYPES = [
+  {id: 'speech', label: 'Speech'},
+  {id: 'thought', label: 'Thought'},
+  {id: 'narrator', label: 'Narrator caption'},
+];
+export const NARRATOR_STYLES = [
+  {id: 'bar', label: 'Lower bar'},
+  {id: 'card', label: 'Caption card'},
+  {id: 'tape', label: 'Tape label'},
+];
+
+export const EVIDENCE_TYPES = [
+  {id: 'newspaper', label: 'Newspaper clipping'},
+  {id: 'document', label: 'Document'},
+  {id: 'sticky_note', label: 'Sticky note'},
+  {id: 'photo_frame', label: 'Photo frame'},
+  {id: 'letter', label: 'Letter'},
+  {id: 'poster', label: 'Poster'},
+];
+
+export const CHAPTER_DESIGNS = [
+  {id: 'bold', label: 'Bold'},
+  {id: 'minimal', label: 'Minimal'},
+  {id: 'badge', label: 'Badge'},
+  {id: 'underline', label: 'Underline'},
+];
+
+export const CROWD_MOODS = [
+  {id: 'walk', label: 'Walking'},
+  {id: 'stand', label: 'Standing'},
+  {id: 'cheer', label: 'Cheering'},
+  {id: 'react', label: 'Reacting'},
+];
+export const CROWD_STYLES = [
+  {id: 'stickman', label: 'Stickman'},
+  {id: 'cartoon', label: 'Cartoon'},
+];
+
+// Ambient music is synthesized in pipeline/pipeline.py. These ids only choose
+// a mood; the audio itself is generated from code, never downloaded.
+export const MUSIC_MOODS = [
+  {id: 'calm', label: 'Calm'},
+  {id: 'tense', label: 'Tense'},
+  {id: 'epic', label: 'Epic'},
+  {id: 'sad', label: 'Sad'},
+  {id: 'curious', label: 'Curious'},
+  {id: 'upbeat', label: 'Upbeat'},
+];
+
+// Long-form pacing: a scene longer than 6 seconds needs a new visual beat at
+// least every 6 seconds. The validator inserts these safe defaults.
+export const BEAT_KINDS = [
+  {id: 'camera', label: 'Camera move'},
+  {id: 'sticker', label: 'Sticker'},
+  {id: 'text', label: 'Text change'},
+  {id: 'prop', label: 'New prop'},
+];
+export const SAFE_BEATS = [
+  {kind: 'camera', value: 'zoom_in'},
+  {kind: 'sticker', value: 'star'},
+  {kind: 'prop', value: 'lightbulb'},
+  {kind: 'camera', value: 'pan_right'},
+  {kind: 'sticker', value: 'lightbulb'},
+  {kind: 'camera', value: 'tilt'},
+];
+
 // --------------------------- character presets ----------------------------
 // Colors reference PALETTE ids so the AI can only pick fixed values.
 export const PALETTE = [
@@ -250,6 +361,18 @@ export const PALETTE_IDS = listIds(PALETTE);
 export const OUTFIT_IDS = OUTFITS;
 export const HAIR_IDS = HAIR_STYLES;
 export const HAT_IDS = HATS;
+export const HAND_DRAWN_IDS = listIds(HAND_DRAWN_TYPES);
+export const WORLD_REGION_IDS = listIds(WORLD_REGIONS);
+export const OVERVIEW_IDS = listIds(OVERVIEW_TYPES);
+export const STICKER_IDS = listIds(STICKERS);
+export const BUBBLE_TYPE_IDS = listIds(BUBBLE_TYPES);
+export const NARRATOR_STYLE_IDS = listIds(NARRATOR_STYLES);
+export const EVIDENCE_IDS = listIds(EVIDENCE_TYPES);
+export const CHAPTER_DESIGN_IDS = listIds(CHAPTER_DESIGNS);
+export const CROWD_MOOD_IDS = listIds(CROWD_MOODS);
+export const CROWD_STYLE_IDS = listIds(CROWD_STYLES);
+export const MUSIC_MOOD_IDS = listIds(MUSIC_MOODS);
+export const BEAT_KIND_IDS = listIds(BEAT_KINDS);
 
 export const characterById = (id) => CHARACTERS.find((c) => c.id === id) || null;
 export const hexFor = (id, fallback = '#22212b') => (PALETTE.find((p) => p.id === id) || {}).hex || fallback;
