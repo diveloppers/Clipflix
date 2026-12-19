@@ -10,7 +10,7 @@ import {Bubbles} from './Bubbles';
 import {Evidence} from './Evidence';
 import {ChapterCard, LowerThird} from './Chapters';
 import {Crowd} from './Crowd';
-import {POSES, EMOTIONS, PROPS, BACKGROUNDS, CHARACTERS, ANIMATION_THEMES, HAND_DRAWN_TYPES, OVERVIEW_TYPES, STICKERS, BUBBLE_TYPES, EVIDENCE_TYPES, CHAPTER_DESIGNS, CROWD_MOODS, MUSIC_MOODS} from './vocab.mjs';
+import {POSES, EMOTIONS, PROPS, BACKGROUNDS, CHARACTERS, ANIMATION_THEMES, HAND_DRAWN_TYPES, OVERVIEW_TYPES, STICKERS, BUBBLE_TYPES, NARRATOR_STYLES, EVIDENCE_TYPES, CHAPTER_DESIGNS, CROWD_MOODS, MUSIC_MOODS, WORLD_REGIONS, BEAT_KINDS} from './vocab.mjs';
 
 // Dev-only contact sheet. Every pose, emotion, prop, background and character
 // preset is drawn on one page so they can be checked by eye.
@@ -90,6 +90,8 @@ export const AnimationGallery: React.FC<{only?: string}> = ({only = 'all'}) => {
               ['Chapters', CHAPTER_DESIGNS],
               ['Crowd', CROWD_MOODS],
               ['Music', MUSIC_MOODS],
+              ['Regions', WORLD_REGIONS],
+              ['Beats', BEAT_KINDS],
             ] as Array<[string, Array<{id: string; label: string}>]>).map(([label, list]) => (
               <div key={label} style={{background: '#fff', border: '2px solid #e5e0d6', borderRadius: 10, padding: '6px 10px', maxWidth: 320}}>
                 <div style={{fontSize: 13, fontWeight: 800, color: '#333'}}>{label} ({list.length})</div>
@@ -136,6 +138,17 @@ export const AnimationGallery: React.FC<{only?: string}> = ({only = 'all'}) => {
                 <div style={{position: 'absolute', bottom: 4, left: 0, right: 0, textAlign: 'center', fontSize: 12, fontWeight: 700, color: '#333'}}>{b.label}</div>
               </div>
             ))}
+            {NARRATOR_STYLES.map((n: {id: string; label: string}, i: number) => (
+              <div key={'n-' + n.id} style={{width: 300, height: 150, background: '#fff', border: '2px solid #e5e0d6', borderRadius: 10, overflow: 'hidden', position: 'relative'}}>
+                <Bubbles
+                  bubbles={[{type: 'narrator', character: '', text: 'Narrator caption', style: n.id}]}
+                  frame={40 + i * 5}
+                  fps={30}
+                  theme={{ink: theme.ink, accent: '#ff6b6b', bg: theme.bg}}
+                />
+                <div style={{position: 'absolute', bottom: 4, left: 0, right: 0, textAlign: 'center', fontSize: 12, fontWeight: 700, color: '#333'}}>Caption · {n.label}</div>
+              </div>
+            ))}
             {EVIDENCE_TYPES.map((e: {id: string; label: string}, i: number) => (
               <div key={e.id} style={{width: 300, height: 240, background: '#fff', border: '2px solid #e5e0d6', borderRadius: 10, overflow: 'hidden', position: 'relative'}}>
                 <Evidence
@@ -162,6 +175,17 @@ export const AnimationGallery: React.FC<{only?: string}> = ({only = 'all'}) => {
               <div key={m.id} style={{width: 260, height: 180, background: '#fff', border: '2px solid #e5e0d6', borderRadius: 10, overflow: 'hidden', position: 'relative'}}>
                 <Crowd crowd={{count: 12, mood: m.id, style: i % 2 ? 'cartoon' : 'stickman'}} frame={20 + i * 4} fps={30} seed={'gallery-' + m.id} theme={{ink: theme.ink, accent: '#ff6b6b', muted: theme.mute}} opacity={1} />
                 <div style={{position: 'absolute', bottom: 4, left: 0, right: 0, textAlign: 'center', fontSize: 12, fontWeight: 700, color: '#333'}}>Crowd · {m.label}</div>
+              </div>
+            ))}
+            {MUSIC_MOODS.map((m: {id: string; label: string}) => (
+              <div key={m.id} style={{width: 180, height: 140, background: '#fff', border: '2px solid #e5e0d6', borderRadius: 10, overflow: 'hidden', position: 'relative'}}>
+                <div style={{height: 108, display: 'flex', alignItems: 'flex-end', justifyContent: 'center', gap: 3, padding: '0 12px 8px'}}>
+                  {Array.from({length: 14}).map((_, i) => {
+                    const h = 10 + Math.abs(Math.sin(i * 0.7 + m.id.length * 0.9 + m.id.charCodeAt(0))) * 62;
+                    return <div key={i} style={{width: 6, height: h, background: ['#ff6b6b', '#ffb703', '#48cae4'][i % 3], borderRadius: 3}} />;
+                  })}
+                </div>
+                <div style={{fontSize: 12, fontWeight: 700, textAlign: 'center', color: '#333'}}>Music · {m.label}</div>
               </div>
             ))}
           </div>

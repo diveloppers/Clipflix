@@ -70,7 +70,7 @@ export const ChapterCard: React.FC<{
   }
   // bold
   return (
-    <div style={{position: 'absolute', inset: 0, display: 'flex', alignItems: 'center', opacity: Math.min(1, pop), fontFamily: 'sans-serif'}}>
+    <div style={{position: 'absolute', inset: 0, display: 'flex', alignItems: 'center', padding: '0 7%', boxSizing: 'border-box', opacity: Math.min(1, pop), fontFamily: 'sans-serif'}}>
       <div style={{background: theme.accent, color: theme.bg, padding: wide ? '26px 44px' : '22px 30px', maxWidth: '78%', transform: `translateX(${-slide}px) rotate(-1deg)`, boxShadow: '0 12px 30px rgba(0,0,0,.25)'}}>
         <div style={{fontSize: 18, fontWeight: 800, letterSpacing: 3, opacity: 0.8}}>CHAPTER {number}</div>
         <div style={{fontSize: wide ? 58 : 44, fontWeight: 900, lineHeight: 1.05, marginTop: 4}}>{title}</div>

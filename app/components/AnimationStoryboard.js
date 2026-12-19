@@ -387,19 +387,19 @@ export default function AnimationStoryboard({project, busy, onStart, onReload, s
           </div>
           <div className='scene-field'>
             <label className='scene-label'>Volume · {Math.round((music.volume ?? 0.22) * 100)}%</label>
-            <input type='range' min={0} max={1} step={0.05} value={music.volume ?? 0.22} disabled={!music.enabled} onChange={(e) => setMusic((m) => ({...m, volume: Number(e.target.value)}))} onMouseUp={() => saveMusic(music)} onTouchEnd={() => saveMusic(music)} />
+            <input type='range' className='music-range' min={0} max={1} step={0.05} value={music.volume ?? 0.22} disabled={!music.enabled} onChange={(e) => setMusic((m) => ({...m, volume: Number(e.target.value)}))} onMouseUp={(e) => saveMusic({...music, volume: Number(e.target.value)})} onTouchEnd={(e) => saveMusic({...music, volume: Number(e.target.value)})} />
           </div>
-          <label className='tiny' style={{display: 'flex', alignItems: 'center', gap: 8, margin: '6px 0'}}>
-            <input type='checkbox' checked={!music.enabled} onChange={(e) => saveMusic({...music, enabled: !e.target.checked})} /> Off (no background music)
-          </label>
+          <button type='button' className='btn ghost small' aria-pressed={!music.enabled} onClick={() => saveMusic({...music, enabled: !music.enabled})}>
+            {music.enabled ? 'Music on · tap to turn off' : 'Music off · tap to turn on'}
+          </button>
           <div className='scene-field'>
             <label className='scene-label'>Use my own track</label>
             <input type='file' accept='audio/*' onChange={(e) => uploadMusic(e.target.files && e.target.files[0])} />
             {music.uploadPath ? <button type='button' className='btn ghost small' onClick={() => saveMusic({...music, uploadPath: ''})}>Use generated music instead</button> : null}
           </div>
-          <label className='tiny' style={{display: 'flex', alignItems: 'center', gap: 8}}>
-            <input type='checkbox' checked={Boolean(music.rightsConfirmed)} onChange={(e) => saveMusic({...music, rightsConfirmed: e.target.checked})} /> I have the rights to this track
-          </label>
+          <button type='button' className='btn ghost small' aria-pressed={Boolean(music.rightsConfirmed)} onClick={() => saveMusic({...music, rightsConfirmed: !music.rightsConfirmed})}>
+            {music.rightsConfirmed ? '✓ I have the rights' : 'I have the rights to this track'}
+          </button>
         </div>
         <p className='tiny' style={{marginTop: 8, marginBottom: 0, color: '#f6c36a'}}>Drawn 2D animation, not AI generated video.</p>
         <p className='tiny' style={{marginTop: 6, marginBottom: 0}}>Render limit: 180 seconds per animation. If it fails, one retry runs at 720p; the storyboard and preview are always kept.</p>
