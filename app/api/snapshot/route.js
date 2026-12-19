@@ -1,5 +1,6 @@
 import { Sandbox } from '@vercel/sandbox';
 import { userClient, bearer } from '../../../lib/server';
+import { isGithubWorkerMode } from '../../../lib/githubWorker.mjs';
 
 export const runtime = 'nodejs';
 export const maxDuration = 300;
@@ -11,6 +12,9 @@ export async function POST(req) {
   const { data: ud, error: ue } = await sb.auth.getUser(token);
   if (ue || !ud.user) return Response.json({ error: 'Not signed in' }, { status: 401 });
   const user = ud.user;
+  if (isGithubWorkerMode()) {
+    return Response.json({ ok: false, error: 'Snapshots are not used in GitHub worker mode.' }, { status: 400 });
+  }
   try {
     const { sandboxId, projectId, jobId, reason } = await req.json();
     if (!sandboxId || !projectId) return Response.json({ error: 'Missing sandboxId or projectId' }, { status: 400 });

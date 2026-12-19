@@ -99,7 +99,14 @@ function friendlyErr(raw) {
   if (lower.includes('missing groq_api_key')) return 'Missing GROQ_API_KEY in Vercel settings.';
   if (lower.includes('missing openrouter') || lower.includes('deepseek_api_key')) return 'Missing AI key in Vercel settings (OPENROUTER_API_KEY or DEEPSEEK_API_KEY).';
   if (lower.includes('no speech found')) return 'No speech was detected in this video.';
-  if (lower.includes('could not start cloud worker')) return 'Could not start the cloud worker. Please retry.';
+  if (lower.includes('usage limit exceeded') || lower.includes('payment_required') || lower.includes('hobby plan')) return 'The Vercel Sandbox usage limit for this period is used up. It resets at the start of the next period, or upgrade the Vercel plan to continue now.';
+  if (lower.includes('could not start cloud worker')) {
+    const reason = s.replace(/^.*?could not start cloud worker:?\s*/i, '').trim().replace(/[.\s]+$/, '');
+    const useful = reason && !reason.startsWith('{') && !reason.startsWith('[') && reason.length <= 300;
+    if (!useful) return 'Could not start the cloud worker. Please retry.';
+    const short = reason.length > 160 ? reason.slice(0, 157) + '...' : reason;
+    return 'Could not start the cloud worker: ' + short + '. Please retry.';
+  }
   if (/run stopped by signal|stopped by signal|sigterm|killed by signal/.test(lower)) return 'The cloud worker was stopped before it finished. Tap Retry to continue from saved progress.';
   if (lower.includes('sandbox_timeout') || lower.includes('sandbox timeout') || lower.includes('timed out')) return 'The cloud worker timed out before finishing. Tap Retry to continue from saved progress.';
   if (lower.includes('cloud worker was stopped')) return 'The cloud worker was stopped before it finished. Tap Retry to continue from saved progress.';
