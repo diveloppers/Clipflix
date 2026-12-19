@@ -475,8 +475,9 @@ export async function POST(req) {
         console.log('[start] same-job handoff, releasing running lock', JSON.stringify({ jobId, projectId, from: repeated.stage || null, to: requestedStage }));
         await sb.from('jobs').update({ status: 'queued', stage: 'Handing off to fallback', updated_at: new Date().toISOString() }).eq('id', jobId).eq('status', 'running');
       } else {
-        console.log('[start] duplicate start ignored: job already running', JSON.stringify({ jobId, projectId, stage: repeated.stage || null }));
-        return Response.json({ ok: true, alreadyRunning: true, jobId, projectId, stage: requestedStage });
+        const message = guardMessage(repeated, project?.video_title || project?.title || '');
+        console.log('[start] duplicate start refused: job already running', JSON.stringify({ jobId, projectId, stage: repeated.stage || null }));
+        return Response.json({ error: message, code: 'job_running', jobId, projectId, runUrl: githubRunInfo(repeated).runUrl, canCancel: true }, { status: 409 });
       }
     }
   }
