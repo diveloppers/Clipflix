@@ -6,6 +6,7 @@ import {Background} from './Backgrounds';
 import {HandDrawn} from './HandDrawn';
 import {OverviewShot} from './Overview';
 import {Stickers} from './Stickers';
+import {Bubbles} from './Bubbles';
 import {POSES, EMOTIONS, PROPS, BACKGROUNDS, CHARACTERS, ANIMATION_THEMES, HAND_DRAWN_TYPES, OVERVIEW_TYPES, STICKERS, BUBBLE_TYPES, EVIDENCE_TYPES, CHAPTER_DESIGNS, CROWD_MOODS, MUSIC_MOODS} from './vocab.mjs';
 
 // Dev-only contact sheet. Every pose, emotion, prop, background and character
@@ -118,6 +119,18 @@ export const AnimationGallery: React.FC<{only?: string}> = ({only = 'all'}) => {
                   <Stickers stickers={[{id: st.id, x: 0.5, y: 0.5, attachTo: '', at: 0, duration: 8}]} frame={24 + i} fps={30} sceneDuration={10} theme={{ink: theme.ink, accent: '#ff6b6b'}} />
                 </div>
                 <div style={{fontSize: 12, fontWeight: 700, textAlign: 'center', color: '#333'}}>{st.label}</div>
+              </div>
+            ))}
+            {BUBBLE_TYPES.map((b: {id: string; label: string}, i: number) => (
+              <div key={b.id} style={{width: 300, height: 180, background: '#fff', border: '2px solid #e5e0d6', borderRadius: 10, overflow: 'hidden', position: 'relative'}}>
+                <Bubbles
+                  bubbles={[{type: b.id, character: 'pip', text: b.id === 'narrator' ? 'Narrator caption text' : 'Hello there!', style: ['bar', 'card', 'tape'][i % 3]}]}
+                  frame={40 + i * 5}
+                  fps={30}
+                  anchors={{pip: {x: 0.55, y: 0.62}}}
+                  theme={{ink: theme.ink, accent: '#ff6b6b', bg: theme.bg}}
+                />
+                <div style={{position: 'absolute', bottom: 4, left: 0, right: 0, textAlign: 'center', fontSize: 12, fontWeight: 700, color: '#333'}}>{b.label}</div>
               </div>
             ))}
           </div>

@@ -7,6 +7,7 @@ import {Callouts, Camera, Chart, KineticText, cameraProgress, transitionStyle} f
 import {HandDrawn} from './HandDrawn';
 import {OverviewShot} from './Overview';
 import {Stickers} from './Stickers';
+import {Bubbles} from './Bubbles';
 import {wordIndexAt, resolveActionTime, activeAction} from '../../lib/animationPlan.mjs';
 import {mouthForChar} from '../../lib/rig.mjs';
 import {ANIMATION_THEMES, pickId, POSE_IDS, EMOTION_IDS} from './vocab.mjs';
@@ -192,6 +193,14 @@ export const AnimationScene: React.FC<AnimationSceneProps> = ({scene, index, dur
             sceneDuration={durationSec}
             anchors={Object.fromEntries(characters.map((c) => [c.character, {x: c.x, y: Math.max(0.08, c.y - 0.24)}]))}
             theme={{ink: theme.ink, accent: theme.accent}}
+          />
+          <Bubbles
+            bubbles={scene.bubbles}
+            frame={frame}
+            fps={fps}
+            anchors={Object.fromEntries(characters.map((c) => [c.character, {x: c.x, y: Math.max(0.08, c.y - 0.24)}]))}
+            theme={{ink: theme.ink, accent: theme.accent, bg: themeDef.bg}}
+            format={format}
           />
           <KineticText items={scene.text} activeWord={activeWordGlobal} frame={frame} theme={{ink: theme.ink, accent: theme.accent}} />
           <Chart chart={scene.chart} progress={interpolate(frame, [0, Math.max(1, durationInFrames * 0.5)], [0, 1], {extrapolateRight: 'clamp'})} theme={{ink: theme.ink, accent: theme.accent, bg: themeDef.bg}} />
