@@ -46,7 +46,7 @@ const runs = [
 ];
 let listCalls = 0;
 const runFetch = async (url) => {
-  assert.equal(url, 'https://api.github.com/repos/owner/repo/actions/workflows/worker.yml/runs?event=workflow_dispatch&per_page=20');
+  assert.equal(url, 'https://api.github.com/repos/owner/repo/actions/workflows/worker.yml/runs?event=workflow_dispatch&per_page=30');
   listCalls += 1;
   return { ok: true, status: 200, text: async () => JSON.stringify({ workflow_runs: runs }) };
 };

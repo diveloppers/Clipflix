@@ -18,9 +18,12 @@ export async function POST(req) {
   try {
     const dispatched = await dispatchGithubWorker({ mode: 'test', configUrl: '', jobId, stage: 'worker_test' });
     let run = null;
+    let lookupError = '';
     try {
       run = await findWorkflowRun(jobId, { attempts: 5, delayMs: 1500 });
-    } catch { /* the run link is shown once GitHub lists it */ }
+    } catch (e) {
+      lookupError = String(e?.message || e).slice(0, 400);
+    }
     return Response.json({
       ok: true,
       jobId,
@@ -28,7 +31,10 @@ export async function POST(req) {
       workflow: dispatched.workflow,
       runId: run ? String(run.id) : '',
       runUrl: run ? String(run.html_url || '') : '',
-      message: 'Test dispatched. The runner checks secrets (names only), Python, Node, FFmpeg, Chrome and Supabase write access.',
+      lookupError,
+      message: lookupError
+        ? `Test dispatched, but the run could not be looked up yet: ${lookupError}`
+        : 'Test dispatched. The runner checks secrets (names only), Python, Node, FFmpeg, Chrome and Supabase write access.',
     });
   } catch (e) {
     return Response.json({ error: String(e?.message || e).slice(0, 500) }, { status: 500 });

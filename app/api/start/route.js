@@ -52,14 +52,17 @@ function errorReason(e) {
 
 // Find the just-dispatched run (run-name contains the job id) and store its id
 // and URL in jobs.timings so Activity can link to it and the watcher can poll
-// it. Retries for about 20 seconds; a missing run never fails the dispatch.
+// it. Retries for about 40 seconds; a missing run never fails the dispatch
+// (the watcher keeps looking), but lookup errors are stored for diagnosis.
 async function rememberGithubRun(sb, jobId, { stage, progress } = {}) {
-  if (!jobId) return { runId: '', runUrl: '' };
+  if (!jobId) return { runId: '', runUrl: '', lookupError: '' };
   let run = null;
+  let lookupError = '';
   try {
-    run = await findWorkflowRun(jobId, { attempts: 10, delayMs: 2000 });
+    run = await findWorkflowRun(jobId, { attempts: 10, delayMs: 4000 });
   } catch (e) {
-    console.log('[start] GitHub run lookup failed', JSON.stringify({ jobId, error: String(e?.message || e).slice(0, 200) }));
+    lookupError = String(e?.message || e).slice(0, 400);
+    console.log('[start] GitHub run lookup failed', JSON.stringify({ jobId, error: lookupError }));
   }
   const runId = run ? String(run.id) : '';
   const runUrl = run ? String(run.html_url || '') : '';
@@ -70,12 +73,15 @@ async function rememberGithubRun(sb, jobId, { stage, progress } = {}) {
       githubDispatchedAt: Date.now(),
       ...(runId ? { githubRunId: runId } : {}),
       ...(runUrl ? { githubRunUrl: runUrl } : {}),
+      ...(lookupError ? { githubLookupError: lookupError } : {}),
     };
+    // Clear stale lookup error once we found the run.
+    if (runId && timings.githubLookupError) delete timings.githubLookupError;
     await sb.from('jobs').update({ stage, progress, timings }).eq('id', jobId);
   } catch (e) {
     console.log('[start] could not save GitHub run info', JSON.stringify({ jobId, error: String(e?.message || e).slice(0, 200) }));
   }
-  return { runId, runUrl };
+  return { runId, runUrl, lookupError };
 }
 
 // zod is needed by the shared remotionSchema validator inside the render
@@ -429,10 +435,12 @@ export async function POST(req) {
     const noStart = queuedWithoutStart(j, nowMs);
     const run = githubRunInfo(j);
     const runLink = run.runUrl ? ' Run: ' + run.runUrl : '';
+    const lookupNote = String((j.timings && typeof j.timings === 'object' && j.timings.githubLookupError) || '').trim();
+    const lookupSuffix = lookupNote ? ' Last GitHub API check: ' + lookupNote : '';
     const reason = noStart
-      ? ('GitHub worker did not start.' + runLink + ' Tap Retry to dispatch it again.').slice(0, 1000)
+      ? ('GitHub worker did not start.' + runLink + lookupSuffix + ' Tap Retry to dispatch it again.').slice(0, 1000)
       : 'Run timed out (no progress updates).';
-    console.log('[start] clearing stale running job', JSON.stringify({ staleJobId: j.id, projectId: j.project_id, updatedAt: j.updated_at, noStart, runUrl: run.runUrl || null }));
+    console.log('[start] clearing stale running job', JSON.stringify({ staleJobId: j.id, projectId: j.project_id, updatedAt: j.updated_at, noStart, runUrl: run.runUrl || null, lookupError: lookupNote || null }));
     await sb.from('jobs').update({
       status: 'failed',
       stage: noStart ? 'GitHub worker did not start' : 'Run timed out',

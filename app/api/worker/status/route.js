@@ -11,12 +11,16 @@ export const maxDuration = 60;
 
 async function runLookup(job) {
   const info = githubRunInfo(job);
-  if (info.runId) return {runId: info.runId, runUrl: info.runUrl};
+  if (info.runId) return {runId: info.runId, runUrl: info.runUrl, lookupError: ''};
   try {
     const found = await findWorkflowRun(job.id, {attempts: 2, delayMs: 1000});
-    if (found) return {runId: String(found.id), runUrl: String(found.html_url || '')};
-  } catch { /* best effort */ }
-  return {runId: '', runUrl: info.runUrl};
+    if (found) return {runId: String(found.id), runUrl: String(found.html_url || ''), lookupError: ''};
+    return {runId: '', runUrl: info.runUrl, lookupError: ''};
+  } catch (e) {
+    const msg = String(e?.message || e).slice(0, 400);
+    console.log('[worker/status] run lookup failed', JSON.stringify({jobId: job?.id, error: msg}));
+    return {runId: '', runUrl: info.runUrl, lookupError: msg};
+  }
 }
 
 export async function POST(req) {
@@ -34,9 +38,13 @@ export async function POST(req) {
 
   const timings = (job.timings && typeof job.timings === 'object') ? {...job.timings} : {};
   const lookup = await runLookup(job);
+  if (lookup.lookupError) timings.githubLookupError = lookup.lookupError;
   if (lookup.runId && String(timings.githubRunId || '') !== lookup.runId) {
     timings.githubRunId = lookup.runId;
     timings.githubRunUrl = lookup.runUrl || timings.githubRunUrl || '';
+    delete timings.githubLookupError;
+    try { await sb.from('jobs').update({timings}).eq('id', jobId); } catch { /* best effort */ }
+  } else if (lookup.lookupError) {
     try { await sb.from('jobs').update({timings}).eq('id', jobId); } catch { /* best effort */ }
   }
   const withRun = {...job, timings};
@@ -44,11 +52,14 @@ export async function POST(req) {
   let run = null;
   let runJobs = [];
   let logTail = '';
+  let runFetchError = '';
   if (lookup.runId) {
     try {
       run = await getWorkflowRun(lookup.runId);
     } catch (e) {
-      console.log('[worker/status] run lookup failed', JSON.stringify({jobId, runId: lookup.runId, error: String(e?.message || e).slice(0, 200)}));
+      runFetchError = String(e?.message || e).slice(0, 400);
+      console.log('[worker/status] run fetch failed', JSON.stringify({jobId, runId: lookup.runId, error: runFetchError}));
+      timings.githubLookupError = runFetchError;
     }
     if (run && String(run.status) === 'completed' && String(run.conclusion) !== 'success') {
       try { runJobs = await getWorkflowRunJobs(lookup.runId); } catch { /* best effort */ }
@@ -57,7 +68,7 @@ export async function POST(req) {
     }
   }
 
-  const decision = evaluateWorkerState({job: withRun, run, jobs: runJobs, logTail, now: Date.now()});
+  const decision = evaluateWorkerState({job: withRun, run, jobs: runJobs, logTail, now: Date.now(), lookupError: lookup.lookupError || runFetchError});
   const mergedTimings = decision.timings ? {...timings, ...decision.timings} : timings;
 
   try {
@@ -86,12 +97,14 @@ export async function POST(req) {
     conclusion: String(run.conclusion || ''),
   } : {id: lookup.runId, url: lookup.runUrl, status: '', conclusion: ''};
 
+  const lookupError = lookup.lookupError || runFetchError || '';
   return Response.json({
     ok: true,
     jobId,
     action: decision.action,
     stage: decision.stage || job.stage || '',
-    message: decision.error || (decision.action === 'runner_wait' ? 'Waiting for a GitHub runner.' : (decision.action === 'stale' ? 'No heartbeat for 3 minutes.' : '')),
+    message: decision.error || (lookupError ? `GitHub run lookup issue: ${lookupError}` : (decision.action === 'runner_wait' ? 'Waiting for a GitHub runner.' : (decision.action === 'stale' ? 'No heartbeat for 3 minutes.' : ''))),
+    lookupError,
     run: runInfo,
   });
 }
