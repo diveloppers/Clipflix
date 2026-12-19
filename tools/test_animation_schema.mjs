@@ -2,7 +2,7 @@
 // bad timings, too few scenes and invented chart numbers must all be fixed.
 import assert from 'node:assert/strict';
 import {safeAnimationPlan, populatePlan, MIN_SCENES, MAX_SCENES} from '../lib/animationSchema.mjs';
-import {POSE_IDS, PROP_IDS, BACKGROUND_IDS, EMOTION_IDS, CHARACTER_IDS} from '../remotion/animation/vocab.mjs';
+import {POSE_IDS, PROP_IDS, BACKGROUND_IDS, EMOTION_IDS, CHARACTER_IDS, HAND_DRAWN_IDS, OVERVIEW_IDS, WORLD_REGION_IDS, STICKER_IDS, BUBBLE_TYPE_IDS, EVIDENCE_IDS, CROWD_MOOD_IDS, CHAPTER_DESIGN_IDS, MUSIC_MOOD_IDS, BEAT_KIND_IDS} from '../remotion/animation/vocab.mjs';
 
 let passed = 0;
 function test(name, fn) {
@@ -94,6 +94,54 @@ test('non-object input never throws', () => {
     const {plan} = safeAnimationPlan(value, {});
     assert.ok(Array.isArray(plan.scenes));
   }
+});
+
+test('visual pack v2 ids are fuzzed into safe defaults', () => {
+  const raw = {
+    version: 1,
+    music: {enabled: 'yes', mood: 'metal', volume: 99},
+    scenes: Array.from({length: 5}, (_, i) => scene({
+      id: 's' + i,
+      handDrawn: [{type: 'laser', text: 'x', x: 9, y: -4}],
+      overview: {type: 'hologram', region: 'atlantis', events: [{label: 'x', at: -2}]},
+      stickers: [{id: 'skull', at: -5, duration: 999}],
+      bubbles: [{type: 'morse', character: 'mickey_mouse', text: 'hi', style: 'neon'}],
+      evidence: [{type: 'hologram', title: 't', lines: ['a']}],
+      chapter: {design: 'neon', number: -3},
+      lowerThird: {name: 'N', place: 'P'},
+      crowd: {count: 999, mood: 'dance', style: 'vr'},
+      beats: [{at: -1, kind: 'dance', value: 'warp'}],
+      holdSeconds: 999,
+    })),
+  };
+  const {plan} = safeAnimationPlan(raw, {sourceText: 'topic'});
+  assert.ok(MUSIC_MOOD_IDS.includes(plan.music.mood));
+  assert.ok(plan.music.volume >= 0 && plan.music.volume <= 1);
+  for (const s of plan.scenes) {
+    assert.ok(s.handDrawn.every((h) => HAND_DRAWN_IDS.includes(h.type)));
+    assert.ok(s.handDrawn.every((h) => h.x >= 0 && h.x <= 1 && h.y >= 0 && h.y <= 1));
+    if (s.overview) {
+      assert.ok(OVERVIEW_IDS.includes(s.overview.type));
+      assert.ok(WORLD_REGION_IDS.includes(s.overview.region));
+    }
+    assert.ok(s.stickers.every((x) => STICKER_IDS.includes(x.id)));
+    assert.ok(s.bubbles.every((x) => BUBBLE_TYPE_IDS.includes(x.type)));
+    assert.ok(s.evidence.every((x) => EVIDENCE_IDS.includes(x.type)));
+    if (s.crowd) {
+      assert.ok(s.crowd.count >= 3 && s.crowd.count <= 30);
+      assert.ok(CROWD_MOOD_IDS.includes(s.crowd.mood));
+    }
+    if (s.chapter) assert.ok(CHAPTER_DESIGN_IDS.includes(s.chapter.design));
+    assert.ok(s.beats.every((b) => BEAT_KIND_IDS.includes(b.kind)));
+    assert.ok(s.holdSeconds >= 0 && s.holdSeconds <= 20);
+  }
+});
+
+test('the same raw plan always validates to the same output', () => {
+  const raw = {version: 1, scenes: Array.from({length: 6}, (_, i) => scene({id: 's' + i, crowd: {count: 9, mood: 'cheer', style: 'stickman'}, stickers: [{id: 'star', at: 1, duration: 2}]}))};
+  const a = safeAnimationPlan(raw, {sourceText: 'topic'});
+  const b = safeAnimationPlan(raw, {sourceText: 'topic'});
+  assert.deepEqual(a, b);
 });
 
 console.log(`\n${passed} animation schema tests passed`);

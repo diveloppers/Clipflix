@@ -43,9 +43,9 @@ export default function GalleryPage() {
           compositionHeight={1920}
           fps={30}
           style={{width: '100%', aspectRatio: '9 / 16'}}
-          controls
+          controls={false}
           loop
-          autoPlay={false}
+          autoPlay
         />
       </div>
     </main>
