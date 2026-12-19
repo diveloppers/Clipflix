@@ -17,7 +17,11 @@ assert.equal(workerBackend(), 'vercel');
 assert.equal(isGithubWorkerMode(), false);
 process.env.WORKER_BACKEND = 'github';
 assert.equal(workerBackend(), 'github');
+// Legacy WORKER_MODE is ignored; WORKER_BACKEND is the only switch.
+process.env.WORKER_MODE = 'vercel';
 delete process.env.WORKER_BACKEND;
+assert.equal(workerBackend(), 'github', 'legacy WORKER_MODE must be ignored');
+delete process.env.WORKER_MODE;
 
 let seen = null;
 const okFetch = async (url, init) => {

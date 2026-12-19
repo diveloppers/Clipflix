@@ -112,7 +112,7 @@ Next.js 15 (App Router), Supabase (Postgres, Auth, Realtime, Storage), Vercel Sa
 7. Open the app and sign up.
 
 ### Free cloud worker on GitHub Actions
-When the Vercel Sandbox quota is used up, set `WORKER_MODE=github` plus `GITHUB_WORKER_TOKEN` and the worker runs on GitHub Actions instead. See `docs/github-worker.md` for the one-time setup (workflow must be on `main`, repo secret `SUPABASE_SERVICE_ROLE_KEY` recommended).
+When the Vercel Sandbox quota is used up, set `WORKER_BACKEND=github` (the default) plus `GITHUB_WORKER_TOKEN` and the worker runs on GitHub Actions instead. See `docs/github-worker.md` for the one-time setup (workflow must be on `main`, repo secret `SUPABASE_SERVICE_ROLE_KEY` recommended). The legacy `WORKER_MODE` variable is ignored.
 
 ## Reliability, speed and quality
 
