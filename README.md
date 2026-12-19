@@ -95,24 +95,51 @@ Next.js 15 (App Router), Supabase (Postgres, Auth, Realtime, Storage), Vercel Sa
 2. Apply `supabase/migrations/*.sql` in order in Supabase SQL editor. `0009_sources_bucket.sql` creates the private `sources` bucket (50 MB per file), its own-folder policies, and the `projects.source_parts` / `projects.keep_source` columns. `0010_clips_engine_template.sql` adds `clips.engine` and `clips.template` for the render engine choice.
 3. Clip outputs use the existing Supabase `clips` bucket. No Vercel Blob store or Blob token is needed for either engine. Do not set `BLOB_READ_WRITE_TOKEN`; all storage is Supabase-only.
 4. Animated (Remotion) rendering needs no extra environment variables beyond Supabase and the AI keys below — the Remotion sandbox is created on demand with your Vercel project credentials.
-5. In Vercel, set environment variables (no real values in repo):
-   - `GROQ_API_KEY` (required)
-   - `OPENROUTER_API_KEY` (required unless `DEEPSEEK_API_KEY` is set)
-   - `DEEPSEEK_API_KEY` (optional, used first for LLM calls when set)
-   - `DEEPSEEK_MODEL` (optional, default: `deepseek-chat`)
-   - `ELEVENLABS_API_KEY` (optional, enables ElevenLabs voiceover; set in Vercel only, never in browser/DB)
-   - `CLOUDFLARE_ACCOUNT_ID` (optional, enables Story studio image generation via Cloudflare Workers AI; set in Vercel only)
-   - `CLOUDFLARE_API_TOKEN` (optional, Cloudflare Workers AI token for Story studio; set in Vercel only, never in browser/DB)
-   - `OPENROUTER_MODELS` (optional, comma-separated model IDs override/fallback chain)
-   - `YT_COOKIES` (optional, Netscape cookies.txt content for YouTube downloads)
-   - `YTDLP_PROXY` (optional, proxy URL for YouTube downloads)
-   - `SANDBOX_SNAPSHOT_ID` (optional, reuse a prebuilt Vercel Sandbox snapshot for faster starts)
-   - `SANDBOX_SNAPSHOT_VERSION` (optional, the dependency version hash printed by Account → Prepare fast worker; a mismatched snapshot is ignored)
+5. In Vercel, set environment variables (no real values in repo). See the full list below.
 6. Deploy: push to GitHub and import the repo in Vercel, or run `vercel --prod`.
 7. Open the app and sign up.
 
+### Vercel environment variables
+
+| Name | Required | Notes |
+|---|---|---|
+| `NEXT_PUBLIC_SUPABASE_URL` | required | Supabase project URL. |
+| `NEXT_PUBLIC_SUPABASE_PUBLISHABLE_KEY` | required | Supabase publishable/anon key. |
+| `GROQ_API_KEY` | required | Used for transcription and related AI steps. |
+| `OPENROUTER_API_KEY` | required unless `DEEPSEEK_API_KEY` is set | LLM access via OpenRouter. |
+| `DEEPSEEK_API_KEY` | optional | Used first for LLM calls when set. |
+| `DEEPSEEK_MODEL` | optional | Default: `deepseek-chat`. |
+| `ELEVENLABS_API_KEY` | optional | Enables ElevenLabs voiceover; set in Vercel only, never in browser/DB. |
+| `CLOUDFLARE_ACCOUNT_ID` | optional | Enables Story studio image generation via Cloudflare Workers AI; set in Vercel only. |
+| `CLOUDFLARE_API_TOKEN` | optional | Cloudflare Workers AI token for Story studio; set in Vercel only, never in browser/DB. |
+| `OPENROUTER_MODELS` | optional | Comma-separated model IDs override/fallback chain. |
+| `YT_COOKIES` | optional | Netscape cookies.txt content for YouTube downloads. |
+| `YTDLP_PROXY` | optional | Proxy URL for YouTube downloads. |
+| `SANDBOX_SNAPSHOT_ID` | optional | Reuse a prebuilt Vercel Sandbox snapshot for faster starts. |
+| `SANDBOX_SNAPSHOT_VERSION` | optional | Dependency version hash printed by Account → Prepare fast worker; a mismatched snapshot is ignored. |
+| `WORKER_BACKEND` | optional | `github` (default) or `vercel`. Only switch for the worker backend. |
+| `GITHUB_WORKER_TOKEN` | required when `WORKER_BACKEND=github` | GitHub token with Actions read/write for this repo. |
+| `GITHUB_WORKER_REPO` | optional | Default: `diveloppers/Clipflix`. |
+| `GITHUB_WORKER_WORKFLOW` | optional | Default: `worker.yml`. |
+| `GITHUB_WORKER_REF` | optional | Default: `main`. |
+
 ### Free cloud worker on GitHub Actions
-When the Vercel Sandbox quota is used up, set `WORKER_MODE=github` plus `GITHUB_WORKER_TOKEN` and the worker runs on GitHub Actions instead. See `docs/github-worker.md` for the one-time setup (workflow must be on `main`, repo secret `SUPABASE_SERVICE_ROLE_KEY` recommended).
+When the Vercel Sandbox quota is used up, use the GitHub worker backend (`WORKER_BACKEND=github`, the default) plus `GITHUB_WORKER_TOKEN`. See `docs/github-worker.md` for the one-time setup (workflow must be on `main`). The legacy `WORKER_MODE` variable is ignored.
+
+### GitHub Actions secrets
+
+Set these as repository Actions secrets (names only; never commit values):
+
+| Name | Required | Notes |
+|---|---|---|
+| `SUPABASE_URL` | required | Supabase project URL used by the worker. |
+| `SUPABASE_SERVICE_ROLE_KEY` | required | Service role key for worker DB/storage access; keep in GitHub secrets only. |
+| `GROQ_API_KEY` | required | Checked by the worker test/pipeline jobs. |
+| `OPENROUTER_API_KEY` | required | Checked by the worker test/pipeline jobs. |
+| `DEEPSEEK_API_KEY` | required | Checked by the worker test/pipeline jobs. |
+| `ELEVENLABS_API_KEY` | required | Checked by the worker test/pipeline jobs. |
+| `CLOUDFLARE_ACCOUNT_ID` | required | Checked by the worker test/pipeline jobs. |
+| `CLOUDFLARE_API_TOKEN` | required | Checked by the worker test/pipeline jobs. |
 
 ## Reliability, speed and quality
 

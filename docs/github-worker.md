@@ -36,7 +36,7 @@ runs `pipeline/pipeline.py` or `lib/remotionRenderScript.mjs`.
 3. **Add it to Vercel** (and `.env.local` for local dev):
 
    ```bash
-   WORKER_MODE=github
+   WORKER_BACKEND=github
    GITHUB_WORKER_TOKEN=<token>
    # optional overrides
    GITHUB_WORKER_REPO=diveloppers/Clipflix
@@ -66,4 +66,4 @@ runs `pipeline/pipeline.py` or `lib/remotionRenderScript.mjs`.
   your changes before starting a job.
 - Remotion mode installs node dependencies and builds the bundle on the runner,
   so it starts slower than the Vercel sandbox.
-- Keep `WORKER_MODE` unset (or `sandbox`) to use Vercel Sandbox as before.
+- Set `WORKER_BACKEND=vercel` to use Vercel Sandbox instead of GitHub Actions. The legacy `WORKER_MODE` variable is ignored.

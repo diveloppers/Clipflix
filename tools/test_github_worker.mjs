@@ -17,7 +17,11 @@ assert.equal(workerBackend(), 'vercel');
 assert.equal(isGithubWorkerMode(), false);
 process.env.WORKER_BACKEND = 'github';
 assert.equal(workerBackend(), 'github');
+// Legacy WORKER_MODE is ignored; WORKER_BACKEND is the only switch.
+process.env.WORKER_MODE = 'vercel';
 delete process.env.WORKER_BACKEND;
+assert.equal(workerBackend(), 'github', 'legacy WORKER_MODE must be ignored');
+delete process.env.WORKER_MODE;
 
 let seen = null;
 const okFetch = async (url, init) => {
@@ -37,7 +41,13 @@ assert.equal(body.ref, 'main');
 assert.deepEqual(body.inputs, { mode: 'pipeline', configUrl: 'https://example.test/job.json?sig=1', projectId: 'p1', jobId: '' });
 
 const failFetch = async () => ({ status: 404, text: async () => 'Not Found' });
-await assert.rejects(() => dispatchGithubWorker({ mode: 'pipeline' }, { fetchImpl: failFetch }), /HTTP 404/);
+await assert.rejects(() => dispatchGithubWorker({ mode: 'pipeline' }, { fetchImpl: failFetch }), /worker\.yml not found on main/);
+
+const badTokenFetch = async () => ({ status: 401, text: async () => 'Bad credentials' });
+await assert.rejects(() => dispatchGithubWorker({ mode: 'pipeline' }, { fetchImpl: badTokenFetch }), /GitHub token invalid or missing Actions permission/);
+
+const forbiddenFetch = async () => ({ status: 403, text: async () => 'Forbidden' });
+await assert.rejects(() => dispatchGithubWorker({ mode: 'pipeline' }, { fetchImpl: forbiddenFetch }), /GitHub token invalid or missing Actions permission/);
 
 // Run lookup matches the run-name (display_title) that contains the job id.
 const runs = [
