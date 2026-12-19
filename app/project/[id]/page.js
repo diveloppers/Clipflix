@@ -180,6 +180,7 @@ export default function ProjectPage() {
   const [confirmAction, setConfirmAction] = useState(null); // 'delete' | 'free_space' | {type}
   const [deleteResult, setDeleteResult] = useState(null);
   const [deleteError, setDeleteError] = useState('');
+  const [deleteArmed, setDeleteArmed] = useState(false);
   const [deletePreview, setDeletePreview] = useState(null);
   const [freePreview, setFreePreview] = useState(null);
   const [freeResult, setFreeResult] = useState(null);
@@ -1034,7 +1035,7 @@ export default function ProjectPage() {
                   <span className='tiny' style={{ alignSelf: 'center' }}>Tip: use “Download on my phone” from the New project screen.</span>
                 )}
                 {hasSourceParts && <button className='btn ghost small' onClick={() => { setFreeResult(null); setFreeError(''); setConfirmAction('free_space'); }} disabled={busy}>Free space</button>}
-                <button className='btn ghost small' onClick={() => { setDeleteResult(null); setDeleteError(''); setConfirmAction('delete'); }} disabled={busy}>Delete</button>
+                <button className='btn ghost small' onClick={() => { setDeleteResult(null); setDeleteError(''); setDeleteArmed(false); setConfirmAction('delete'); }} disabled={busy}>Delete</button>
               </div>
             </div>
 
@@ -1633,23 +1634,27 @@ export default function ProjectPage() {
         )}
         {confirmAction === 'delete' && (
           <ConfirmSheet
-            title={deleteResult ? 'Project deleted' : 'Delete project?'}
+            title={deleteResult ? 'Project deleted' : (deleteArmed ? 'Delete permanently?' : 'Delete project?')}
             body={deleteResult
               ? `Freed ${fmtBytes(deleteResult.bytesFreed) || '0 MB'} (${deleteResult.filesDeleted} file${deleteResult.filesDeleted === 1 ? '' : 's'}). Every clip, source, dub, story file and database row for this project was removed.`
-              : 'This permanently deletes this project from the database and removes every clip, thumbnail, dub, story file and stored source video from Supabase Storage. Nothing is kept.'}
-            description={deleteResult ? undefined : 'This permanently deletes this project from the database and removes every clip, thumbnail, dub, story file and stored source video from Supabase Storage. Nothing is kept.'}
+              : deleteArmed
+                ? 'Last check: this cannot be undone. Every clip, thumbnail, dub, story file, stored source video and database row for this project will be removed.'
+                : 'This permanently deletes this project from the database and removes every clip, thumbnail, dub, story file and stored source video from Supabase Storage. Nothing is kept.'}
+            description={deleteResult || deleteArmed ? undefined : 'This permanently deletes this project from the database and removes every clip, thumbnail, dub, story file and stored source video from Supabase Storage. Nothing is kept.'}
             fileCount={!deleteResult && deletePreview ? deletePreview.fileCount : undefined}
             bytes={!deleteResult && deletePreview ? deletePreview.bytes : undefined}
-            confirmLabel={deleteResult ? 'Done' : 'Delete project'}
+            confirmLabel={deleteResult ? 'Done' : (deleteArmed ? 'Yes, delete everything' : 'Delete project')}
             danger={!deleteResult}
             busy={busy}
             error={deleteError}
             onRetry={deleteError ? doDeleteProject : undefined}
-            onConfirm={deleteResult ? () => { window.location.href = '/'; } : doDeleteProject}
+            onConfirm={deleteResult
+              ? () => { window.location.href = '/'; }
+              : (deleteArmed ? doDeleteProject : () => setDeleteArmed(true))}
             onCancel={() => {
               if (busy) return;
               if (deleteResult) { window.location.href = '/'; return; }
-              setDeleteError(''); setConfirmAction(null);
+              setDeleteError(''); setDeleteArmed(false); setConfirmAction(null);
             }}
           />
         )}

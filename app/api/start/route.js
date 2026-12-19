@@ -8,6 +8,7 @@ import { buildAnimationRenderSpec } from '../../../lib/animationRender.mjs';
 import { snapshotConfig } from '../../../lib/sandboxSnapshot.mjs';
 import { createSignedUploads } from '../../../lib/signedUploads.mjs';
 import { dispatchGithubWorker, isGithubWorkerMode, putWorkerConfig } from '../../../lib/githubWorker.mjs';
+import { isFreshJob } from '../../../lib/jobs.mjs';
 
 export const runtime = 'nodejs';
 export const maxDuration = 300;
@@ -15,9 +16,7 @@ export const maxDuration = 300;
 // Installed @vercel/sandbox docs: Hobby maximum session duration is 45 minutes
 // (Pro/Enterprise: 5 hours in the installed SDK README; this project is Hobby).
 const MAX_SANDBOX_TIMEOUT_MS = 45 * 60 * 1000;
-// A running job is considered healthy only if it heartbeated recently. Older
-// running jobs are stale and must never block new work.
-const STALE_JOB_MS = 5 * 60 * 1000;
+
 
 // Bundled caption fonts must be real font binaries. A downloaded HTML page or
 // a truncated file would make libass report "no usable font" in the pipeline.
@@ -332,7 +331,6 @@ export async function POST(req) {
   // GitHub runners can sit in a queue before the worker starts, so a running
   // job is considered fresh for longer in that mode.
   const githubWorker = isGithubWorkerMode();
-  const staleJobMs = githubWorker ? 30 * 60 * 1000 : STALE_JOB_MS;
   const { data: ud, error: ue } = await sb.auth.getUser(token);
   if (ue || !ud.user) return Response.json({ error: 'Not signed in' }, { status: 401 });
   const user = ud.user;
@@ -388,10 +386,7 @@ export async function POST(req) {
     .eq('status', 'running')
     .limit(10);
   const nowMs = Date.now();
-  const isFresh = (j) => {
-    const updated = new Date(j.updated_at || 0).getTime();
-    return Number.isFinite(updated) && (nowMs - updated) <= staleJobMs;
-  };
+  const isFresh = (j) => isFreshJob(j, nowMs);
   // Clear stale running jobs first (they must never block anything).
   for (const j of (runningJobs || [])) {
     if (isFresh(j)) continue;
